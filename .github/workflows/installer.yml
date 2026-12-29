@@ -1,0 +1,51 @@
+name: Build installer
+
+# Builds the OXIDE Installer for Windows and Linux and attaches it to a release.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to attach the installers to (for example v1.1)
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            asset: OXIDE-Installer-windows.exe
+            dist: dist/OXIDE-Installer.exe
+          - os: ubuntu-22.04
+            asset: OXIDE-Installer-linux
+            dist: dist/OXIDE-Installer
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install pyinstaller -r installer/requirements.txt
+      - name: Test the installer core
+        working-directory: installer
+        shell: bash
+        run: |
+          curl -sSL -o fw.syx "https://github.com/${{ github.repository }}/releases/latest/download/$(curl -s https://api.github.com/repos/${{ github.repository }}/releases/latest | python -c 'import json,sys; print([a["name"] for a in json.load(sys.stdin)["assets"] if a["name"].endswith(".syx")][0])')"
+          python test_core.py fw.syx fw.syx
+      - name: Build
+        working-directory: installer
+        run: pyinstaller --onefile --windowed --name OXIDE-Installer --hidden-import rtmidi oxide_installer.py
+      - name: Name the file
+        shell: bash
+        run: cp "installer/${{ matrix.dist }}" "${{ matrix.asset }}"
+      - name: Attach to the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: gh release upload "$TAG" "${{ matrix.asset }}" --clobber --repo "${{ github.repository }}"

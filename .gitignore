@@ -5,3 +5,7 @@
 __pycache__/
 *.pyc
 /preview/preview
+/installer/*.syx
+/installer/bad*
+/installer/dist/
+/installer/*.spec

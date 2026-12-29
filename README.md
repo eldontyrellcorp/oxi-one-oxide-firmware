@@ -80,14 +80,34 @@ are not photos of the unit.)*
 
 ## Install
 
-### What you need
+### The easy way: OXIDE Installer (Windows and Linux)
+
+Download **OXIDE-Installer-windows.exe** or **OXIDE-Installer-linux** from the
+[latest release](https://github.com/eldontyrellcorp/oxi-one-oxide-firmware/releases/latest) and run it (on Linux:
+`chmod +x OXIDE-Installer-linux` first). It finds the newest OXIDE release on GitHub (older ones are in the drop-down),
+downloads it, checks its checksum, and uploads it to your OXI ONE:
+
+1. Switch the OXI ONE off, connect it by USB, hold **Mute** and switch it on (the screen stays blank).
+2. When the installer shows green ("found in bootloader mode"), press **Install on my OXI ONE** and confirm.
+3. Wait for "Done". The unit restarts into OXIDE. To go back to the official firmware, install its update with the OXI app.
+
+It uses the same update channel as the official updates (the SDK's bootloader protocol) and nothing else: it never
+touches the bootloader or your projects. **Use a file...** installs a `.syx`/`.bin` you built yourself. Windows may show a
+SmartScreen warning because the program is not code-signed; the source is in `installer/`.
+Without the window: `python3 installer/oxide_installer.py --cli` (installs the latest) or `--list`, `--check FILE`.
+Run it from source with Python 3.9+, Tk, and `pip install -r installer/requirements.txt` (on Linux, `amidi` from
+alsa-utils is used when present). Tests: `python3 installer/test_core.py FIRMWARE.syx FIRMWARE.bin`.
+
+### Building it yourself
+
+#### What you need
 
 - An OXI ONE **MK1** and a USB data cable (a charge-only cable will not work).
 - The [Arm GNU Toolchain](https://developer.arm.com/downloads/-/arm-gnu-toolchain-downloads) (`arm-none-eabi-gcc`).
 - CMake 3.20 or newer, Python 3, and `python-rtmidi` (`pip install -r sdk/tools/requirements.txt`) for the upload tool.
 - The OXI ONE MK1 SDK **checked out next to this repository as `sdk/`, with its submodules**.
 
-### Get the code
+#### Get the code
 
 ```sh
 mkdir oxi && cd oxi
@@ -98,7 +118,7 @@ cd firmware
 
 The build expects the SDK at `../sdk` (change it with `-DOXI_ONE_SDK_DIR=/path/to/sdk`).
 
-### Build
+#### Build
 
 ```sh
 export ARM_TOOLCHAIN_DIR=/path/to/arm-gnu-toolchain   # not needed if arm-none-eabi-gcc is on your PATH
@@ -109,7 +129,7 @@ cmake --build build --parallel
 The result is `build/oxide.bin`. `-DOXIDE_DEBUG=OFF` builds without the SDK's USB debug interface (the default build has it,
 for development).
 
-### Flash
+#### Flash
 
 1. Switch the OXI ONE **off**, hold **Mute**, switch it **on**. The display stays blank and a USB MIDI port called
    **OXI ONE FW Update** appears.
@@ -123,7 +143,7 @@ through ALSA's raw MIDI device and blocks instead of overflowing:
 python3 -I tools/oxi_flash_raw.py build/oxide.bin
 ```
 
-### Going back to the official firmware
+#### Going back to the official firmware
 
 Bootloader mode works whatever firmware is installed, so a bad build can always be replaced. Put the unit in bootloader mode
 (as above) and upload the official update file with `python3 ../sdk/tools/oxi_one_upload.py upload <official>.syx`.
@@ -593,6 +613,8 @@ that mode when you save; the extra notes of a non-Poly track are not kept. The f
 | `test/` | Host unit tests |
 | `preview/` | Renders the screens on a PC |
 | `tools/oxi_flash_raw.py` | Linux uploader through ALSA raw MIDI |
+| `installer/` | OXIDE Installer: the GUI (Tk) and its core (GitHub releases, checksum, MIDI upload) |
+| `.github/workflows/installer.yml` | Builds the installer for Windows and Linux and attaches it to a release |
 | `flash.sh` | Build, wait for bootloader mode, upload |
 | `docs/screens/` | The rendered screen images used in this README |
 

@@ -1,0 +1,391 @@
+"""OXIDE installer: the parts that do not need a screen.
+
+Finds releases of the OXIDE firmware on GitHub, downloads and checks one, and
+uploads it to an OXI ONE (MK1) that is in bootloader mode over USB MIDI.
+
+The update protocol (SysEx page format, ACK/NACK handshake) is the one of the
+official OXI ONE MK1 SDK, https://github.com/OXI-Instruments/OXI-ONE-MK1-SDK
+(MIT licence, Copyright (c) 2026 OXI Instruments), tools/oxi_one_upload.py.
+This file re-implements it so the installer can ship as a single program.
+It never touches anything but the bootloader's firmware-update channel.
+"""
+
+import hashlib
+import json
+import os
+import queue
+import re
+import select
+import shutil
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+REPO = "eldontyrellcorp/oxi-one-oxide-firmware"
+API = f"https://api.github.com/repos/{REPO}/releases"
+ALLOWED_HOSTS = ("github.com", "githubusercontent.com")
+USER_AGENT = "OXIDE-Installer"
+
+# --- protocol (same constants as the SDK tool) ------------------------------
+HEADER = bytes([0xF0, 0x00, 0x21, 0x5B, 0x00, 0x01])
+CMD_PAGE = bytes([0x00, 0x7E])
+CMD_RESET = bytes([0x00, 0x7F])
+END = 0xF7
+RESTART = HEADER + bytes([0x00, 0x55, END])
+EXIT = HEADER + bytes([0x00, 0x52, END])
+ACK = HEADER + bytes([0x00, 0x53, END])
+NACK = HEADER + bytes([0x00, 0x54, END])
+PAGE_SIZE = 2048
+APP_BASE = 0x08004000
+APP_MAX_SIZE = 512 * 1024 - 16 * 1024
+RAM_START, RAM_END = 0x20000000, 0x20020000
+BOOTLOADER_PORT = "OXI ONE FW Update"
+SETTLE_S = 0.2
+ACK_TIMEOUT_S = 4.0
+PAGE_MSG_LEN = len(HEADER) + len(CMD_PAGE) + (PAGE_SIZE + 1) * 2 + 1
+
+
+class InstallError(Exception):
+    pass
+
+
+# --- releases ---------------------------------------------------------------
+def _get(url, timeout=20):
+    parts = urllib.parse.urlparse(url)
+    host = parts.hostname or ""
+    if parts.scheme != "https" or not any(host == h or host.endswith("." + h) for h in ALLOWED_HOSTS):
+        raise InstallError(f"refusing to download from {url}")
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"})
+    try:
+        return urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        raise InstallError(f"GitHub answered {e.code} for {parts.path}") from e
+    except (urllib.error.URLError, OSError) as e:
+        raise InstallError("could not reach GitHub: check your internet connection") from e
+
+
+def list_releases(limit=10):
+    """Newest first. Each: {tag, name, notes, date, syx:{name,url,size}|None, bin:..., sums:...}."""
+    with _get(f"{API}?per_page={limit}") as r:
+        data = json.load(r)
+    out = []
+    for rel in data:
+        if rel.get("draft"):
+            continue
+        assets = {}
+        for a in rel.get("assets", []):
+            n = a["name"].lower()
+            info = {"name": a["name"], "url": a["browser_download_url"], "size": a.get("size", 0)}
+            if n.endswith(".syx"):
+                assets["syx"] = info
+            elif n.endswith(".bin") and "installer" not in n:
+                assets["bin"] = info
+            elif n == "sha256sums":
+                assets["sums"] = info
+        if "syx" not in assets and "bin" not in assets:
+            continue
+        out.append({
+            "tag": rel["tag_name"],
+            "name": rel.get("name") or rel["tag_name"],
+            "notes": rel.get("body") or "",
+            "date": (rel.get("published_at") or "")[:10],
+            "prerelease": bool(rel.get("prerelease")),
+            **assets,
+        })
+    return out
+
+
+def download(info, dest_dir, progress=None, cancel=None):
+    path = os.path.join(dest_dir, os.path.basename(info["name"]))
+    done = 0
+    with _get(info["url"], timeout=30) as r, open(path, "wb") as f:
+        total = int(r.headers.get("Content-Length") or info.get("size") or 0)
+        while True:
+            if cancel is not None and cancel.is_set():
+                raise InstallError("cancelled")
+            chunk = r.read(65536)
+            if not chunk:
+                break
+            f.write(chunk)
+            done += len(chunk)
+            if progress and total:
+                progress(done, total)
+    return path
+
+
+def expected_sha256(sums_text, filename):
+    for line in sums_text.splitlines():
+        m = re.match(r"^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$", line)
+        if m and m.group(2) == filename:
+            return m.group(1).lower()
+    return None
+
+
+def fetch_firmware(release, dest_dir, progress=None, cancel=None):
+    """Download the release's firmware and check it. Returns (path, messages, note)."""
+    info = release.get("syx") or release.get("bin")
+    path = download(info, dest_dir, progress, cancel)
+    note = "no checksum file in this release"
+    if release.get("sums"):
+        sums_path = download(release["sums"], dest_dir)
+        with open(sums_path, encoding="utf-8", errors="replace") as f:
+            want = expected_sha256(f.read(), info["name"])
+        if want is None:
+            raise InstallError(f"{info['name']} is not listed in the release's checksums")
+        got = hashlib.sha256(open(path, "rb").read()).hexdigest()
+        if got != want:
+            raise InstallError("the download is damaged (checksum mismatch); try again")
+        note = "checksum OK"
+    return path, load_messages(path), note
+
+
+# --- firmware file checks ---------------------------------------------------
+def _nibbles(data):
+    out = bytearray()
+    for b in data:
+        out += bytes((b >> 4, b & 15))
+    return bytes(out)
+
+
+def _check_image(image):
+    if len(image) < 8 or len(image) > APP_MAX_SIZE:
+        raise InstallError("this is not an OXI ONE firmware (wrong size)")
+    stack, reset = struct.unpack_from("<II", image)
+    if not RAM_START < stack <= RAM_END or not (reset & 1) or not APP_BASE <= (reset & ~1) < APP_BASE + APP_MAX_SIZE:
+        raise InstallError("this is not an OXI ONE MK1 firmware image")
+
+
+def build_messages(image):
+    _check_image(image)
+    msgs = []
+    for off in range(0, len(image), PAGE_SIZE):
+        page = image[off:off + PAGE_SIZE].ljust(PAGE_SIZE, b"\0")
+        msgs.append(HEADER + CMD_PAGE + _nibbles(page + bytes([sum(page) & 0xFF])) + bytes([END]))
+    msgs.append(HEADER + CMD_RESET + bytes([END]))
+    return msgs
+
+
+def split_syx(data):
+    msgs, start = [], None
+    for i, b in enumerate(data):
+        if b == 0xF0:
+            start = i
+        elif b == END and start is not None:
+            msgs.append(data[start:i + 1])
+            start = None
+    return msgs
+
+
+def verify_messages(msgs):
+    """Every page well-formed with a correct checksum, ending with the reset message."""
+    if len(msgs) < 2 or msgs[-1] != HEADER + CMD_RESET + bytes([END]):
+        raise InstallError("this file is not an OXI ONE update (.syx)")
+    first = None
+    for n, m in enumerate(msgs[:-1], 1):
+        if len(m) != PAGE_MSG_LEN or not m.startswith(HEADER + CMD_PAGE) or any(b > 0x7F for b in m[1:-1]):
+            raise InstallError(f"page {n} of the update file is malformed")
+        body = m[len(HEADER) + 2:-1]
+        page = bytes((body[i] << 4) | body[i + 1] for i in range(0, len(body), 2))
+        if sum(page[:PAGE_SIZE]) & 0xFF != page[PAGE_SIZE]:
+            raise InstallError(f"page {n} of the update file is corrupt")
+        if first is None:
+            first = page[:PAGE_SIZE]
+    if (len(msgs) - 1) * PAGE_SIZE > APP_MAX_SIZE:
+        raise InstallError("the update is too big for the OXI ONE")
+    _check_image(first)
+
+
+def load_messages(path):
+    with open(path, "rb") as f:
+        data = f.read()
+    if path.lower().endswith(".syx"):
+        msgs = split_syx(data)
+    else:
+        msgs = build_messages(data)
+    verify_messages(msgs)
+    return msgs
+
+
+# --- talking to the OXI ONE -------------------------------------------------
+def _import_rtmidi():
+    try:
+        import rtmidi
+        return rtmidi
+    except ImportError:
+        return None
+
+
+def _amidi_device():
+    """Linux: the raw MIDI device of the bootloader, or None."""
+    if not sys.platform.startswith("linux") or not shutil.which("amidi"):
+        return None
+    try:
+        out = subprocess.run(["amidi", "-l"], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for line in out.splitlines():
+        m = re.search(r"hw:(\d+),(\d+),(\d+)\s+(.*)", line)
+        if m and BOOTLOADER_PORT.lower() in m.group(4).lower():
+            dev = f"/dev/snd/midiC{m.group(1)}D{m.group(2)}"
+            return dev if os.path.exists(dev) else None
+    return None
+
+
+def bootloader_present():
+    """True when an OXI ONE in bootloader mode is connected."""
+    if _amidi_device():
+        return True
+    rt = _import_rtmidi()
+    if rt is None:
+        return False
+    try:
+        m = rt.MidiOut()
+        found = any(BOOTLOADER_PORT.lower() in p.lower() for p in m.get_ports())
+        m.delete() if hasattr(m, "delete") else None
+        return found
+    except Exception:
+        return False
+
+
+def midi_support_problem():
+    """A sentence to show the user when uploading cannot work at all, else None."""
+    if _amidi_device() or _import_rtmidi() is not None:
+        return None
+    if sys.platform.startswith("linux"):
+        return "Install python-rtmidi (pip install python-rtmidi) or alsa-utils (amidi)."
+    return "The MIDI library (python-rtmidi) is missing."
+
+
+class _RawLink:
+    """Linux raw MIDI device: blocks when the USB buffer is full instead of losing data."""
+
+    def __init__(self, dev):
+        self.fd = os.open(dev, os.O_RDWR)
+        self.buf = bytearray()
+
+    def send(self, msg):
+        view = memoryview(msg)
+        while view:
+            _, w, _ = select.select([], [self.fd], [], 5)
+            if not w:
+                raise InstallError("the OXI ONE stopped accepting data")
+            view = view[os.write(self.fd, view):]
+
+    def read(self, timeout):
+        end = time.monotonic() + timeout
+        while True:
+            s = self.buf.find(0xF0)
+            e = self.buf.find(0xF7, s) if s >= 0 else -1
+            if s >= 0 and e >= 0:
+                msg = bytes(self.buf[s:e + 1])
+                del self.buf[:e + 1]
+                return msg
+            left = end - time.monotonic()
+            if left <= 0:
+                return None
+            if select.select([self.fd], [], [], left)[0]:
+                self.buf += os.read(self.fd, 4096)
+
+    def drain(self):
+        while select.select([self.fd], [], [], 0)[0]:
+            os.read(self.fd, 4096)
+        self.buf.clear()
+
+    def close(self):
+        os.close(self.fd)
+
+
+class _RtLink:
+    def __init__(self, rt):
+        self.out, self.inp = rt.MidiOut(), rt.MidiIn()
+        self.inp.ignore_types(sysex=False)
+        self.q = queue.Queue()
+        for midi in (self.out, self.inp):
+            ports = midi.get_ports()
+            idx = [i for i, p in enumerate(ports) if BOOTLOADER_PORT.lower() in p.lower()]
+            if not idx:
+                raise InstallError("the OXI ONE is not in bootloader mode")
+            midi.open_port(idx[0])
+        self.inp.set_callback(lambda ev, _d: self.q.put(bytes(ev[0])))
+
+    def send(self, msg):
+        self.out.send_message(list(msg))
+
+    def read(self, timeout):
+        try:
+            return self.q.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def drain(self):
+        while not self.q.empty():
+            self.q.get_nowait()
+
+    def close(self):
+        for midi in (self.inp, self.out):
+            try:
+                midi.close_port()
+            except Exception:
+                pass
+
+
+def open_link():
+    dev = _amidi_device()
+    if dev:
+        try:
+            return _RawLink(dev)
+        except OSError:
+            pass  # no permission on the raw device: try the sequencer-free rtmidi route
+    rt = _import_rtmidi()
+    if rt is None:
+        raise InstallError(midi_support_problem() or "no MIDI support")
+    return _RtLink(rt)
+
+
+def upload(msgs, progress=None, cancel=None, link=None):
+    """Send verified messages to the bootloader. progress(done, total)."""
+    pages, final = msgs[:-1], msgs[-1]
+    link = link or open_link()
+    try:
+        time.sleep(SETTLE_S)
+        link.send(RESTART)  # restart the page counter after an interrupted upload
+        time.sleep(SETTLE_S)
+        link.drain()
+        for n, page in enumerate(pages, 1):
+            if cancel is not None and cancel.is_set():
+                raise InstallError("cancelled")
+            link.send(page)
+            while True:
+                reply = link.read(ACK_TIMEOUT_S)
+                if reply is None:
+                    raise InstallError(f"no answer to page {n} within {ACK_TIMEOUT_S:.0f} s")
+                if reply == ACK:
+                    break
+                if reply == NACK:
+                    raise InstallError(f"the OXI ONE refused page {n}")
+            if progress:
+                progress(n, len(pages))
+        link.send(final)
+        link.send(EXIT)
+    except BaseException:
+        try:
+            link.send(EXIT)
+        except Exception:
+            pass
+        raise
+    finally:
+        try:
+            link.close()
+        except Exception:
+            pass
+
+
+def run_in_thread(fn, *args):
+    t = threading.Thread(target=fn, args=args, daemon=True)
+    t.start()
+    return t
