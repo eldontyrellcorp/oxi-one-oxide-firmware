@@ -14,7 +14,7 @@ an LFO, live recording, per-track clock division, a song arranger, 20 named proj
 | | |
 |---|---|
 | Hardware | OXI ONE **MK1** only (the MKII has different hardware) |
-| Version | OXIDE 1.3 (shown in the Config menu as `OXIDE1.3`) |
+| Version | OXIDE 1.4 (shown in the Config menu as `OXIDE1.4`) |
 | Size | about 75 KB of the unit's flash |
 | Language | C (GNU C11), no RTOS, no dynamic memory |
 | Tests | host-side unit tests for the engine, the saved-project format, undo and Euclid (see [Development](#development)) |
@@ -391,6 +391,11 @@ to modulate a modular filter from a sequence while a MIDI track plays the notes.
 - **Keyboard** turns the pads into a live keyboard on the selected track (its MIDI channel and CV). Each pad is a scale degree:
   one degree up per column and a third (three degrees) up per row; scale roots are brighter. **Enc 2** scrolls the range. In a Chord
   track a pad plays the whole chord; in a Multitrack each row is a drum lane. Press Keyboard again to go back to the step view.
+- **Keyboard layouts.** In Keyboard view, **Enc 4** (the cell reads KEYS) picks how the pads are laid out, and the screen shows its name:
+  **SCALE** (the default: scale degrees, rows a third of the scale apart), **CHROM** (every semitone, rows a fourth apart, like a guitar or a Linnstrument),
+  **PIANO** (pairs of rows: white keys below, the black keys above them between the whites, each pair an octave higher, starting on the C at or below the bottom pad)
+  and **SCALE OCT** (scale degrees, rows an octave apart). CHROM and PIANO ignore the scale; roots are lit brighter in every layout, and black keys are dim.
+  Enc 2 still moves the whole keyboard (Mod = octave). Chord and Hold work in every layout; Multitrack tracks keep their drum rows. The layout is not saved with the project.
 - **Shift + Keyboard = Preview.** With Preview on (the default), pressing a pad in the step view also sounds it while the
   sequencer is stopped. With it off, step edits are silent. The Preview LED shows the state.
 - **Shift + Arp = Hold** (the Arp "hold" LED): keyboard notes stay on after you let go. Tap a latched pad again to turn it off; in a
@@ -584,7 +589,7 @@ track** come first, then the global rows.
 | | MIDI CLOCK | OFF, INT, ALWAYS |
 | | MIDI START | ON, OFF |
 | | PAD LEDS, BUTTON LED, SCREEN | Brightness |
-| | FIRMWARE | `OXIDE1.3` |
+| | FIRMWARE | `OXIDE1.4` |
 
 ---
 

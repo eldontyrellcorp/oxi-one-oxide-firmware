@@ -80,6 +80,8 @@ static int8_t audition[PADS_COLUMNS * PADS_ROWS];   /* note playing from a pad p
 typedef struct { uint8_t n; uint8_t note[SEQ_POLY]; uint8_t track; bool down, latched, arp; } kbd_pad_t;
 static kbd_pad_t kbd[PADS_ROWS][PADS_COLUMNS];
 static bool kbd_view, preview = true, hold_on;
+enum { KL_SCALE, KL_CHROM, KL_PIANO, KL_SCALE_OCT, KL_COUNT };     /* the layouts of the keyboard view */
+static uint8_t kbd_layout = KL_SCALE;
 
 /* Arp and LFO buttons: a tap switches the effect on or off for the selected track; while one is held the
  * four encoders edit its settings (and then letting go changes nothing). */
@@ -1080,7 +1082,7 @@ static void menu_text(int i, char *name, char *value, char *section)
         break;
     default:
         snprintf(name, 12, "FIRMWARE");
-        snprintf(value, 9, "OXIDE1.3");
+        snprintf(value, 9, "OXIDE1.4");
         break;
     }
     snprintf(section, 12, "%s", sec);
@@ -1310,8 +1312,51 @@ static void audition_off(int x, int y)
     *a = -1;
 }
 
-/* ---- keyboard view: the pad at (x, y) is scale degree base + x + 3 per row up (rows are thirds) */
-static int kbd_degree(int x, int y) { return base_deg + x + 3 * (PADS_ROWS - 1 - y); }
+/*
+ * ---- keyboard view. The layout decides what the pad at (x, y) plays (y = 0 is the top row):
+ *  SCALE      scale degree base + x + 3 per row up (rows are thirds)
+ *  CHROM      every semitone: +1 per pad, +5 (a fourth) per row up, like a guitar or a Linnstrument
+ *  PIANO      pairs of rows: the lower row of a pair holds the white keys (16 of them), the upper row the black keys
+ *             above them; every pair is an octave higher. It starts on the C at or below the bottom pad
+ *  SCALE OCT  scale degree base + x + one octave of the scale per row up
+ */
+static const char *const kbd_layout_names[KL_COUNT] = {"SCALE", "CHROMATIC", "PIANO", "SCALE OCT"};
+
+static int kbd_degree(int x, int y)
+{
+    int row = PADS_ROWS - 1 - y;
+    return base_deg + x + (kbd_layout == KL_SCALE_OCT ? scales[scale_i].count : 3) * row;
+}
+
+/* The note a keyboard pad plays, or -1 for a pad that plays nothing. *black is set for a black piano key. */
+static int kbd_note(int x, int y, bool *black)
+{
+    static const uint8_t white[7] = {0, 2, 4, 5, 7, 9, 11};
+    int row = PADS_ROWS - 1 - y, n;
+    if (black) {
+        *black = false;
+    }
+    if (kbd_layout == KL_CHROM) {
+        n = deg_note(base_deg) + x + 5 * row;
+    } else if (kbd_layout == KL_PIANO) {
+        int c = deg_note(base_deg) / 12 * 12 + 12 * (row / 2);
+        if (row % 2 == 0) {
+            n = c + (x / 7) * 12 + white[x % 7];
+        } else {
+            int w = x % 7;                              /* a black key sits above the white key's right edge */
+            if (w == 2 || w == 6) {
+                return -1;                              /* no black key after E and B */
+            }
+            n = c + (x / 7) * 12 + white[w] + 1;
+            if (black) {
+                *black = true;
+            }
+        }
+    } else {
+        n = deg_note(kbd_degree(x, y));
+    }
+    return n < 0 || n > 127 ? -1 : n;
+}
 
 static int kbd_pad_notes(int x, int y, uint8_t out[SEQ_POLY])
 {
@@ -1320,8 +1365,8 @@ static int kbd_pad_notes(int x, int y, uint8_t out[SEQ_POLY])
         out[0] = tr->lane_note[PADS_ROWS - 1 - y];
         return 1;
     }
-    int n = deg_note(kbd_degree(x, y));
-    if (n > 127) {
+    int n = kbd_note(x, y, NULL);
+    if (n < 0) {
         return 0;
     }
     if (tr->mode == SEQ_MODE_CHORD) {                   /* the whole chord, no strum */
@@ -1503,7 +1548,7 @@ static void kbd_pad(const control_event_t *e)
             out_note_on(NULL, cur, notes[i], cur_pat()->def_vel);
         }
     }
-    rec_begin(&rec_pad[e->y][e->x], multi_track() ? PADS_ROWS - 1 - e->y : deg_note(kbd_degree(e->x, e->y)));
+    rec_begin(&rec_pad[e->y][e->x], multi_track() ? PADS_ROWS - 1 - e->y : kbd_note(e->x, e->y, NULL));
 }
 
 static int root_note(void) { return clampi(deg_note(base_deg), 0, 127); }   /* bottom pad */
@@ -2457,6 +2502,10 @@ static void on_encoders(void)
             }
             st->prob = (uint8_t)clampi(st->prob + d * 5, 0, 100);
             held.edited = true;
+        } else if (kbd_view && !multi_track()) {
+            kbd_release_all();                  /* the pads change meaning */
+            kbd_layout = (uint8_t)clampi(kbd_layout + d, 0, KL_COUNT - 1);
+            set_status(kbd_layout_names[kbd_layout]);
         } else {
             p->dir = (uint8_t)(((int)p->dir + d) % SEQ_DIR_COUNT + SEQ_DIR_COUNT) % SEQ_DIR_COUNT;
         }
@@ -2551,6 +2600,10 @@ static void fill_cells(ui_model_t *m, bool shift)
         snprintf(m->value[2], 9, "%d", st ? st->gate : p->def_gate);
         if (st) {
             snprintf(m->value[3], 9, "%d%%", st->prob);
+        } else if (kbd_view && !multi_track()) {
+            m->label[3] = "KEYS";
+            static const char *const short_names[KL_COUNT] = {"SCALE", "CHROM", "PIANO", "SC OCT"};
+            snprintf(m->value[3], 9, "%s", short_names[kbd_layout]);
         } else {
             snprintf(m->value[3], 9, "%s", dir_names[p->dir]);
         }
@@ -2606,7 +2659,7 @@ static void build_model(ui_model_t *m, uint32_t now)
         }
     } else if (kbd_view) {
         snprintf(m->info, sizeof(m->info), "%s %s %s%s", rec_armed ? "REC" : "KEYS", note_names[root],
-                 scales[scale_i].abbr, hold_on ? " HOLD" : "");
+                 multi_track() ? scales[scale_i].abbr : kbd_layout_names[kbd_layout], hold_on ? " HOLD" : "");
     } else if (matrix_track()) {
         const seq_matrix_t *mx = &seq.track[cur].mx;
         snprintf(m->info, sizeof(m->info), "%s %s LEN %d", mx_names[mx_sel],
@@ -2864,7 +2917,11 @@ static void draw_leds(void)
                 continue;
             }
             if (kbd_view) {                         /* playable pads: roots brighter, sounding pads full */
-                int div = multi_track() ? 8 : (kbd_degree(x, y) % sc->count == 0 ? 3 : 14);
+                bool black = false;
+                int kn = multi_track() ? 0 : kbd_note(x, y, &black);
+                int div = multi_track() ? 8 : kn < 0 ? 255 : (kbd_layout == KL_SCALE || kbd_layout == KL_SCALE_OCT)
+                                                              ? (kbd_degree(x, y) % sc->count == 0 ? 3 : 14)
+                                                              : kn % 12 == root ? 3 : black ? 24 : 12;
                 if (kbd[y][x].n) {
                     div = 1;
                 }
