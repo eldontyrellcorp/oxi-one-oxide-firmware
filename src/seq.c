@@ -25,6 +25,32 @@ void seq_pattern_clear(seq_pattern_t *p)
     }
 }
 
+void seq_mod_data_default(seq_mdata_t *d)
+{
+    d->len = 16;
+    d->div = SEQ_DIV_DEFAULT;
+    memset(d->val, 0, sizeof(d->val));
+}
+
+void seq_mod_route_default(seq_mroute_t *r, int lane)
+{
+    static const uint8_t cc[SEQ_MODL] = {74, 71, 1, 10};
+    *r = (seq_mroute_t){SEQ_MT_OFF, cc[lane % SEQ_MODL], 0, 127, 0, 0, {{SEQ_MD_OFF, 100, 0}, {SEQ_MD_OFF, 100, 0}}};
+}
+
+static void mod_init(seq_track_t *tr)
+{
+    for (int l = 0; l < SEQ_MODL; l++) {
+        seq_mod_route_default(&tr->mroute[l], l);
+        seq_mod_data_default(&tr->mdata[l]);
+        tr->mmuted[l] = false;
+        tr->mlast[l] = -1;
+        tr->mlive[l] = -1;
+        tr->mlive_step[l] = -1;
+        tr->mv[l] = 0;
+    }
+}
+
 void seq_init(seq_t *s, seq_io_t io)
 {
     memset(s, 0, sizeof(*s));
@@ -54,6 +80,7 @@ void seq_init(seq_t *s, seq_io_t io)
         s->track[t].lock_val = -1;
         static const uint8_t gm[SEQ_LANES] = {36, 38, 42, 46, 39, 41, 45, 49};   /* kick, snare, hats, clap, toms, crash */
         memcpy(s->track[t].lane_note, gm, SEQ_LANES);
+        mod_init(&s->track[t]);
     }
     seq_song_default(&s->song);
     s->opts = (seq_opts_t){2, 1, 1};
@@ -96,6 +123,10 @@ void seq_reset(seq_t *s)
         s->track[t].restart = false;
         s->track[t].lock_val = -1;
         s->track[t].lfo_cc = -1;
+        for (int l = 0; l < SEQ_MODL; l++) {
+            s->track[t].mlast[l] = -1;              /* the lanes send their first value again */
+            s->track[t].mlive[l] = -1;
+        }
         s->track[t].pos = -1;
         s->track[t].back = false;
         s->track[t].pending = false;
@@ -464,6 +495,104 @@ static void play_window(const seq_t *s, const seq_track_t *tr, int *lo, int *hi)
 static uint8_t pat_tmp_a[SEQ_PAT_MAX] SEQ_CCM;
 static uint8_t pat_tmp_b[SEQ_PAT_MAX] SEQ_CCM;
 
+static int mod_len(const seq_mdata_t *d) { return d->len < 1 ? 1 : d->len > SEQ_MOD_STEPS ? SEQ_MOD_STEPS : d->len; }
+
+static bool mod_blank(const seq_mdata_t *d)
+{
+    if (d->len != 16 || d->div != SEQ_DIV_DEFAULT) {
+        return false;
+    }
+    for (int i = 0; i < SEQ_MOD_STEPS; i++) {
+        if (d->val[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* A track's modulation lanes that are not blank: a map byte, then each lane's length, division and values. */
+static unsigned mod_pack(const seq_track_t *tr, uint8_t *out)
+{
+    unsigned n = 1;
+    uint8_t map = 0;
+    for (int l = 0; l < SEQ_MODL; l++) {
+        if (!mod_blank(&tr->mdata[l])) {
+            map |= (uint8_t)(1u << l);
+            out[n++] = (uint8_t)mod_len(&tr->mdata[l]);
+            out[n++] = tr->mdata[l].div;
+            memcpy(out + n, tr->mdata[l].val, (size_t)mod_len(&tr->mdata[l]));
+            n += (unsigned)mod_len(&tr->mdata[l]);
+        }
+    }
+    out[0] = map;
+    return n;
+}
+
+/* The opposite, from `avail` bytes (in NULL: all lanes blank). Returns the bytes used, or -1 when the data does not make sense. */
+static int mod_unpack(seq_track_t *tr, const uint8_t *in, unsigned avail)
+{
+    unsigned n = 0;
+    uint8_t map = 0;
+    if (in) {
+        if (avail < 1 || (in[0] & 0xF0)) {
+            return -1;
+        }
+        map = in[n++];
+    }
+    for (int l = 0; l < SEQ_MODL; l++) {
+        seq_mdata_t *d = &tr->mdata[l];
+        seq_mod_data_default(d);
+        if ((map >> l) & 1) {
+            if (n + 2 > avail || in[n] < 1 || in[n] > SEQ_MOD_STEPS || n + 2 + in[n] > avail) {
+                return -1;
+            }
+            d->len = in[n++];
+            d->div = in[n] < SEQ_DIVS ? in[n] : SEQ_DIV_DEFAULT; n++;
+            for (int i = 0; i < d->len; i++) {
+                d->val[i] = in[n++] & 127;
+            }
+        }
+    }
+    return (int)n;
+}
+
+unsigned seq_mod_pack(const seq_t *s, uint8_t *out)
+{
+    unsigned n = 0;
+    bool any = false;
+    for (int t = 0; t < SEQ_TRACKS; t++) {
+        for (int l = 0; l < SEQ_MODL; l++) {
+            any |= !mod_blank(&s->track[t].mdata[l]);
+        }
+    }
+    if (!any) {
+        return 0;
+    }
+    for (int t = 0; t < SEQ_TRACKS; t++) {
+        n += mod_pack(&s->track[t], out + n);
+    }
+    return n;
+}
+
+bool seq_mod_unpack(seq_t *s, const uint8_t *in, unsigned len)
+{
+    unsigned n = 0;
+    if (len == 0) {
+        in = NULL;
+    }
+    for (int t = 0; t < SEQ_TRACKS; t++) {
+        int u = mod_unpack(&s->track[t], in ? in + n : NULL, len - n);
+        if (u < 0) {
+            for (int k = 0; k < SEQ_TRACKS; k++) {
+                mod_unpack(&s->track[k], NULL, 0);
+            }
+            return false;
+        }
+        n += (unsigned)u;
+    }
+    return n == len;
+}
+
 static bool step_blank(const seq_step_t *st)
 {
     if (st->lock != SEQ_LOCK_NONE) {
@@ -490,7 +619,11 @@ unsigned seq_pattern_pack(const seq_t *s, uint8_t *out)
         const seq_pattern_t *p = &tr->pat;
         bool poly = tr->mode == SEQ_MODE_POLY || tr->mode == SEQ_MODE_MULTI;
         bool mx = tr->mode == SEQ_MODE_MATRIX;
-        out[n++] = (uint8_t)((poly ? 1 : 0) | (mx ? 2 : 0));
+        uint8_t lanes = 0;
+        for (int l = 0; l < SEQ_MODL; l++) {
+            lanes |= (uint8_t)(!mod_blank(&tr->mdata[l]) << l);
+        }
+        out[n++] = (uint8_t)((poly ? 1 : 0) | (mx ? 2 : 0) | (lanes ? 4 : 0));
         out[n++] = p->length;
         out[n++] = p->dir;
         out[n++] = p->def_vel;
@@ -518,6 +651,9 @@ unsigned seq_pattern_pack(const seq_t *s, uint8_t *out)
             memcpy(out + n, tr->mx.len, SEQ_MX); n += SEQ_MX;
             memcpy(out + n, tr->mx.speed, SEQ_MX); n += SEQ_MX;
         }
+        if (lanes) {
+            n += mod_pack(tr, out + n);
+        }
     }
     return n;
 }
@@ -534,7 +670,7 @@ static bool pat_walk(const uint8_t *in, unsigned len, bool *any)
             return false;
         }
         uint8_t flags = in[n];
-        if ((flags & ~3u) || in[n + 1] < 1 || in[n + 1] > SEQ_MAX_STEPS || in[n + 2] >= SEQ_DIR_COUNT) {
+        if ((flags & ~7u) || in[n + 1] < 1 || in[n + 1] > SEQ_MAX_STEPS || in[n + 2] >= SEQ_DIR_COUNT) {
             return false;
         }
         unsigned steps = 0;
@@ -545,6 +681,25 @@ static bool pat_walk(const uint8_t *in, unsigned len, bool *any)
         used |= steps > 0;
         if (n > len) {
             return false;
+        }
+        if (flags & 4) {                                        /* the modulation lanes */
+            if (n >= len || !(in[n] & 0x0F) || (in[n] & 0xF0)) {
+                return false;
+            }
+            uint8_t map = in[n++];
+            for (int l = 0; l < SEQ_MODL; l++) {
+                if (!((map >> l) & 1)) {
+                    continue;
+                }
+                if (n + 2 > len || in[n] < 1 || in[n] > SEQ_MOD_STEPS) {
+                    return false;
+                }
+                n += 2u + in[n];
+                if (n > len) {
+                    return false;
+                }
+            }
+            used = true;
         }
     }
     if (any) {
@@ -562,6 +717,9 @@ static void track_defaults(seq_track_t *tr)
     tr->pat.def_gate = 12;
     if (tr->mode == SEQ_MODE_MATRIX) {
         seq_matrix_default(&tr->mx);
+    }
+    for (int l = 0; l < SEQ_MODL; l++) {
+        seq_mod_data_default(&tr->mdata[l]);
     }
 }
 
@@ -611,6 +769,11 @@ bool seq_pattern_unpack(seq_t *s, const uint8_t *in, unsigned len)
             }
         } else if (tr->mode == SEQ_MODE_MATRIX) {
             seq_matrix_default(&tr->mx);
+        }
+        if (flags & 4) {
+            n += (unsigned)mod_unpack(tr, in + n, len - n);
+        } else {
+            mod_unpack(tr, NULL, 0);
         }
     }
     return true;
@@ -753,6 +916,9 @@ bool seq_pattern_wipe(seq_t *s, int n)
         uint8_t len = p->length, dir = p->dir, vel = p->def_vel, gate = p->def_gate;
         seq_pattern_clear(p);
         p->length = len; p->dir = dir; p->def_vel = vel; p->def_gate = gate;
+        for (int l = 0; l < SEQ_MODL; l++) {
+            seq_mod_data_default(&s->track[t].mdata[l]);
+        }
     }
     s->pattern_gen++;
     return true;
@@ -764,6 +930,11 @@ bool seq_pattern_used(const seq_t *s, int n)
         for (int t = 0; t < SEQ_TRACKS; t++) {
             for (int i = 0; i < SEQ_MAX_STEPS; i++) {
                 if (!step_blank(&s->track[t].pat.steps[i])) {
+                    return true;
+                }
+            }
+            for (int l = 0; l < SEQ_MODL; l++) {
+                if (!mod_blank(&s->track[t].mdata[l])) {
                     return true;
                 }
             }
@@ -983,6 +1154,138 @@ static uint32_t elapsed_ticks(const seq_t *s)
     return s->slot * SEQ_STEP_TICKS + s->phase;
 }
 
+/* ---------------------------------------------------------------- modulation lanes */
+
+static const char *const mod_type_names[SEQ_MT_TYPES] = {"OFF", "CC", "BEND", "AFTER", "PROG"};
+static const char *const mod_target_names[SEQ_MD_COUNT] = {
+    "OFF", "VEL", "GATE", "PROB", "TRANSP", "ARP RATE", "ARP OCT", "ARP GATE", "LFO RATE", "LFO DEP", "LFO SHP", "CHORD"
+};
+const char *seq_mod_type_name(int v) { return mod_type_names[v < 0 || v >= SEQ_MT_TYPES ? 0 : v]; }
+const char *seq_mod_target_name(int v) { return mod_target_names[v < 0 || v >= SEQ_MD_COUNT ? 0 : v]; }
+
+static bool mroute_active(const seq_mroute_t *r)
+{
+    return r->type != SEQ_MT_OFF || r->cv || r->d[0].target != SEQ_MD_OFF || r->d[1].target != SEQ_MD_OFF;
+}
+
+
+int seq_mod_pos(const seq_t *s, int t, int l)
+{
+    const seq_mdata_t *d = &s->track[t].mdata[l];
+    return (int)((elapsed_ticks(s) / (uint32_t)seq_div_period(d->div)) % (uint32_t)mod_len(d));
+}
+
+int seq_mod_value(const seq_t *s, int t, int l)
+{
+    const seq_track_t *tr = &s->track[t];
+    const seq_mdata_t *d = &tr->mdata[l];
+    int len = mod_len(d), pos = seq_mod_pos(s, t, l);
+    if (tr->mlive[l] >= 0 && tr->mlive_step[l] == pos) {
+        return tr->mlive[l] * 1000 / 127;
+    }
+    int v = d->val[pos] & 127;
+    if (tr->mroute[l].smooth && tr->mroute[l].type != SEQ_MT_PROG) {      /* glide towards the next step */
+        uint32_t p = (uint32_t)seq_div_period(d->div);
+        int frac = (int)((elapsed_ticks(s) % p) * 1000u / p);
+        int nx = d->val[(pos + 1) % len] & 127;
+        return (v * 1000 + (nx - v) * frac) / 127;
+    }
+    return v * 1000 / 127;
+}
+
+void seq_mod_live(seq_t *s, int t, int l, int value)
+{
+    seq_track_t *tr = &s->track[t];
+    tr->mlive[l] = (int16_t)(value < 0 ? 0 : value > 127 ? 127 : value);
+    tr->mlive_step[l] = (int16_t)seq_mod_pos(s, t, l);
+}
+
+int seq_mod_cv(const seq_t *s, int out)
+{
+    for (int t = 0; t < SEQ_TRACKS; t++) {
+        for (int l = 0; l < SEQ_MODL; l++) {
+            const seq_mroute_t *r = &s->track[t].mroute[l];
+            if (r->cv == out + 1 && !s->track[t].mmuted[l]) {
+                int span = ((int)r->max - r->min) * s->track[t].mv[l];
+                int v = r->min + (span + (span < 0 ? -500 : 500)) / 1000;
+                return (v < 0 ? 0 : v > 127 ? 127 : v) * 1000 / 127;
+            }
+        }
+    }
+    return -1;
+}
+
+/* The lanes of a track: their values for this tick, sent out when they change. */
+static void mod_service(seq_t *s, int t)
+{
+    seq_track_t *tr = &s->track[t];
+    for (int l = 0; l < SEQ_MODL; l++) {
+        const seq_mroute_t *r = &tr->mroute[l];
+        if (!mroute_active(r) || tr->mmuted[l]) {
+            tr->mv[l] = 0;
+            continue;
+        }
+        int pm = seq_mod_value(s, t, l);
+        tr->mv[l] = (uint16_t)pm;
+        if (r->type == SEQ_MT_OFF) {
+            continue;
+        }
+        int span = ((int)r->max - r->min) * pm;
+        int out = r->min + (span + (span < 0 ? -500 : 500)) / 1000;
+        out = out < 0 ? 0 : out > 127 ? 127 : out;
+        if (out == tr->mlast[l]) {
+            continue;
+        }
+        tr->mlast[l] = (int16_t)out;
+        switch (r->type) {
+        case SEQ_MT_CC:
+            if (s->io.cc) {
+                s->io.cc(s->io.ctx, t, r->cc & 0x7F, (uint8_t)out);
+            }
+            break;
+        case SEQ_MT_BEND: {
+            int bend = out * 16383 / 127;
+            if (s->io.msg) {
+                s->io.msg(s->io.ctx, t, 0, (uint8_t)(bend & 127), (uint8_t)(bend >> 7));
+            }
+            break;
+        }
+        case SEQ_MT_AFTER:
+            if (s->io.msg) {
+                s->io.msg(s->io.ctx, t, 1, (uint8_t)out, 0);
+            }
+            break;
+        default:
+            if (s->io.msg) {
+                s->io.msg(s->io.ctx, t, 2, (uint8_t)out, 0);
+            }
+            break;
+        }
+    }
+}
+
+/* A parameter of track t with the lanes that aim at it applied: base + (offset + amount x the lane's value) % of range. */
+static int mod_param(const seq_t *s, int t, int target, int base, int range, int lo, int hi)
+{
+    const seq_track_t *tr = &s->track[t];
+    int sum = 0;                                    /* permille of the range */
+    for (int l = 0; l < SEQ_MODL; l++) {
+        if (tr->mmuted[l]) {
+            continue;
+        }
+        for (int k = 0; k < 2; k++) {
+            if (tr->mroute[l].d[k].target == target) {
+                sum += tr->mroute[l].d[k].offset * 10 + tr->mroute[l].d[k].amount * (int)tr->mv[l] / 100;
+            }
+        }
+    }
+    if (!sum) {
+        return base;
+    }
+    int v = base + range * sum / 1000;
+    return v < lo ? lo : v > hi ? hi : v;
+}
+
 int seq_mx_index(const seq_t *s, int t, int which)
 {
     const seq_matrix_t *m = &s->track[t].mx;
@@ -1077,6 +1380,16 @@ static int arp_period(const seq_arp_t *a)
 
 static int arp_period_now(const seq_t *s, int t);
 
+/* The track's arp with its rate, octaves and gate as the modulation lanes move them. */
+static seq_arp_t arp_eff(const seq_t *s, int t)
+{
+    seq_arp_t a = s->track[t].arp;
+    a.rate = (uint8_t)mod_param(s, t, SEQ_MD_ARP_RATE, a.rate, SEQ_ARP_RATES - 1, 0, SEQ_ARP_RATES - 1);
+    a.octaves = (uint8_t)mod_param(s, t, SEQ_MD_ARP_OCT, a.octaves, 3, 1, 4);
+    a.gate = (uint8_t)mod_param(s, t, SEQ_MD_ARP_GATE, a.gate, 90, 10, 100);
+    return a;
+}
+
 static void sort_bytes(uint8_t *a, int n)
 {
     for (int i = 1; i < n; i++) {
@@ -1143,7 +1456,11 @@ const char *seq_lfo_dest_name(int v) { return lfo_dest_names[v < 0 || v >= SEQ_L
 
 int seq_lfo_value(const seq_t *s, int t)
 {
-    const seq_lfo_t *l = &s->track[t].lfo;
+    seq_lfo_t eff = s->track[t].lfo;                /* its rate, depth and shape, as the modulation lanes move them */
+    eff.rate = (uint8_t)mod_param(s, t, SEQ_MD_LFO_RATE, eff.rate, SEQ_LFO_RATES - 1, 0, SEQ_LFO_RATES - 1);
+    eff.depth = (uint8_t)mod_param(s, t, SEQ_MD_LFO_DEPTH, eff.depth, 100, 0, 100);
+    eff.shape = (uint8_t)mod_param(s, t, SEQ_MD_LFO_SHAPE, eff.shape, SEQ_LFO_SHAPES - 1, 0, SEQ_LFO_SHAPES - 1);
+    const seq_lfo_t *l = &eff;
     unsigned period = lfo_periods[l->rate < SEQ_LFO_RATES ? l->rate : 4];
     uint32_t e = elapsed_ticks(s);
     int ph = (int)((e % period) * 1024u / period);          /* 0-1023 */
@@ -1181,6 +1498,11 @@ int seq_lfo_value(const seq_t *s, int t)
 static int lfo_apply(const seq_t *s, int t, int dest, int value, int lo, int hi)
 {
     const seq_lfo_t *l = &s->track[t].lfo;
+    if (dest == SEQ_LFO_VEL) {                      /* the modulation lanes aimed at velocity and gate */
+        value = mod_param(s, t, SEQ_MD_VEL, value, 127, lo, hi);
+    } else if (dest == SEQ_LFO_GATE) {
+        value = mod_param(s, t, SEQ_MD_GATE, value, 96, lo, hi);
+    }
     if (!l->on || l->dest != dest) {
         return value;
     }
@@ -1209,7 +1531,8 @@ static void arp_emit(seq_t *s, int t, const uint8_t *src, int n, uint8_t vel)
 {
     seq_track_t *tr = &s->track[t];
     uint8_t list[SEQ_ARP_MAXNOTES];
-    int m = arp_build(&tr->arp, src, n, list);
+    seq_arp_t ea = arp_eff(s, t);
+    int m = arp_build(&ea, src, n, list);
     if (m == 0) {
         return;
     }
@@ -1221,7 +1544,7 @@ static void arp_emit(seq_t *s, int t, const uint8_t *src, int n, uint8_t vel)
         s->io.note_off(s->io.ctx, t, v->note);
     }
     int period = arp_period_now(s, t);
-    int g = period * (tr->arp.gate < 10 ? 10 : tr->arp.gate > 100 ? 100 : tr->arp.gate) / 100;
+    int g = period * (ea.gate < 10 ? 10 : ea.gate > 100 ? 100 : ea.gate) / 100;
     v->note = list[idx];
     v->vel = (uint8_t)lfo_apply(s, t, SEQ_LFO_VEL, vel, 1, 127);
     v->gate = (uint16_t)(g < 1 ? 1 : g);
@@ -1231,10 +1554,17 @@ static void arp_emit(seq_t *s, int t, const uint8_t *src, int n, uint8_t vel)
 }
 
 /* The arp's step now: its rate, sped up or slowed down by an LFO aimed at it. */
+static int arp_period_eff(const seq_t *s, int t)
+{
+    seq_arp_t ea = arp_eff(s, t);
+    return arp_period(&ea);
+}
+
 static int arp_period_now(const seq_t *s, int t)
 {
     const seq_track_t *tr = &s->track[t];
-    int p = arp_period(&tr->arp);
+    seq_arp_t ea = arp_eff(s, t);
+    int p = arp_period(&ea);
     if (tr->lfo.on && tr->lfo.dest == SEQ_LFO_ARP) {
         p = p * (1000 - seq_lfo_value(s, t) / 2) / 1000;
         p = p < 3 ? 3 : p;
@@ -1251,7 +1581,7 @@ static void arp_service(seq_t *s, int t)
         }
         if (tr->arp_cnt == 0 && !tr->muted) {
             bool free_run = tr->lfo.on && tr->lfo.dest == SEQ_LFO_ARP;
-            if (free_run || elapsed_ticks(s) % (uint32_t)arp_period(&tr->arp) == 0) {
+            if (free_run || elapsed_ticks(s) % (uint32_t)arp_period_eff(s, t) == 0) {
                 arp_emit(s, t, tr->live, tr->live_n, tr->live_vel);
                 tr->arp_cnt = (uint8_t)arp_period_now(s, t);
             }
@@ -1329,7 +1659,7 @@ static void matrix_service(seq_t *s, int t)
     }
     int oct = (m->cell[MX_NOTE][seq_mx_index(s, t, MX_NOTE)] >> 3) & 3;
     int pitch = mx_pitch(s, t, lvl[MX_NOTE] + (lvl[MX_INTERVAL] - 3), oct > 2 ? 2 : oct);
-    pitch += song_transpose(s);
+    pitch += song_transpose(s) + mod_param(s, t, SEQ_MD_TRANSPOSE, 0, 24, -127, 127);
     if (pitch < 0 || pitch > 127) {
         return;
     }
@@ -1456,7 +1786,9 @@ static void trigger(seq_t *s, int t)
         return;
     }
     if (tr->mode == SEQ_MODE_CHORD) {
-        count = seq_chord_notes(notes[0], &tr->chord, notes);
+        seq_chord_t ch = tr->chord;
+        ch.type = (uint8_t)mod_param(s, t, SEQ_MD_CHORD, ch.type, SEQ_CHORD_TYPES - 1, 0, SEQ_CHORD_TYPES - 1);
+        count = seq_chord_notes(notes[0], &ch, notes);
         if (count == 0) {
             return;
         }
@@ -1472,7 +1804,7 @@ static void trigger(seq_t *s, int t)
             return;
         }
     }
-    int tp = tr->mode == SEQ_MODE_MULTI ? 0 : song_transpose(s);    /* the song's transpose; drums keep their notes */
+    int tp = tr->mode == SEQ_MODE_MULTI ? 0 : song_transpose(s) + mod_param(s, t, SEQ_MD_TRANSPOSE, 0, 24, -127, 127);    /* the song's and the lanes' transpose; drums keep their notes */
     if (tp) {
         int n = 0;
         for (int i = 0; i < count; i++) {
@@ -1486,7 +1818,8 @@ static void trigger(seq_t *s, int t)
             return;
         }
     }
-    if (st->prob < 100 && seq_random(s) % 100 >= st->prob) {
+    int prob = mod_param(s, t, SEQ_MD_PROB, st->prob, 100, 0, 100);
+    if (prob < 100 && (int)(seq_random(s) % 100) >= prob) {
         return;
     }
     seq_release_track(s, t);    /* a new step cuts the previous one */
@@ -1587,6 +1920,7 @@ void seq_tick(seq_t *s)
                 s->io.note_off(s->io.ctx, t, vo->note);
             }
         }
+        mod_service(s, t);
         lfo_service(s, t);
         ratchet_service(s, t);
         if (tr->mode == SEQ_MODE_MATRIX) {

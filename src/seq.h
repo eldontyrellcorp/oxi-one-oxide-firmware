@@ -198,6 +198,34 @@ typedef struct {
     uint8_t delay;              /* ticks until note-on (a strummed chord note), 0 = none pending */
 } seq_voice_t;
 
+/*
+ * Modulation lanes: SEQ_MODL per track, each its own looping row of up to SEQ_MOD_STEPS values (0-127) with a length and a
+ * clock division of its own (so a 5-step lane can run against a 16-step sequence). A lane's values, length and division
+ * belong to the pattern (seq_mdata_t); where it goes belongs to the project (seq_mroute_t): out as a control change, pitch
+ * bend, channel aftertouch or program change, to a CV output, and into up to two internal parameters of its track.
+ */
+#define SEQ_MODL            4
+#define SEQ_MOD_STEPS       128
+enum { SEQ_MT_OFF, SEQ_MT_CC, SEQ_MT_BEND, SEQ_MT_AFTER, SEQ_MT_PROG, SEQ_MT_TYPES };
+enum {
+    SEQ_MD_OFF, SEQ_MD_VEL, SEQ_MD_GATE, SEQ_MD_PROB, SEQ_MD_TRANSPOSE, SEQ_MD_ARP_RATE, SEQ_MD_ARP_OCT, SEQ_MD_ARP_GATE,
+    SEQ_MD_LFO_RATE, SEQ_MD_LFO_DEPTH, SEQ_MD_LFO_SHAPE, SEQ_MD_CHORD, SEQ_MD_COUNT
+};
+typedef struct { uint8_t target; int8_t amount, offset; } seq_mdest_t;    /* amount and offset: -100..100 % of the target's range */
+typedef struct {
+    uint8_t type;               /* SEQ_MT_* */
+    uint8_t cc;                 /* control change number (type CC) */
+    uint8_t min, max;           /* the lane's 0-127 values are scaled into min..max (max below min inverts) */
+    uint8_t smooth;             /* glide between steps instead of stepping */
+    uint8_t cv;                 /* 0 = none, 1-8 = also drive that CV output (0 to +5 V) */
+    seq_mdest_t d[2];
+} seq_mroute_t;
+typedef struct {
+    uint8_t len;                /* 1-SEQ_MOD_STEPS */
+    uint8_t div;                /* clock division, 0 .. SEQ_DIVS-1 */
+    uint8_t val[SEQ_MOD_STEPS];
+} seq_mdata_t;
+
 typedef struct {
     seq_pattern_t pat;
     bool muted;
@@ -234,6 +262,13 @@ typedef struct {
     uint8_t live_n, live_vel;       /* notes held on the keyboard and fed to the arp */
     uint8_t live[8];
     int16_t lfo_cc;                 /* last control change value sent, -1 = none yet */
+    seq_mroute_t mroute[SEQ_MODL];
+    seq_mdata_t mdata[SEQ_MODL];
+    bool mmuted[SEQ_MODL];          /* a lane silenced for the moment (not saved) */
+    int16_t mlast[SEQ_MODL];        /* the last value sent out, -1 = none yet */
+    int16_t mlive[SEQ_MODL];        /* a value set by hand (a macro knob), -1 = none; it holds until the lane moves on to the next step */
+    int16_t mlive_step[SEQ_MODL];
+    uint16_t mv[SEQ_MODL];          /* the lane's value now, 0-1000 */
     int8_t pos;                 /* step played last, -1 before the first */
     bool back;                  /* ping-pong is going backwards */
     bool pending;               /* the step at pos still has to be triggered (swing) */
@@ -245,6 +280,8 @@ typedef struct {
     void (*note_off)(void *ctx, int track, uint8_t note);
     void *ctx;
     void (*cc)(void *ctx, int track, uint8_t cc, uint8_t value);    /* may be NULL */
+    /* kind 0: pitch bend (d1 = low 7 bits, d2 = high 7 bits), 1: channel aftertouch (d1), 2: program change (d1). May be NULL. */
+    void (*msg)(void *ctx, int track, uint8_t kind, uint8_t d1, uint8_t d2);
 } seq_io_t;
 
 /*
@@ -254,8 +291,8 @@ typedef struct {
  * unit); with no pool there is just the one pattern.
  */
 #define SEQ_PATTERNS        16
-#define SEQ_BANK_POOL       40000u
-#define SEQ_BANK_STREAM_MAX (SEQ_PATTERNS * 4u + SEQ_BANK_POOL)
+#define SEQ_BANK_POOL       36000u
+#define SEQ_BANK_STREAM_MAX (SEQ_PATTERNS * 4u + SEQ_BANK_POOL + SEQ_MOD_TAIL_MAX)   /* table, pool, and the live pattern's lanes */
 typedef struct {
     uint16_t off[SEQ_PATTERNS], len[SEQ_PATTERNS];     /* where each stored pattern is in data[]; len 0 = nothing stored (empty) */
     uint16_t used;
@@ -281,6 +318,17 @@ typedef struct {
     seq_opts_t opts;
 } seq_t;
 
+void seq_mod_data_default(seq_mdata_t *d);
+void seq_mod_route_default(seq_mroute_t *r, int lane);
+#define SEQ_MOD_TAIL_MAX    (SEQ_TRACKS * (1u + SEQ_MODL * (2u + SEQ_MOD_STEPS)))
+unsigned seq_mod_pack(const seq_t *s, uint8_t *out);        /* the lanes of the live pattern (0 bytes when all are blank), for saving */
+bool seq_mod_unpack(seq_t *s, const uint8_t *in, unsigned len);     /* len 0 = all blank; false (and all blank) when the data is bad */
+int seq_mod_value(const seq_t *s, int t, int lane);         /* the lane's value now, 0-1000 (a macro's value while it holds) */
+int seq_mod_pos(const seq_t *s, int t, int lane);           /* the step it is on */
+int seq_mod_cv(const seq_t *s, int out);                    /* what CV output out (0-7) carries, 0-1000, or -1 when no lane drives it */
+void seq_mod_live(seq_t *s, int t, int lane, int value);    /* set the lane by hand (0-127) until it reaches its next step */
+const char *seq_mod_type_name(int type);
+const char *seq_mod_target_name(int target);
 void seq_bank_clear(seq_bank_t *b);
 bool seq_pattern_select(seq_t *s, int n);                   /* false: no pool, or the pool is full (nothing changes) */
 bool seq_pattern_copy(seq_t *s, int from, int to);          /* false: the pool is full */
@@ -288,7 +336,7 @@ bool seq_pattern_wipe(seq_t *s, int n);                     /* make the pattern 
 bool seq_pattern_used(const seq_t *s, int n);               /* holds any notes or locks */
 unsigned seq_pattern_pack(const seq_t *s, uint8_t *out);    /* the live pattern, packed (at most SEQ_PAT_MAX bytes) */
 bool seq_pattern_unpack(seq_t *s, const uint8_t *in, unsigned len);
-#define SEQ_PAT_MAX         (SEQ_TRACKS * (14u + SEQ_MAX_STEPS * 9u + 90u))
+#define SEQ_PAT_MAX         (SEQ_TRACKS * (14u + SEQ_MAX_STEPS * 9u + 90u + 1u + SEQ_MODL * (2u + SEQ_MOD_STEPS)))
 /* A pool read back from the flash must hold together before it is used. */
 bool seq_bank_valid(const seq_bank_t *b);
 

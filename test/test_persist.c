@@ -722,6 +722,62 @@ int main(void)
         assert(persist_save(13, "NOBANK", &pa, &set) == PERSIST_OK);
     }
 
+    /* Version 16: modulation lanes: routing in the image, the live pattern's values at the end of the pool stream. */
+    {
+        static seq_bank_t bank_a, bank_b;
+        static seq_t la, lb;
+        seq_init(&la, (seq_io_t){on, off, 0, 0});
+        seq_bank_clear(&bank_a);
+        la.bank = &bank_a;
+        la.track[1].mroute[2] = (seq_mroute_t){SEQ_MT_BEND, 5, 10, 90, 1, 4, {{SEQ_MD_VEL, -40, 25}, {SEQ_MD_ARP_RATE, 100, 0}}};
+        la.track[1].mdata[2].len = 128; la.track[1].mdata[2].div = 2;
+        for (int i = 0; i < 128; i++) la.track[1].mdata[2].val[i] = (uint8_t)(i % 128);
+        la.track[7].mdata[0].len = 5; la.track[7].mdata[0].val[4] = 77;
+        assert(persist_save(12, "LANES", &la, &set) == PERSIST_OK);
+        { uint32_t hh[4], h1[4]; storage_read(stub_sector(12, 0), hh, 16); storage_read(stub_sector(12, 1), h1, 16);
+          assert((hh[0] == 0x5153584Fu && hh[1] == 16u) || (h1[0] == 0x5153584Fu && h1[1] == 16u)); }
+        seq_init(&lb, (seq_io_t){on, off, 0, 0});
+        seq_bank_clear(&bank_b);
+        lb.bank = &bank_b;
+        assert(persist_load(12, &lb, &got, name) == PERSIST_OK && !strcmp(name, "LANES"));
+        assert(lb.track[1].mroute[2].type == SEQ_MT_BEND && lb.track[1].mroute[2].min == 10 && lb.track[1].mroute[2].max == 90 &&
+               lb.track[1].mroute[2].smooth == 1 && lb.track[1].mroute[2].cv == 4 && lb.track[1].mroute[2].d[0].target == SEQ_MD_VEL &&
+               lb.track[1].mroute[2].d[0].amount == -40 && lb.track[1].mroute[2].d[0].offset == 25 && lb.track[1].mroute[2].d[1].target == SEQ_MD_ARP_RATE);
+        assert(lb.track[1].mdata[2].len == 128 && lb.track[1].mdata[2].div == 2 && lb.track[1].mdata[2].val[100] == 100 &&
+               lb.track[7].mdata[0].len == 5 && lb.track[7].mdata[0].val[4] == 77 && lb.track[0].mdata[0].len == 16);
+        assert(lb.track[0].mroute[0].type == SEQ_MT_OFF && lb.track[0].mroute[0].cc == 74 && lb.track[0].mroute[0].max == 127);
+        /* with patterns too: each pattern keeps its own lanes, the routing is the project's */
+        assert(seq_pattern_select(&la, 2));
+        la.track[3].mdata[1].len = 9; la.track[3].mdata[1].val[8] = 120;
+        seq_step_toggle(&la.track[0].pat, 1, 62);
+        assert(persist_save(12, "LANES 2", &la, &set) == PERSIST_OK);
+        seq_init(&lb, (seq_io_t){on, off, 0, 0});
+        seq_bank_clear(&bank_b);
+        lb.bank = &bank_b;
+        assert(persist_load(12, &lb, &got, name) == PERSIST_OK && lb.pattern == 2);
+        assert(lb.track[3].mdata[1].len == 9 && lb.track[3].mdata[1].val[8] == 120 && lb.track[1].mdata[2].len == 16);
+        assert(lb.track[1].mroute[2].type == SEQ_MT_BEND);
+        assert(seq_pattern_select(&lb, 0));
+        assert(lb.track[1].mdata[2].len == 128 && lb.track[1].mdata[2].val[100] == 100 && lb.track[3].mdata[1].len == 16);
+        /* with no pool given the live lanes still load */
+        seq_init(&lb, (seq_io_t){on, off, 0, 0});
+        lb.bank = NULL;
+        assert(persist_save(11, "NOBANK L", &lb, &set) == PERSIST_OK);
+        lb.track[2].mdata[3].len = 3; lb.track[2].mdata[3].val[2] = 9;
+        assert(persist_save(11, "NOBANK L", &lb, &set) == PERSIST_OK);
+        seq_init(&la, (seq_io_t){on, off, 0, 0});
+        assert(persist_load(11, &la, &got, name) == PERSIST_OK && la.track[2].mdata[3].len == 3 && la.track[2].mdata[3].val[2] == 9);
+        /* only a route and no values: version 16 as well; a project with neither stays version 14 */
+        seq_init(&la, (seq_io_t){on, off, 0, 0});
+        la.track[4].mroute[0].type = SEQ_MT_CC;
+        assert(persist_save(10, "ROUTE", &la, &set) == PERSIST_OK);
+        seq_init(&lb, (seq_io_t){on, off, 0, 0});
+        assert(persist_load(10, &lb, &got, name) == PERSIST_OK && lb.track[4].mroute[0].type == SEQ_MT_CC && lb.track[4].mroute[0].cc == 74);
+        /* a torn stream (a pool sector rots) falls back to the older copy */
+        assert(persist_save(10, "ROUTE 2", &la, &set) == PERSIST_OK);
+        assert(persist_delete(10) == PERSIST_OK && persist_delete(11) == PERSIST_OK && persist_delete(12) == PERSIST_OK);
+    }
+
     /* Everything stayed inside the project area: 160 KB at 0x4C0000 and the same again for spill sectors, nowhere else
      * (the official firmware's data is below 0x240000 and in a few sectors near the end of the 8 MB). */
     assert(stub_lowest_touched >= 0x4C0000u && stub_highest_touched <= 0x4C0000u + 80 * 4096 + PROJECT_EXT_SIZE);

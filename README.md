@@ -14,7 +14,7 @@ an LFO, live recording, per-track clock division, a song arranger, 20 named proj
 | | |
 |---|---|
 | Hardware | OXI ONE **MK1** only (the MKII has different hardware) |
-| Version | OXIDE 1.1 (shown in the Config menu as `OXIDE1.1`) |
+| Version | OXIDE 1.2 (shown in the Config menu as `OXIDE1.2`) |
 | Size | about 75 KB of the unit's flash |
 | Language | C (GNU C11), no RTOS, no dynamic memory |
 | Tests | host-side unit tests for the engine, the saved-project format, undo and Euclid (see [Development](#development)) |
@@ -42,7 +42,7 @@ are not photos of the unit.)*
 11. [Record](#record)
 12. [Clock division](#clock-division)
 13. [Clock and sync](#clock-and-sync)
-14. [Arranger (song mode)](#arranger-song-mode) and [Patterns](#patterns)
+14. [Arranger (song mode)](#arranger-song-mode), [Patterns](#patterns) and [Modulation lanes](#modulation-lanes)
 15. [Undo and redo](#undo-and-redo)
 16. [Projects: save, load, delete](#projects-save-load-delete)
 17. [Config menu](#config-menu)
@@ -73,6 +73,7 @@ are not photos of the unit.)*
 - **Bank select and program change** per track, sent once whenever the transport starts (so the right sound is called up when you play a pattern or a song).
 - **Per-step ratchets** (2-4 hits, flat, louder or softer) and **parameter locks** (a control change value per step), **humanize** (timing and velocity),
   **swing per track**, and CV outputs that can carry a track's **LFO or step locks** instead of its pitch.
+- **32 modulation lanes** (4 per track): independent looping rows of up to 128 values, each with its own length and speed, sent as CC, pitch bend, aftertouch or program change, to a CV output, and into up to two internal parameters (velocity, gate, probability, transpose, arp, LFO, chord type); stored per pattern, drawn on the pads or recorded from an encoder.
 - **20 named projects** with an on-screen pad keyboard for naming, and **delete** (a project may use two flash sectors).
 - **10 levels of undo and redo.**
 - Euclidean pattern generator, range fill, page copy/paste/duplicate, transpose (track or page), random.
@@ -554,9 +555,49 @@ pads show and edit, and it plays.
 The main screen shows `#3` in front of the scale on the info line when you are not on pattern 1. A **song** can chain patterns: give each section a pattern
 in the [Arranger](#arranger-song-mode). The undo history belongs to the current pattern and is cleared when the pattern changes.
 
-**Memory:** the 15 patterns that are not current are kept packed in a pool of 40 KB, empty ones taking about 100 bytes and a sparse mono pattern a few hundred.
+**Memory:** the 15 patterns that are not current are kept packed in a pool of 36 KB, empty ones taking about 100 bytes and a sparse mono pattern a few hundred.
 If the pool is full a switch or copy is refused ("PATTERN MEMORY FULL") and nothing changes; empty a pattern you don't use to make room. The pool is saved with the project
 (see below); a project that never leaves pattern 1 uses no pool.
+
+---
+
+## Modulation lanes
+
+Every track has **4 modulation lanes** (32 in all). A lane is a row of up to **128 values** (0-127) with a **length and a speed of its own**, so a 5-step lane can run
+against a 16-step note sequence and make a polyrhythm. Lanes keep running whatever the track's mode is, and they follow the transport like the notes do.
+
+**Open the page with the Step/Chord button** (it lights while the page is open); Back or the same button closes it. The pads are the lane as a **bar graph**, 16 steps
+at a time: tap a pad to set that step (the top row is 127, the bottom row 0); the column the lane is on lights up while playing. Left / Right turn the page, and SEQ 1-4
+(with Shift 5-8) pick another track.
+
+| Control (in the modulation page) | Action |
+|---|---|
+| **Enc 1** | Pick a parameter row |
+| **Enc 2** | Change it (hold **Shift** for steps of 8 on numbers) |
+| **Enc 3** | Pick the lane 1-4. **Push** = mute or unmute that lane |
+| **Enc 4** | The live knob: sets the lane's value now (it holds until the lane reaches its next step). With **Rec** armed and the transport running it also **writes the value into the step the lane is on**, which records the knob's movement |
+| **Init** | Clear the lane's steps |
+| **Play**, **Stop** | Work as everywhere |
+
+**Parameters of a lane**
+
+| Row | What it does |
+|---|---|
+| SEND AS | OFF, **CC** (any controller number), **BEND** (pitch bend), **AFTER** (channel aftertouch) or **PROG** (program change), on the track's MIDI channel |
+| CC NUMBER | The control change number (type CC) |
+| MIN / MAX | The lane's 0-127 values are scaled into MIN..MAX, to keep a sweep in a musical range; a MAX below MIN inverts the lane |
+| SMOOTH | Glide from one step to the next instead of stepping (not for program changes) |
+| TO CV OUT | Also send the lane to one of the 8 CV outputs, 0 to +5 V (that output then carries the lane instead of the pitch or the LFO) |
+| LENGTH | 1 to 128 steps |
+| SPEED | The lane's clock division (the same list as the Division button) |
+| DEST 1, DEST 2 | Up to **two internal parameters** the lane moves at the same time, each with its own **AMOUNT** and **OFFSET** (-100 to +100 % of the parameter's range) |
+
+**Internal destinations:** VEL (velocity), GATE, PROB (step probability), TRANSP (transpose, up to 12 semitones either way), ARP RATE, ARP OCT, ARP GATE,
+LFO RATE, LFO DEP (depth), LFO SHP (shape) and CHORD (the chord type of a Chord track). A destination is `base + OFFSET + AMOUNT x the lane's value`, kept inside the
+parameter's range; a lane that is muted or set to nothing has no effect. A lane can send MIDI, go to a CV output and move two parameters all at once.
+
+**Per pattern:** a lane's steps, length and speed belong to the **pattern** (every pattern can have different movements), while its routing (type, CC, range,
+destinations, CV output) belongs to the project. Lanes are saved with the project.
 
 ---
 
@@ -625,7 +666,7 @@ track** come first, then the global rows.
 | | MIDI CLOCK | OFF, INT, ALWAYS |
 | | MIDI START | ON, OFF |
 | | PAD LEDS, BUTTON LED, SCREEN | Brightness |
-| | FIRMWARE | `OXIDE1.1` |
+| | FIRMWARE | `OXIDE1.2` |
 
 ---
 
@@ -633,8 +674,8 @@ track** come first, then the global rows.
 
 | Output | Track n (1-8) |
 |---|---|
-| **MIDI** (USB and TRS) | Notes on channel n (changeable per track; per lane in Multi). LFO control changes on the same channel |
-| **CV n** | By default the pitch of the lowest held note, 1 V/oct, 0 V = C2 (-3 V to +5 V). With **CV MODE** = LFO or LOCK the output carries the track's LFO or its last step lock instead, 0 to +5 V (no pitch). No velocity CV |
+| **MIDI** (USB and TRS) | Notes on channel n (changeable per track; per lane in Multi). LFO and modulation-lane messages (CC, pitch bend, aftertouch, program change) on the same channel |
+| **CV n** | By default the pitch of the lowest held note, 1 V/oct, 0 V = C2 (-3 V to +5 V). With **CV MODE** = LFO or LOCK the output carries the track's LFO or its last step lock instead, 0 to +5 V (no pitch). A [modulation lane](#modulation-lanes) routed to this output (TO CV OUT) takes it over, 0 to +5 V. No velocity CV |
 | **Gate n** | High while a note is held (5 V, or 10 V if you switch it in Config). The CV settles about 0.4 ms before the gate rises |
 | **Clock OUT** | 4 pulses per quarter note by default (1, 2, 4, 8 or 24, see [Clock and sync](#clock-and-sync)); the ring is high while running |
 | **MIDI clock / start / stop** | On USB and TRS, as set by MIDI CLOCK and MIDI START |
@@ -690,6 +731,7 @@ The image is variable length so that a full 8-track project fits:
 | 13 | bank select (MSB, LSB) and program per track |
 | 14 | a ratchet code for each NOTE cell of a Matrix track |
 | 15 | patterns: the current pattern number, each song section's pattern, and the pool of the other patterns in extra sectors (written only when a project uses patterns; otherwise a project is still saved as version 14) |
+| 16 | modulation lanes: each lane's routing (12 bytes x 32), and the live pattern's lane values after the pattern pool in the extra sectors; the other patterns' lanes are inside the pool (written only when a project uses lanes) |
 
 **All older versions still load** (missing settings take their defaults). Lane notes and matrices are only kept for tracks that are in
 that mode when you save; the extra notes of a non-Poly track are not kept. The format code is `src/persist.c`.
@@ -725,6 +767,7 @@ gcc $S test/test_seq.c   src/seq.c src/euclid.c -o test/test_seq   && test/test_
 gcc $S test/test_fx.c    src/seq.c             -o test/test_fx    && test/test_fx       # arp and LFO
 gcc $S test/test_ext.c   src/seq.c             -o test/test_ext   && test/test_ext      # division, song, ranges, rec helper
 gcc $S test/test_perf.c  src/seq.c             -o test/test_perf  && test/test_perf     # ratchets, locks, humanize, swing, CV, song extras
+gcc $S test/test_mod.c   src/seq.c             -o test/test_mod   && test/test_mod       # modulation lanes
 gcc $S test/test_undo.c  src/undo.c src/seq.c  -o test/test_undo  && test/test_undo
 gcc $S test/test_euclid.c src/euclid.c         -o test/test_euclid && test/test_euclid
 gcc $S test/test_persist.c test/stub_storage.c src/persist.c src/seq.c -o test/test_persist && test/test_persist
@@ -768,9 +811,9 @@ unit's state and the last crash. Build with `-DOXIDE_DEBUG=OFF` to leave it out.
   a project can use a second flash sector, so there is room for it now.)
 - Bluetooth MIDI is not implemented.
 - A pattern holds steps and matrices, not settings: track modes, chords, arp, LFO and the like are the same in every pattern, and a mode change affects all of them.
-- A track's CV output carries its pitch, or (CV MODE) its LFO or step locks, never both.
+- A track's CV output carries its pitch, or (CV MODE) its LFO or step locks, or a modulation lane, never two of them. Modulation lanes have no smoothing of their own on MIDI beyond the SMOOTH glide, and the four encoders are not live macros outside the modulation page.
 - A ratchet plays the step's notes together (a chord is not strummed again on the repeats); an arpeggiator ignores ratchets.
-- At most 4 notes per step, 8 tracks, 64 steps per track, 16 patterns per project (40 KB of pattern memory), 20 projects, 32 song sections.
+- At most 4 notes per step, 8 tracks, 64 steps per track, 16 patterns per project (36 KB of pattern memory), 20 projects, 32 song sections.
 - Only the **OXI ONE MK1** is supported.
 - OXIDE has been tested on one unit; the newest features (ratchets, locks, humanize, CV modulation, the song's transpose, jump and once, and the two-sector project format) have had the least hardware testing.
 

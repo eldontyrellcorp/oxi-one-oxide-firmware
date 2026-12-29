@@ -81,6 +81,8 @@ typedef struct { uint8_t n; uint8_t note[SEQ_POLY]; uint8_t track; bool down, la
 static kbd_pad_t kbd[PADS_ROWS][PADS_COLUMNS];
 static bool kbd_view, preview = true, hold_on;
 static bool pat_open;                           /* the pattern page: the bottom pad row is the 16 patterns */
+static bool mod_open;                           /* the modulation page (Step/Chord button): 4 lanes of the selected track */
+static int mod_lane, mod_sel, mod_page;         /* the lane being edited, its parameter row, the 16 steps on the pads */
 static int pat_arm_n = -1, pat_arm_act;         /* a copy or empty waiting for its second tap */
 static uint32_t pat_arm_until;
 static uint8_t pat_gen_seen;
@@ -142,11 +144,12 @@ typedef struct {
 static voice_out_t vout[SEQ_TRACKS];
 
 static int cv_mod_last[SEQ_TRACKS] = {-1, -1, -1, -1, -1, -1, -1, -1};
+static bool cv_lane[SEQ_TRACKS];        /* this output is driven by a modulation lane */
 
 static void update_cv(int t)
 {
-    if (seq.track[t].cv_mode != SEQ_CV_PITCH) {
-        return;                         /* this output carries the LFO or the step locks instead of the pitch */
+    if (seq.track[t].cv_mode != SEQ_CV_PITCH || cv_lane[t]) {
+        return;                         /* this output carries the LFO, the step locks or a modulation lane instead of the pitch */
     }
     uint8_t low = 127;
     for (int i = 0; i < vout[t].count; i++) {
@@ -161,6 +164,20 @@ static void update_cv(int t)
 static void cv_mod_service(void)
 {
     for (int t = 0; t < SEQ_TRACKS; t++) {
+        int lane = seq_mod_cv(&seq, t);
+        if (lane >= 0) {                /* a modulation lane is routed here: 0 to +5 V */
+            cv_lane[t] = true;
+            if (lane * 5 != cv_mod_last[t]) {
+                cv_mod_last[t] = lane * 5;
+                cv_set_mv(t, lane * 5);
+            }
+            continue;
+        }
+        if (cv_lane[t]) {               /* the lane let go of it: back to what the track's CV mode says */
+            cv_lane[t] = false;
+            cv_mod_last[t] = -1;
+            update_cv(t);
+        }
         if (seq.track[t].cv_mode == SEQ_CV_PITCH) {
             continue;
         }
@@ -211,6 +228,19 @@ static void out_cc(void *ctx, int t, uint8_t cc, uint8_t value)
 {
     (void)ctx;
     midi_send3((uint8_t)(0xB0 | chan[t]), cc, value);
+}
+
+/* Pitch bend, channel aftertouch and program change from the modulation lanes. */
+static void out_msg(void *ctx, int t, uint8_t kind, uint8_t d1, uint8_t d2)
+{
+    (void)ctx;
+    if (kind == 0) {
+        midi_send3((uint8_t)(0xE0 | chan[t]), d1, d2);
+    } else if (kind == 1) {
+        midi_send2((uint8_t)(0xD0 | chan[t]), d1);
+    } else {
+        midi_send2((uint8_t)(0xC0 | chan[t]), d1);
+    }
 }
 
 static void out_note_off(void *ctx, int t, uint8_t note)
@@ -1091,7 +1121,7 @@ static void menu_text(int i, char *name, char *value, char *section)
         break;
     default:
         snprintf(name, 12, "FIRMWARE");
-        snprintf(value, 9, "OXIDE1.1");
+        snprintf(value, 9, "OXIDE1.2");
         break;
     }
     snprintf(section, 12, "%s", sec);
@@ -1852,6 +1882,157 @@ static void pat_pad(const control_event_t *e)
     set_status(msg);
 }
 
+/*
+ * The modulation page (Step/Chord button): the four lanes of the selected track. The pads draw the lane as a bar graph, 16 steps
+ * at a time (Left/Right turn the page). Enc 1 picks a parameter, Enc 2 changes it (Shift: bigger steps), Enc 3 picks the lane
+ * (push: mute it), Enc 4 is the live knob: it sets the lane's value now, and with Rec armed it also writes it into the step the lane is on.
+ */
+enum { MP_TYPE, MP_CC, MP_MIN, MP_MAX, MP_SMOOTH, MP_CV, MP_LEN, MP_SPEED, MP_T1, MP_A1, MP_O1, MP_T2, MP_A2, MP_O2, MP_COUNT };
+
+static int mod_ids(int ids[MP_COUNT])
+{
+    const seq_mroute_t *r = &seq.track[cur].mroute[mod_lane];
+    int n = 0;
+    for (int i = 0; i < MP_COUNT; i++) {
+        if ((i == MP_CC && r->type != SEQ_MT_CC) || (i == MP_SMOOTH && r->type == SEQ_MT_PROG) ||
+            ((i == MP_A1 || i == MP_O1) && r->d[0].target == SEQ_MD_OFF) ||
+            ((i == MP_A2 || i == MP_O2) && r->d[1].target == SEQ_MD_OFF)) {
+            continue;
+        }
+        ids[n++] = i;
+    }
+    return n;
+}
+
+static void mod_change(int id, int d)
+{
+    seq_track_t *tk = &seq.track[cur];
+    seq_mroute_t *r = &tk->mroute[mod_lane];
+    seq_mdata_t *md = &tk->mdata[mod_lane];
+    int big = button_pressed(BTN_SHIFT) ? 8 : 1;
+    switch (id) {
+    case MP_TYPE:   r->type = (uint8_t)clampi(r->type + d, 0, SEQ_MT_TYPES - 1); tk->mlast[mod_lane] = -1; break;
+    case MP_CC:     r->cc = (uint8_t)clampi(r->cc + d * big, 0, 127); tk->mlast[mod_lane] = -1; break;
+    case MP_MIN:    r->min = (uint8_t)clampi(r->min + d * big, 0, 127); tk->mlast[mod_lane] = -1; break;
+    case MP_MAX:    r->max = (uint8_t)clampi(r->max + d * big, 0, 127); tk->mlast[mod_lane] = -1; break;
+    case MP_SMOOTH: r->smooth = d > 0; break;
+    case MP_CV:     r->cv = (uint8_t)clampi(r->cv + d, 0, SEQ_TRACKS); break;
+    case MP_LEN:
+        md->len = (uint8_t)clampi(md->len + d * big, 1, SEQ_MOD_STEPS);
+        mod_page = clampi(mod_page, 0, (md->len - 1) / 16);
+        break;
+    case MP_SPEED:  md->div = (uint8_t)clampi(md->div + d, 0, SEQ_DIVS - 1); break;
+    case MP_T1:     r->d[0].target = (uint8_t)clampi(r->d[0].target + d, 0, SEQ_MD_COUNT - 1); break;
+    case MP_A1:     r->d[0].amount = (int8_t)clampi(r->d[0].amount + d * big, -100, 100); break;
+    case MP_O1:     r->d[0].offset = (int8_t)clampi(r->d[0].offset + d * big, -100, 100); break;
+    case MP_T2:     r->d[1].target = (uint8_t)clampi(r->d[1].target + d, 0, SEQ_MD_COUNT - 1); break;
+    case MP_A2:     r->d[1].amount = (int8_t)clampi(r->d[1].amount + d * big, -100, 100); break;
+    case MP_O2:     r->d[1].offset = (int8_t)clampi(r->d[1].offset + d * big, -100, 100); break;
+    default: break;
+    }
+}
+
+static void mod_text(int id, char *name, size_t nn, char *val, size_t nv)
+{
+    const seq_track_t *tk = &seq.track[cur];
+    const seq_mroute_t *r = &tk->mroute[mod_lane];
+    const seq_mdata_t *md = &tk->mdata[mod_lane];
+    static const char *const names[MP_COUNT] = {"SEND AS", "CC NUMBER", "MIN", "MAX", "SMOOTH", "TO CV OUT", "LENGTH", "SPEED",
+                                                "DEST 1", "  AMOUNT", "  OFFSET", "DEST 2", "  AMOUNT", "  OFFSET"};
+    snprintf(name, nn, "%s", names[id]);
+    switch (id) {
+    case MP_TYPE:   snprintf(val, nv, "%s", seq_mod_type_name(r->type)); break;
+    case MP_CC:     snprintf(val, nv, "%d", r->cc); break;
+    case MP_MIN:    snprintf(val, nv, "%d", r->min); break;
+    case MP_MAX:    snprintf(val, nv, "%d", r->max); break;
+    case MP_SMOOTH: snprintf(val, nv, "%s", r->smooth ? "ON" : "OFF"); break;
+    case MP_CV:     snprintf(val, nv, r->cv ? "CV%d" : "OFF", r->cv); break;
+    case MP_LEN:    snprintf(val, nv, "%d", md->len); break;
+    case MP_SPEED:  snprintf(val, nv, "%s", seq_div_name(md->div)); break;
+    case MP_T1:     snprintf(val, nv, "%s", seq_mod_target_name(r->d[0].target)); break;
+    case MP_A1:     snprintf(val, nv, "%+d%%", r->d[0].amount); break;
+    case MP_O1:     snprintf(val, nv, "%+d%%", r->d[0].offset); break;
+    case MP_T2:     snprintf(val, nv, "%s", seq_mod_target_name(r->d[1].target)); break;
+    case MP_A2:     snprintf(val, nv, "%+d%%", r->d[1].amount); break;
+    default:        snprintf(val, nv, "%+d%%", r->d[1].offset); break;
+    }
+}
+
+static void mod_encoders(void)
+{
+    int ids[MP_COUNT];
+    int rows = mod_ids(ids);
+    mod_sel = clampi(mod_sel + enc_read(0), 0, rows - 1);
+    int d = enc_read(1);
+    if (d != 0) {
+        mod_change(ids[mod_sel], d);
+        rows = mod_ids(ids);                    /* a type or a destination changes which rows there are */
+        mod_sel = clampi(mod_sel, 0, rows - 1);
+    }
+    if ((d = enc_read(2)) != 0) {
+        mod_lane = clampi(mod_lane + d, 0, SEQ_MODL - 1);
+        rows = mod_ids(ids);
+        mod_sel = clampi(mod_sel, 0, rows - 1);
+        mod_page = clampi(mod_page, 0, (seq.track[cur].mdata[mod_lane].len - 1) / 16);
+    }
+    if ((d = enc_read(3)) != 0) {               /* the live knob */
+        seq_track_t *tk = &seq.track[cur];
+        int pos = seq_mod_pos(&seq, cur, mod_lane);
+        int now = tk->mlive[mod_lane] >= 0 && tk->mlive_step[mod_lane] == pos ? tk->mlive[mod_lane] : tk->mdata[mod_lane].val[pos];
+        now = clampi(now + d * (button_pressed(BTN_SHIFT) ? 8 : 2), 0, 127);
+        seq_mod_live(&seq, cur, mod_lane, now);
+        if (rec_armed && running) {
+            tk->mdata[mod_lane].val[pos] = (uint8_t)now;
+        }
+        char msg[24];
+        snprintf(msg, sizeof(msg), "L%d %d%s", mod_lane + 1, now, rec_armed && running ? " REC" : "");
+        set_status(msg);
+    }
+}
+
+static void mod_pad(const control_event_t *e)
+{
+    seq_mdata_t *md = &seq.track[cur].mdata[mod_lane];
+    int i = mod_page * 16 + e->x;
+    if (!e->pressed || i >= md->len) {
+        return;
+    }
+    md->val[i] = e->y == 0 ? 127 : (uint8_t)((PADS_ROWS - 1 - e->y) * 18);
+}
+
+static void mod_button(button_t b, bool shift)
+{
+    seq_track_t *tk = &seq.track[cur];
+    switch (b) {
+    case BTN_PLAY:  transport_start(shift); break;
+    case BTN_STOP:  transport_stop(); break;
+    case BTN_BACK:
+    case BTN_STEP_CHORD:
+        mod_open = false;
+        break;
+    case BTN_LEFT:  mod_page = clampi(mod_page - 1, 0, (tk->mdata[mod_lane].len - 1) / 16); break;
+    case BTN_RIGHT: mod_page = clampi(mod_page + 1, 0, (tk->mdata[mod_lane].len - 1) / 16); break;
+    case BTN_ENC3:
+        tk->mmuted[mod_lane] = !tk->mmuted[mod_lane];
+        tk->mlast[mod_lane] = -1;
+        set_status(tk->mmuted[mod_lane] ? "LANE MUTED" : "LANE ON");
+        break;
+    case BTN_INIT:                              /* blank the lane's steps */
+        seq_mod_data_default(&tk->mdata[mod_lane]);
+        mod_page = 0;
+        set_status("LANE CLEARED");
+        break;
+    case BTN_SEQ1: case BTN_SEQ2: case BTN_SEQ3: case BTN_SEQ4: {      /* another track's lanes */
+        int t = (b == BTN_SEQ1 ? 0 : b == BTN_SEQ2 ? 1 : b == BTN_SEQ3 ? 2 : 3) + (shift ? 4 : 0);
+        cur = t;
+        mod_page = clampi(mod_page, 0, (seq.track[cur].mdata[mod_lane].len - 1) / 16);
+        break;
+    }
+    default:
+        break;
+    }
+}
+
 static void on_pad(const control_event_t *e)
 {
     if (!e->pressed && kbd[e->y][e->x].down) {  /* a keyboard note ends wherever you are */
@@ -1866,6 +2047,10 @@ static void on_pad(const control_event_t *e)
         } else if (!e->pressed && kbd_down == key) {
             kbd_down = -1;
         }
+        return;
+    }
+    if (mod_open) {
+        mod_pad(e);
         return;
     }
     if (arr_open) {
@@ -2122,6 +2307,10 @@ static void on_button(button_t b)
         }
         return;
     }
+    if (mod_open) {
+        mod_button(b, shift);
+        return;
+    }
     if (arr_open) {
         arr_button(b, shift);
         return;
@@ -2208,6 +2397,13 @@ static void on_button(button_t b)
             }
             set_status(running ? "RECORDING" : "REC ARMED - PLAY");
         }
+        break;
+    case BTN_STEP_CHORD:                        /* the modulation page */
+        kbd_release_all();
+        held.valid = false;
+        mod_open = true;
+        mod_sel = 0;
+        mod_page = clampi(mod_page, 0, (seq.track[cur].mdata[mod_lane].len - 1) / 16);
         break;
     case BTN_ARRANGER:
         kbd_release_all();
@@ -2471,6 +2667,10 @@ static void on_encoders(void)
             proj_name_typed = true;
         }
         enc_read(3);
+        return;
+    }
+    if (mod_open) {
+        mod_encoders();
         return;
     }
     if (arr_open) {
@@ -2909,6 +3109,19 @@ static void build_model(ui_model_t *m, uint32_t now)
         const project_info_t *pi = &proj_info[proj_sel];
         snprintf(m->save_slot_text, sizeof(m->save_slot_text), "SLOT %02d  %s", proj_sel + 1,
                  pi->state == SLOT_USED ? pi->name : pi->state == SLOT_LOCKED ? "LOCKED" : "EMPTY");
+    } else if (mod_open) {
+        m->menu = true;
+        snprintf(m->menu_title, sizeof(m->menu_title), "T%d LANE %d%s %d/%d", cur + 1, mod_lane + 1,
+                 seq.track[cur].mmuted[mod_lane] ? " MUTE" : "", mod_page + 1,
+                 (seq.track[cur].mdata[mod_lane].len + 15) / 16);
+        int ids[MP_COUNT];
+        int rows = mod_ids(ids);
+        m->menu_count = rows;
+        m->menu_first = clampi(mod_sel - UI_MENU_ROWS / 2, 0, rows > UI_MENU_ROWS ? rows - UI_MENU_ROWS : 0);
+        m->menu_selected = mod_sel - m->menu_first;
+        for (int r = 0; r < UI_MENU_ROWS && m->menu_first + r < rows; r++) {
+            mod_text(ids[m->menu_first + r], m->menu_name[r], sizeof(m->menu_name[r]), m->menu_value[r], sizeof(m->menu_value[r]));
+        }
     } else if (arr_open) {
         m->menu = true;
         snprintf(m->menu_title, sizeof(m->menu_title), "ARRANGER");
@@ -3065,6 +3278,25 @@ static void draw_leds(void)
                          (uint8_t)(b * pad_led_pct / 100));
                 continue;
             }
+            if (mod_open) {                         /* the lane as a bar graph; the column it is on is lit */
+                const seq_mdata_t *md = &seq.track[cur].mdata[mod_lane];
+                int i = mod_page * 16 + x;
+                r = g = b = 0;
+                if (i < md->len) {
+                    int v = md->val[i] & 127;
+                    int h = v == 0 ? 0 : 1 + v * 7 / 127;
+                    bool on_col = running && seq_mod_pos(&seq, cur, mod_lane) == i;
+                    if (PADS_ROWS - 1 - y < h) {
+                        r = track_color[cur][0] / (on_col ? 1 : 3); g = track_color[cur][1] / (on_col ? 1 : 3);
+                        b = track_color[cur][2] / (on_col ? 1 : 3);
+                    } else if (y == PADS_ROWS - 1 || on_col) {
+                        r = g = b = on_col ? 12 : 2;
+                    }
+                }
+                leds_set(x, y, (uint8_t)(r * pad_led_pct / 100), (uint8_t)(g * pad_led_pct / 100),
+                         (uint8_t)(b * pad_led_pct / 100));
+                continue;
+            }
             if (arr_open) {                         /* the section's mutes (a column per track) and its page */
                 const seq_song_entry_t *en = arr_sel >= 1 && arr_sel <= seq.song.len ? &seq.song.e[arr_sel - 1] : NULL;
                 if (y == PADS_ROWS - 1) {           /* the bottom row: which pattern the section plays */
@@ -3209,6 +3441,7 @@ static void draw_leds(void)
     leds_button(LED_ARP, seq.track[cur].arp.on);
     leds_button(LED_LFO, seq.track[cur].lfo.on);
     leds_button(LED_ARRANGER, arr_open);
+    leds_button(LED_STEP_CHORD, mod_open);
     leds_button(LED_ARRANGER_STATE, seq.song.on != 0);
     leds_button(LED_DIVISION, seq.track[cur].div != SEQ_DIV_DEFAULT || div_down);
     leds_button(LED_REC, rec_armed && (!running || blink_on));
@@ -3298,7 +3531,7 @@ int main(void)
     cv_init();
 
     memset(audition, -1, sizeof(audition));
-    seq_init(&seq, (seq_io_t){out_note_on, out_note_off, NULL, out_cc});
+    seq_init(&seq, (seq_io_t){out_note_on, out_note_off, NULL, out_cc, out_msg});
     seq_bank_clear(&pattern_bank);
     seq.bank = &pattern_bank;
     jack_seen = clock_in_count();
