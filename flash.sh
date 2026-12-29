@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Build OXSEQ and install it on an OXI ONE (MK1) over USB.
+# Build OXIDE and install it on an OXI ONE (MK1) over USB.
 #
 #   ./flash.sh           build, wait for bootloader mode, upload
-#   ./flash.sh --no-build  upload the existing build/oxseq.bin
+#   ./flash.sh --no-build  upload the existing build/oxide.bin
 #
 # Bootloader mode: switch the OXI ONE off, hold MUTE, switch it on. The
 # display stays blank and a USB MIDI port "OXI ONE FW Update" appears.
@@ -14,7 +14,7 @@ cd "$(dirname "$0")"
 
 SDK="${OXI_ONE_SDK_DIR:-../sdk}"
 UPLOAD="$SDK/tools/oxi_one_upload.py"
-BIN=build/oxseq.bin
+BIN=build/oxide.bin
 PORT="OXI ONE FW Update"
 
 if ! python3 -c "import rtmidi" 2>/dev/null; then
@@ -45,7 +45,7 @@ for _ in $(seq 1 120); do
         else
             python3 "$UPLOAD" upload "$BIN"
         fi
-        echo "Done: the OXI ONE restarts into OXSEQ."
+        echo "Done: the OXI ONE restarts into OXIDE."
         exit 0
     fi
     sleep 1

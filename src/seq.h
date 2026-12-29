@@ -1,5 +1,5 @@
 /*
- * OXSEQ sequencer engine. Pure logic, no hardware: the firmware feeds it
+ * OXIDE sequencer engine. Pure logic, no hardware: the firmware feeds it
  * ticks and it reports notes through callbacks, so it also builds and is
  * tested on a PC (test/test_seq.c).
  *

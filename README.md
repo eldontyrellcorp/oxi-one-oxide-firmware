@@ -1,6 +1,6 @@
-# OXSEQ: custom firmware for the OXI ONE (MK1)
+# OXIDE: custom firmware for the OXI ONE (MK1)
 
-OXSEQ is an alternative firmware for the **OXI ONE MK1** hardware sequencer. It is built on the
+OXIDE is an alternative firmware for the **OXI ONE MK1** hardware sequencer. It is built on the
 [OXI ONE MK1 SDK](https://github.com/OXI-Instruments/OXI-ONE-MK1-SDK) and turns the unit into an 8-track
 step sequencer with six track modes (mono, poly, chord, multitrack, stochastic, matriceal), an arpeggiator,
 an LFO, live recording, per-track clock division, a song arranger, 20 named projects, and 10 levels of undo and redo.
@@ -8,13 +8,13 @@ an LFO, live recording, per-track clock division, a song arranger, 20 named proj
 > **This is unofficial, community firmware. It is not made, endorsed or supported by OXI Instruments.**
 > It has full control of the hardware. You can always go back to the official firmware through the bootloader
 > (see [Going back to the official firmware](#going-back-to-the-official-firmware)). Read
-> [Safety, and what OXSEQ writes to flash](#safety-and-what-oxseq-writes-to-flash) before you install it.
+> [Safety, and what OXIDE writes to flash](#safety-and-what-oxide-writes-to-flash) before you install it.
 > The official firmware is **not** included in this repository.
 
 | | |
 |---|---|
 | Hardware | OXI ONE **MK1** only (the MKII has different hardware) |
-| Version | OXSEQ 1.1 (shown in the Config menu as `OXSEQ1.1`) |
+| Version | OXIDE 1.1 (shown in the Config menu as `OXIDE1.1`) |
 | Size | about 75 KB of the unit's flash |
 | Language | C (GNU C11), no RTOS, no dynamic memory |
 | Tests | host-side unit tests for the engine, the saved-project format, undo and Euclid (see [Development](#development)) |
@@ -46,7 +46,7 @@ are not photos of the unit.)*
 16. [Projects: save, load, delete](#projects-save-load-delete)
 17. [Config menu](#config-menu)
 18. [Outputs: MIDI, CV, gates, clock](#outputs-midi-cv-gates-clock)
-19. [Safety, and what OXSEQ writes to flash](#safety-and-what-oxseq-writes-to-flash)
+19. [Safety, and what OXIDE writes to flash](#safety-and-what-oxide-writes-to-flash)
 20. [Saved project format](#saved-project-format)
 21. [Development](#development)
 22. [Troubleshooting](#troubleshooting)
@@ -106,7 +106,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=MinSizeRel
 cmake --build build --parallel
 ```
 
-The result is `build/oxseq.bin`. `-DOXSEQ_DEBUG=OFF` builds without the SDK's USB debug interface (the default build has it,
+The result is `build/oxide.bin`. `-DOXIDE_DEBUG=OFF` builds without the SDK's USB debug interface (the default build has it,
 for development).
 
 ### Flash
@@ -114,13 +114,13 @@ for development).
 1. Switch the OXI ONE **off**, hold **Mute**, switch it **on**. The display stays blank and a USB MIDI port called
    **OXI ONE FW Update** appears.
 2. Run `./flash.sh` (it builds, waits for that port, then uploads), or `./flash.sh --no-build` to upload what you
-   already built. The unit restarts into OXSEQ.
+   already built. The unit restarts into OXIDE.
 
 On **Linux** the SDK's own uploader can fail ("MIDI output buffer overrun"). `tools/oxi_flash_raw.py` does the same upload
 through ALSA's raw MIDI device and blocks instead of overflowing:
 
 ```sh
-python3 -I tools/oxi_flash_raw.py build/oxseq.bin
+python3 -I tools/oxi_flash_raw.py build/oxide.bin
 ```
 
 ### Going back to the official firmware
@@ -516,7 +516,7 @@ track** come first, then the global rows.
 | | MIDI CLOCK | OFF, INT, ALWAYS |
 | | MIDI START | ON, OFF |
 | | PAD LEDS, BUTTON LED, SCREEN | Brightness |
-| | FIRMWARE | `OXSEQ1.1` |
+| | FIRMWARE | `OXIDE1.1` |
 
 ---
 
@@ -530,18 +530,18 @@ track** come first, then the global rows.
 | **Clock OUT** | 4 pulses per quarter note by default (1, 2, 4, 8 or 24, see [Clock and sync](#clock-and-sync)); the ring is high while running |
 | **MIDI clock / start / stop** | On USB and TRS, as set by MIDI CLOCK and MIDI START |
 
-The device appears over USB as a MIDI device named **OXSEQ**.
+The device appears over USB as a MIDI device named **OXIDE**.
 
 ---
 
-## Safety, and what OXSEQ writes to flash
+## Safety, and what OXIDE writes to flash
 
-OXSEQ follows the SDK's rules ([AGENTS.md](https://github.com/OXI-Instruments/OXI-ONE-MK1-SDK/blob/main/AGENTS.md) there):
+OXIDE follows the SDK's rules ([AGENTS.md](https://github.com/OXI-Instruments/OXI-ONE-MK1-SDK/blob/main/AGENTS.md) there):
 
 - It **never writes the processor's internal flash**, which holds the bootloader, and it does not touch the option bytes.
 - It writes the **external flash only when you confirm a save or a delete**, never automatically or on a timer.
 - The SDK protects the first 8 KB of the external flash (the official settings and your unit's factory CV calibration) and limits how fast sectors
-  can be erased; OXSEQ also checks every erase and stops if one is refused.
+  can be erased; OXIDE also checks every erase and stops if one is refused.
 - **Where:** 160 KB at flash address **0x4C0000** (about 4.8 MB into the 8 MB chip): 20 slots of two 4 KB sectors. A save writes the older sector
   of its slot, so a power cut mid-save keeps the previous copy. That spot was chosen from a **read-only map of one unit's flash**: the official firmware's
   data is at the start (up to about 2.3 MB) and in a few sectors at the very end, with about 5 MB blank in between.
@@ -557,7 +557,7 @@ Earlier builds saved at the very end of the flash; those saves are no longer lis
 
 ## Saved project format
 
-A project must fit **one 4 KB sector** (16-byte header + image; the worst case is about 4.06 KB). The header is `"OXSQ"`, a version, a save counter and a CRC-32 over the image.
+A project must fit **one 4 KB sector** (16-byte header + image; the worst case is about 4.06 KB). The header is `"OXSQ"` (kept from the earlier name so existing saves still load), a version, a save counter and a CRC-32 over the image.
 The image is variable length so that a full 8-track project fits:
 
 | Version | Added |
@@ -621,8 +621,8 @@ python3 -I preview/to_png.py preview/out      # needs Pillow
 
 ### Debugging on the unit
 
-The default build includes the SDK's USB debug interface: `python3 ../sdk/tools/oxi_one_debug.py --port OXSEQ info` and `... crash` read the
-unit's state and the last crash. Build with `-DOXSEQ_DEBUG=OFF` to leave it out.
+The default build includes the SDK's USB debug interface: `python3 ../sdk/tools/oxi_one_debug.py --port OXIDE info` and `... crash` read the
+unit's state and the last crash. Build with `-DOXIDE_DEBUG=OFF` to leave it out.
 
 ---
 
@@ -631,7 +631,7 @@ unit's state and the last crash. Build with `-DOXSEQ_DEBUG=OFF` to leave it out.
 - **"Waiting for the OXI ONE FW Update MIDI port" never finishes:** the unit is not in bootloader mode or the cable is charge-only. Switch it off, hold
   **Mute**, switch it on (the display stays blank), and use a data cable. `amidi -l` (Linux) should list `OXI ONE FW Update`.
 - **The upload stalls or the unit never answers on Linux:** use `tools/oxi_flash_raw.py` (see [Flash](#flash)).
-- **A project slot shows `(LOCKED)`:** its flash sectors hold data that is not OXSEQ's, so it is never touched. Use another slot.
+- **A project slot shows `(LOCKED)`:** its flash sectors hold data that is not OXIDE's, so it is never touched. Use another slot.
 - **"SAVE WAIT, RETRY" / "DELETE WAIT, RETRY":** the SDK limits how fast flash sectors may be erased. Wait a moment and try again.
 - **Arp plays one note or stops early:** the arp runs for its **LEN** (default 4 steps). Hold Arp and turn Enc 4 to lengthen it.
 - **Notes hang or the wrong channel is used in Multi mode:** lanes that share a note number share one channel (the first).
@@ -649,13 +649,13 @@ unit's state and the last crash. Build with `-DOXSEQ_DEBUG=OFF` to leave it out.
 - The LFO does not modulate CV; CV is pitch only.
 - At most 4 notes per step, 8 tracks, 64 steps per track, 20 projects, 32 song sections.
 - Only the **OXI ONE MK1** is supported.
-- OXSEQ 1.1 has been tested on one unit; the arranger, Rec, division and sync settings are newer than the rest and have had the least hardware testing.
+- OXIDE 1.1 has been tested on one unit; the arranger, Rec, division and sync settings are newer than the rest and have had the least hardware testing.
 
 ---
 
 ## Credits and licence
 
-OXSEQ is built on the OXI ONE MK1 SDK by OXI Instruments (MIT licence), which is not included here: it is expected next to this repository as `sdk/`.
+OXIDE is built on the OXI ONE MK1 SDK by OXI Instruments (MIT licence), which is not included here: it is expected next to this repository as `sdk/`.
 "OXI ONE" and "OXI Instruments" belong to their owners; this project is independent of them.
 
-No licence has been chosen for OXSEQ's own code yet. Until one is added, all rights are reserved by the author.
+No licence has been chosen for OXIDE's own code yet. Until one is added, all rights are reserved by the author.

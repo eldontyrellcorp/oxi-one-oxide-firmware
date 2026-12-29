@@ -1,5 +1,5 @@
 /*
- * OXSEQ: a 8-track polyphonic step sequencer for the OXI ONE (MK1).
+ * OXIDE: a 8-track polyphonic step sequencer for the OXI ONE (MK1).
  * See README.md for the controls. Nothing is saved: patterns live in RAM
  * only, so this firmware never touches the external flash (your projects
  * from the official firmware stay intact).
@@ -549,7 +549,7 @@ static void proj_refresh(void)
     if (persist_list(proj_info) != PERSIST_OK) {
         memset(proj_info, 0, sizeof(proj_info));
     }
-#ifdef OXSEQ_DEBUG
+#ifdef OXIDE_DEBUG
     int used = 0, locked = 0;
     for (int i = 0; i < PROJECT_COUNT; i++) {
         used += proj_info[i].state == SLOT_USED;
@@ -962,7 +962,7 @@ static void menu_text(int i, char *name, char *value, char *section)
         break;
     default:
         snprintf(name, 12, "FIRMWARE");
-        snprintf(value, 9, "OXSEQ1.1");
+        snprintf(value, 9, "OXIDE1.1");
         break;
     }
     snprintf(section, 12, "%s", sec);
@@ -2762,7 +2762,7 @@ static void draw_leds(void)
 }
 
 /* ------------------------------------------------------------- flash map */
-#ifdef OXSEQ_DEBUG
+#ifdef OXIDE_DEBUG
 /*
  * Read-only: shows which parts of the external flash hold data, in the debug log
  * (tools/oxi_one_debug.py log). One character per 64 KB block, 128 blocks, 32 per line:
@@ -2833,7 +2833,7 @@ int main(void)
     leds_init();
     controls_init();
     midi_init();
-#ifdef OXSEQ_DEBUG
+#ifdef OXIDE_DEBUG
     debug_init();
 #endif
     clock_init();
@@ -2866,7 +2866,7 @@ int main(void)
             }
         }
         midi_in_service();
-#ifdef OXSEQ_DEBUG
+#ifdef OXIDE_DEBUG
         flashmap_service(system_millis());
 #endif
         jack_service();
