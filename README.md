@@ -676,6 +676,7 @@ track** come first, then the global rows.
 | | PROGRAM | OFF, 1-128: a program change sent when playing starts |
 | | SEND NOW | turn the encoder to send this track's bank and program immediately |
 | | HARMONIZE | OFF or TRACK 1-8: this track's notes snap to the chord that track played last (see [Harmonizer](#harmonizer)) |
+| | COLOR | DEFAULT or one of 12 colours (red … white) for this track's pads; saved with the project (it shares the MIDI-channel byte, so older projects load unchanged) |
 | | LFO CC | 0-127 |
 | MIDI | T1-T8 CHANNEL | 1-16 per track (default: track n on channel n) |
 | ANALOG | GATE V OUT | 5V / 10V (10 V asks for confirmation) |
@@ -683,7 +684,7 @@ track** come first, then the global rows.
 | | CLK OUT PPQ | 1, 2, 4, 8, 24 |
 | | MIDI CLOCK | OFF, INT, ALWAYS |
 | | MIDI START | ON, OFF |
-| | PAD LEDS, BUTTON LED, SCREEN | Brightness |
+| | PAD LEDS, BUTTON LED, SCREEN | Brightness (pads 10-100 %, buttons 0-7, screen 1-16), saved with the project |
 | | FIRMWARE | `OXIDE1.3` |
 
 ---

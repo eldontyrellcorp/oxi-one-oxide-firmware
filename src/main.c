@@ -43,6 +43,16 @@ static bool running;
 
 /* Config menu settings: saved with Save, applied by apply_config(). */
 static uint8_t chan[SEQ_TRACKS] = {0, 1, 2, 3, 4, 5, 6, 7};     /* MIDI channel per track */
+#define COLOR_COUNT 12
+static const uint8_t color_palette[COLOR_COUNT][3] = {
+    {76, 4, 4}, {76, 34, 0}, {66, 66, 0}, {30, 76, 0}, {0, 70, 12}, {0, 66, 40},
+    {0, 66, 66}, {10, 30, 76}, {36, 12, 76}, {70, 0, 56}, {76, 16, 40}, {60, 60, 60},
+};
+static const char *const color_names[COLOR_COUNT] = {"RED", "ORANGE", "YELLOW", "LIME", "GREEN", "TEAL",
+                                                      "CYAN", "BLUE", "VIOLET", "MAGENTA", "PINK", "WHITE"};
+static uint8_t track_color[SEQ_TRACKS][3];                 /* what the pads use: the track's own colour or the chosen one */
+static uint8_t tcol[SEQ_TRACKS];
+static void apply_track_colors(void);                                  /* LED colour per track: 0 = the track's own, 1-12 = the palette */
 static bool gate10;                                             /* gate level: 5 V or 10 V */
 static uint8_t pad_led_pct = 100, btn_led = 1, screen_level = 16;
 static bool menu_open;
@@ -683,8 +693,10 @@ static void apply_settings(const persist_settings_t *set)
     root = clampi(set->root, 0, 11);
     base_deg = clampi(set->octave, 0, 7) * scales[scale_i].count;   /* saved as an octave */
     for (int t = 0; t < SEQ_TRACKS; t++) {
-        chan[t] = (uint8_t)clampi(set->channel[t], 0, 15);
+        chan[t] = set->channel[t] & 15;                 /* the high nibble holds the LED colour (0 in older projects) */
+        tcol[t] = (uint8_t)clampi(set->channel[t] >> 4, 0, COLOR_COUNT);
     }
+    apply_track_colors();
     /* The gate level is NOT taken from a project: loading must never switch the gates to
      * 10 V by itself. Choose it in the Config menu, which asks first. */
     pad_led_pct = (uint8_t)clampi(set->pad_led_pct, 10, 100);
@@ -770,7 +782,9 @@ static void project_save_now(void)
     persist_settings_t set = {(uint16_t)bpm, seq.swing, (uint8_t)scale_i, (uint8_t)root,
                               (uint8_t)(base_deg / scales[scale_i].count),
                               (uint8_t)src, gate10, pad_led_pct, btn_led, screen_level, {0}};
-    memcpy(set.channel, chan, sizeof(chan));
+    for (int t = 0; t < SEQ_TRACKS; t++) {
+        set.channel[t] = (uint8_t)(chan[t] | (tcol[t] << 4));
+    }
     persist_result_t r = persist_save(proj_sel, proj_name, &seq, &set);
     if (r == PERSIST_OK) {
         proj_refresh();
@@ -849,7 +863,7 @@ enum { MENU_CHAN0 = 0, MENU_GATEV = SEQ_TRACKS, MENU_CLOCK, MENU_CLKOUT, MENU_MC
        /* the selected track's own settings, listed first */
        MENU_MODE = MENU_COUNT, MENU_CTYPE, MENU_CVOICE, MENU_CSPREAD, MENU_CSTRUM, MENU_LFOCC, MENU_ARPLEN, MENU_ARPGATE,
        MENU_DIV, MENU_HUMT, MENU_HUMV, MENU_TSWING, MENU_CVMODE, MENU_LOCKCC,
-       MENU_BMSB, MENU_BLSB, MENU_PROG, MENU_SENDPC, MENU_HARM,
+       MENU_BMSB, MENU_BLSB, MENU_PROG, MENU_SENDPC, MENU_HARM, MENU_COLOR,
        MENU_LANE0,                                      /* ...a note per lane */
        MENU_LCHAN0 = MENU_LANE0 + SEQ_LANES,            /* ...and a MIDI channel per lane */
        MENU_STOCH0 = MENU_LCHAN0 + SEQ_LANES };         /* ...and the stochastic ones */
@@ -866,6 +880,7 @@ static int menu_ids(int ids[MENU_MAXROWS])
 {
     int n = 0;
     ids[n++] = MENU_MODE;
+    ids[n++] = MENU_COLOR;                      /* this track's pad colour */
     if (seq.track[cur].mode != SEQ_MODE_MULTI) {
         ids[n++] = MENU_HARM;                   /* follow another track's chord */
     }
@@ -1062,6 +1077,10 @@ static void menu_text(int i, char *name, char *value, char *section)
             snprintf(name, 12, "PROGRAM");
             snprintf(value, 9, tk->program <= 127 ? "%d" : "OFF", tk->program + 1);      /* shown 1-128 like most synths */
             break;
+        case MENU_COLOR:
+            snprintf(name, 12, "COLOR");
+            snprintf(value, 9, "%s", tcol[cur] ? color_names[tcol[cur] - 1] : "DEFAULT");
+            break;
         case MENU_HARM:
             snprintf(name, 12, "HARMONIZE");
             snprintf(value, 9, tk->harm ? "TRACK %d" : "OFF", tk->harm);
@@ -1237,6 +1256,10 @@ static void menu_change(int i, int d)
         break;
     case MENU_PROG:
         tk->program = pc_step(tk->program, d);
+        break;
+    case MENU_COLOR:
+        tcol[cur] = (uint8_t)clampi(tcol[cur] + d, 0, COLOR_COUNT);
+        apply_track_colors();
         break;
     case MENU_HARM: {                           /* 0 = off, else the track whose last notes this one's notes snap to (not itself) */
         int h = clampi(tk->harm + d, 0, SEQ_TRACKS);
@@ -3243,10 +3266,18 @@ static void draw_display(uint32_t now)
 
 /* ------------------------------------------------------------------- LEDs */
 
-static const uint8_t track_color[SEQ_TRACKS][3] = {
+static const uint8_t default_color[SEQ_TRACKS][3] = {
     {10, 30, 76}, {0, 70, 12}, {70, 0, 56}, {76, 34, 0},    /* blue, green, magenta, orange */
     {0, 66, 66}, {66, 66, 0}, {76, 4, 4}, {36, 12, 76},     /* cyan, yellow, red, violet */
 };
+
+static void apply_track_colors(void)
+{
+    for (int t = 0; t < SEQ_TRACKS; t++) {
+        const uint8_t *c = tcol[t] >= 1 && tcol[t] <= COLOR_COUNT ? color_palette[tcol[t] - 1] : default_color[t];
+        track_color[t][0] = c[0]; track_color[t][1] = c[1]; track_color[t][2] = c[2];
+    }
+}
 
 /* True if the step has a note strictly between this pad's pitch and the pad above's. */
 static bool off_scale_between(const seq_step_t *st, int y, int note)
@@ -3267,6 +3298,13 @@ static bool off_scale_between(const seq_step_t *st, int y, int note)
     return false;
 }
 
+/* Every pad goes through here, so the PAD LEDS setting dims all the pages alike. */
+static void pad_out(int x, int y, int r, int g, int b)
+{
+    leds_set(x, y, (uint8_t)clampi(r * pad_led_pct / 100, 0, 255), (uint8_t)clampi(g * pad_led_pct / 100, 0, 255),
+             (uint8_t)clampi(b * pad_led_pct / 100, 0, 255));
+}
+
 static void draw_leds(void)
 {
     const seq_pattern_t *p = view_pat(false);
@@ -3284,7 +3322,7 @@ static void draw_leds(void)
                 int key = y * 16 + x;       /* the pressed key glows most, the cursor's key a little */
                 r = g = b = (proj_mode == PROJ_SAVE && y < 3)
                             ? (key == kbd_down ? 60 : key == save_cursor_key() ? 24 : 8) : 0;
-                leds_set(x, y, (uint8_t)r, (uint8_t)g, (uint8_t)b);
+                pad_out(x, y, r, g, b);
                 continue;
             }
             if (pat_open) {                         /* the 16 patterns along the bottom row */
@@ -3301,8 +3339,7 @@ static void draw_leds(void)
                         r = 70; g = b = 0;          /* waiting for the second tap */
                     }
                 }
-                leds_set(x, y, (uint8_t)(r * pad_led_pct / 100), (uint8_t)(g * pad_led_pct / 100),
-                         (uint8_t)(b * pad_led_pct / 100));
+                pad_out(x, y, r, g, b);
                 continue;
             }
             if (mod_open) {                         /* the lane as a bar graph; the column it is on is lit */
@@ -3320,8 +3357,7 @@ static void draw_leds(void)
                         r = g = b = on_col ? 12 : 2;
                     }
                 }
-                leds_set(x, y, (uint8_t)(r * pad_led_pct / 100), (uint8_t)(g * pad_led_pct / 100),
-                         (uint8_t)(b * pad_led_pct / 100));
+                pad_out(x, y, r, g, b);
                 continue;
             }
             if (arr_open) {                         /* the section's mutes (a column per track) and its page */
@@ -3340,8 +3376,7 @@ static void draw_leds(void)
                 } else if (en && x >= 8 && x <= 12) {
                     r = g = b = en->page == (x == 12 ? SEQ_SONG_ALL : x - 8) ? 40 : 3;
                 }
-                leds_set(x, y, (uint8_t)(r * pad_led_pct / 100), (uint8_t)(g * pad_led_pct / 100),
-                         (uint8_t)(b * pad_led_pct / 100));
+                pad_out(x, y, r, g, b);
                 continue;
             }
             if (kbd_view) {                         /* playable pads: roots brighter, sounding pads full */
@@ -3356,8 +3391,7 @@ static void draw_leds(void)
                 r = track_color[cur][0] / div;
                 g = track_color[cur][1] / div;
                 b = track_color[cur][2] / div;
-                leds_set(x, y, (uint8_t)(r * pad_led_pct / 100), (uint8_t)(g * pad_led_pct / 100),
-                         (uint8_t)(b * pad_led_pct / 100));
+                pad_out(x, y, r, g, b);
                 continue;
             }
             if (matrix_track()) {                   /* a bar per cell, the playing cell lit white */
@@ -3386,7 +3420,7 @@ static void draw_leds(void)
                 } else if (head) {
                     r = g = b = 3;
                 }
-                leds_set(x, y, (uint8_t)r, (uint8_t)g, (uint8_t)b);
+                pad_out(x, y, r, g, b);
                 continue;
             }
             if (in_range) {
@@ -3422,8 +3456,7 @@ static void draw_leds(void)
                     r = g = b = 1;                  /* beat marker */
                 }
             }
-            leds_set(x, y, (uint8_t)(r * pad_led_pct / 100), (uint8_t)(g * pad_led_pct / 100),
-                     (uint8_t)(b * pad_led_pct / 100));
+            pad_out(x, y, r, g, b);
         }
     }
     leds_show();
@@ -3572,6 +3605,7 @@ int main(void)
     if (newest >= 0) {
         load_slot(newest, true);
     }
+    apply_track_colors();
     apply_config();
 
     uint32_t last_draw = 0;
