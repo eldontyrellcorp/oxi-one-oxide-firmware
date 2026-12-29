@@ -18,9 +18,12 @@
 #define VERSION_X       12u             /* + ratchets, parameter locks, humanize, track swing, CV modes, song transpose/jump/once;
                                            a project may now spill into a second sector */
 #define VERSION_Y       13u             /* + bank select and program change per track */
-#define VERSION         14u             /* + a ratchet per NOTE cell of a Matrix track */
+#define VERSION_Z       14u             /* + a ratchet per NOTE cell of a Matrix track */
+#define VERSION         15u             /* + patterns: the active one, each section's pattern, and the pattern pool in extra sectors */
 #define SECTOR          4096u
 #define SPILL_MAGIC     0x5053584Fu     /* "OXSP": the second sector of a version-12 project that outgrew the first */
+#define EXT_MAGIC       0x5050584Fu     /* "OXPP": a sector of a version-15 project's pattern pool */
+#define EXT_DATA        (SECTOR - 16u)
 
 typedef struct __attribute__((packed)) {
     uint32_t magic, version, counter, crc;      /* crc covers the payload */
@@ -61,6 +64,10 @@ typedef struct __attribute__((packed)) {
     uint8_t step_x[SEQ_TRACKS][SEQ_MAX_STEPS][2];   /* version 12 on: each step's ratchet and lock */
     uint8_t trk_x[SEQ_TRACKS][5];                   /* hum_time, hum_vel, swing, cv_mode, lock_cc */
     uint8_t trk_y[SEQ_TRACKS][3];                   /* version 13 on: bank MSB, bank LSB, program (0xFF = off) */
+    uint8_t pat_active;                             /* version 15 on: the pattern the main image holds, */
+    uint16_t ext_len;                               /*   the length and checksum of the pattern pool in the extra sectors (0 = none), */
+    uint32_t ext_crc;
+    uint8_t song_pat[SEQ_SONG_MAX];                 /*   and each song section's pattern (0 = leave as is) */
 } modes_t;
 
 static void default_fx(modes_t *m)
@@ -83,6 +90,10 @@ static void default_fx(modes_t *m)
         m->trk_x[t][4] = 74;
         memset(m->trk_y[t], SEQ_PC_OFF, sizeof(m->trk_y[t]));
     }
+    m->pat_active = 0;
+    m->ext_len = 0;
+    m->ext_crc = 0;
+    memset(m->song_pat, 0, sizeof(m->song_pat));
 }
 
 #define MODES_V6_SIZE offsetof(modes_t, stoch)
@@ -152,7 +163,8 @@ typedef struct __attribute__((packed)) {
 #define X_SIZE        (SEQ_TRACKS * SEQ_MAX_STEPS * 2 + SEQ_TRACKS * 5 + SEQ_SONG_MAX * 2 + 1)
 #define Y_SIZE        (SEQ_TRACKS * 3)
 #define Z_SIZE        (SEQ_TRACKS * 6)                  /* the ratchet code of each NOTE cell: 3 bits x 16 cells per track */
-#define MAX_IMAGE12   (MAX_IMAGE11 + X_SIZE + Y_SIZE + Z_SIZE)
+#define W_SIZE        (1 + 2 + 4 + SEQ_SONG_MAX)
+#define MAX_IMAGE12   (MAX_IMAGE11 + X_SIZE + Y_SIZE + Z_SIZE + W_SIZE)
 #define MAX_IMAGE     (MAX_IMAGE12 > MAX_IMAGE9 ? MAX_IMAGE12 : MAX_IMAGE9)
 #define PRIM_CAP      (SECTOR - (unsigned)sizeof(header_t))       /* image bytes that fit after the header */
 
@@ -395,6 +407,17 @@ static unsigned pack_image(const blob_t *b, uint8_t *out)
             out[n++] = (uint8_t)(acc >> (8 * j));
         }
     }
+    if (b->h.version >= VERSION) {                                                  /* version 15: only when patterns are in use */
+        out[n++] = b->m.pat_active;
+        out[n++] = (uint8_t)b->m.ext_len;
+        out[n++] = (uint8_t)(b->m.ext_len >> 8);
+        for (int j = 0; j < 4; j++) {
+            out[n++] = (uint8_t)(b->m.ext_crc >> (8 * j));
+        }
+        for (int i = 0; i < SEQ_SONG_MAX; i++) {
+            out[n++] = b->m.song.e[i].pat1;
+        }
+    }
     return n;
 }
 
@@ -443,6 +466,17 @@ static unsigned z_len(const uint8_t mode[SEQ_TRACKS])
         n += mode[t] == SEQ_MODE_MATRIX ? 6 : 0;
     }
     return n;
+}
+
+static void unpack_w(const uint8_t *in, blob_t *b)
+{
+    b->m.pat_active = in[0] < SEQ_PATTERNS ? in[0] : 0;
+    b->m.ext_len = (uint16_t)(in[1] | in[2] << 8);
+    b->m.ext_crc = (uint32_t)in[3] | (uint32_t)in[4] << 8 | (uint32_t)in[5] << 16 | (uint32_t)in[6] << 24;
+    for (int i = 0; i < SEQ_SONG_MAX; i++) {
+        b->m.song_pat[i] = in[7 + i] <= SEQ_PATTERNS ? in[7 + i] : 0;
+        b->m.song.e[i].pat1 = b->m.song_pat[i];
+    }
 }
 
 static void unpack_z(const uint8_t *in, blob_t *b)
@@ -532,17 +566,20 @@ static void unpack_image(const uint8_t *in, blob_t *b, unsigned version)
     }
 }
 
-uint32_t persist_crc32(const void *data, unsigned len)
+static uint32_t crc_step(uint32_t c, const uint8_t *p, unsigned len)
 {
-    const uint8_t *p = data;
-    uint32_t c = 0xFFFFFFFFu;
     while (len--) {
         c ^= *p++;
         for (int i = 0; i < 8; i++) {
             c = (c >> 1) ^ (0xEDB88320u & (uint32_t)-(int32_t)(c & 1));
         }
     }
-    return ~c;
+    return c;
+}
+
+uint32_t persist_crc32(const void *data, unsigned len)
+{
+    return ~crc_step(0xFFFFFFFFu, data, len);
 }
 
 static uint32_t sector_addr(int slot, int which)
@@ -556,9 +593,17 @@ static uint32_t spill_addr(int slot, int which)
     return PROJECT_AREA_BASE + PROJECT_AREA_SIZE + (uint32_t)(slot * 2 + which) * SECTOR;
 }
 
+#define EXT_BASE (PROJECT_AREA_BASE + PROJECT_AREA_SIZE + PROJECT_SPILL_SIZE)
+
+/* The first pattern-pool sector of one copy; its sectors follow one another. */
+static uint32_t ext_addr(int slot, int which)
+{
+    return EXT_BASE + (uint32_t)(slot * 2 + which) * PROJECT_EXT_SECTORS * SECTOR;
+}
+
 static bool flash_ok(void)
 {
-    return storage_init() && storage_size() >= PROJECT_AREA_BASE + PROJECT_AREA_SIZE + PROJECT_SPILL_SIZE;
+    return storage_init() && storage_size() >= EXT_BASE + PROJECT_EXT_SIZE;
 }
 
 /* Bytes `off`.. of the project image: the first PRIM_CAP of them after the header, the rest in the spill sector. */
@@ -572,6 +617,72 @@ static void read_image(uint32_t addr, uint32_t spill, uint32_t off, uint8_t *dst
         } else {
             chunk = n;
             storage_read(spill + sizeof(spill_header_t) + (off - PRIM_CAP), dst, chunk);
+        }
+        dst += chunk;
+        off += chunk;
+        n -= chunk;
+    }
+}
+
+typedef struct __attribute__((packed)) { uint32_t magic, counter, index, pad; } ext_header_t;
+_Static_assert(sizeof(ext_header_t) == 16 && sizeof(spill_header_t) == 16, "extra sector header size");
+#define EXT_TABLE (SEQ_PATTERNS * 4u)           /* the pool stream: off[16] and len[16] (little endian), then the pool's bytes */
+static uint8_t ext_buf[EXT_DATA];
+
+/*
+ * Reads (or just checks) the pattern pool stream of a copy: `len` bytes in the extra sectors from ext0, each headed by
+ * this save's counter and its index. The table part goes to tbl, the rest to data (either may be NULL).
+ */
+static bool ext_read(uint32_t ext0, uint32_t counter, unsigned len, uint32_t crc, uint8_t *tbl, uint8_t *data)
+{
+    uint32_t c = 0xFFFFFFFFu;
+    unsigned o = 0;
+    for (unsigned k = 0; o < len; k++) {
+        if (k >= PROJECT_EXT_SECTORS) {
+            return false;
+        }
+        ext_header_t h;
+        storage_read(ext0 + k * SECTOR, &h, sizeof(h));
+        if (h.magic != EXT_MAGIC || h.counter != counter || h.index != k) {
+            return false;
+        }
+        unsigned n = len - o < EXT_DATA ? len - o : EXT_DATA;
+        storage_read(ext0 + k * SECTOR + sizeof(h), ext_buf, n);
+        c = crc_step(c, ext_buf, n);
+        for (unsigned i = 0; i < n;) {
+            unsigned p = o + i, chunk;
+            if (p < EXT_TABLE) {
+                chunk = n - i < EXT_TABLE - p ? n - i : EXT_TABLE - p;
+                if (tbl) {
+                    memcpy(tbl + p, ext_buf + i, chunk);
+                }
+            } else {
+                chunk = n - i;
+                if (data) {
+                    memcpy(data + (p - EXT_TABLE), ext_buf + i, chunk);
+                }
+            }
+            i += chunk;
+        }
+        o += n;
+    }
+    return ~c == crc;
+}
+
+/* Bytes off.. of the pool stream (the table, then the data), for writing and for its checksum. */
+static void stream_copy(const seq_bank_t *b, unsigned off, unsigned n, uint8_t *dst)
+{
+    uint8_t tbl[EXT_TABLE];
+    memcpy(tbl, b->off, sizeof(b->off));
+    memcpy(tbl + sizeof(b->off), b->len, sizeof(b->len));
+    while (n) {
+        unsigned chunk;
+        if (off < EXT_TABLE) {
+            chunk = n < EXT_TABLE - off ? n : EXT_TABLE - off;
+            memcpy(dst, tbl + off, chunk);
+        } else {
+            chunk = n;
+            memcpy(dst, b->data + (off - EXT_TABLE), chunk);
         }
         dst += chunk;
         off += chunk;
@@ -601,13 +712,13 @@ static bool all_ff(const uint8_t *p, unsigned n)
  * `full` reads the whole sector to be sure it is blank. Listing skips that (reading 160 KB takes
  * ~300 ms on this flash) and only looks at the first 256 bytes; saving always does the full check.
  */
-static sec_kind_t classify(uint32_t addr, uint32_t spill, blob_t *b, bool full)
+static sec_kind_t classify(uint32_t addr, uint32_t spill, uint32_t ext, blob_t *b, bool full)
 {
     memset(b, 0, sizeof(*b));
     default_fx(&b->m);
     storage_read(addr, &b->h, sizeof(b->h));
     if (b->h.magic == MAGIC) {
-        if (b->h.version == VERSION || b->h.version == VERSION_Y || b->h.version == VERSION_X || b->h.version == VERSION_DIV || b->h.version == VERSION_FX) {
+        if (b->h.version == VERSION || b->h.version == VERSION_Z || b->h.version == VERSION_Y || b->h.version == VERSION_X || b->h.version == VERSION_DIV || b->h.version == VERSION_FX) {
             static uint8_t raw10[MAX_IMAGE];
             read_image(addr, spill, 0, raw10, FIXED10_SIZE);
             const uint8_t *modes = raw10 + HEAD10_SIZE;
@@ -617,7 +728,8 @@ static sec_kind_t classify(uint32_t addr, uint32_t spill, blob_t *b, bool full)
                 }
             }
             unsigned total = image10_len(modes) + (b->h.version >= VERSION_DIV ? EXT_SIZE : 0)
-                             + (b->h.version >= VERSION_X ? X_SIZE : 0) + (b->h.version >= VERSION_Y ? Y_SIZE : 0) + (b->h.version == VERSION ? z_len(modes) : 0);
+                             + (b->h.version >= VERSION_X ? X_SIZE : 0) + (b->h.version >= VERSION_Y ? Y_SIZE : 0) + (b->h.version >= VERSION_Z ? z_len(modes) : 0)
+                             + (b->h.version == VERSION ? W_SIZE : 0);
             if (total > MAX_IMAGE || (b->h.version < VERSION_X && total > PRIM_CAP)) {
                 return SEC_STALE;
             }
@@ -642,8 +754,17 @@ static sec_kind_t classify(uint32_t addr, uint32_t spill, blob_t *b, bool full)
             if (b->h.version >= VERSION_Y) {
                 unpack_y(raw10 + image10_len(modes) + EXT_SIZE + X_SIZE, b);
             }
-            if (b->h.version == VERSION) {
+            if (b->h.version >= VERSION_Z) {
                 unpack_z(raw10 + image10_len(modes) + EXT_SIZE + X_SIZE + Y_SIZE, b);
+            }
+            if (b->h.version == VERSION) {
+                unpack_w(raw10 + image10_len(modes) + EXT_SIZE + X_SIZE + Y_SIZE + z_len(modes), b);
+                if (b->m.ext_len > 0 && full) {         /* the pattern pool must be whole and belong to this save */
+                    if (b->m.ext_len < SEQ_PATTERNS * 4u || b->m.ext_len > SEQ_BANK_STREAM_MAX ||
+                        !ext_read(ext, b->h.counter, b->m.ext_len, b->m.ext_crc, NULL, NULL)) {
+                        return SEC_STALE;
+                    }
+                }
             }
             b->p.name[PROJECT_NAME_LEN] = 0;
             return SEC_VALID;
@@ -728,11 +849,11 @@ static sec_kind_t classify(uint32_t addr, uint32_t spill, blob_t *b, bool full)
 typedef enum { SP_BLANK, SP_OURS, SP_FOREIGN } spill_kind_t;
 
 /* A spill sector holds one of our spill headers, or is blank, or is somebody else's. */
-static spill_kind_t spill_kind(uint32_t addr, bool full)
+static spill_kind_t spill_kind(uint32_t addr, bool full, uint32_t magic)
 {
     spill_header_t h;
     storage_read(addr, &h, sizeof(h));
-    if (h.magic == SPILL_MAGIC) {
+    if (h.magic == magic) {
         return SP_OURS;
     }
     uint8_t chunk[256];
@@ -763,8 +884,8 @@ static void scan_slot(int slot, slot_scan_t *out, blob_t *newest_blob, bool full
     static blob_t tmp;
     out->newest = -1;
     for (int k = 0; k < 2; k++) {
-        out->spill[k] = spill_kind(spill_addr(slot, k), full);
-        out->kind[k] = classify(sector_addr(slot, k), spill_addr(slot, k), &tmp, full);
+        out->spill[k] = spill_kind(spill_addr(slot, k), full, SPILL_MAGIC);
+        out->kind[k] = classify(sector_addr(slot, k), spill_addr(slot, k), ext_addr(slot, k), &tmp, full);
         out->counter[k] = tmp.h.counter;
         if (out->kind[k] == SEC_VALID &&
             (out->newest < 0 || out->counter[k] - out->counter[out->newest] < 0x80000000u)) {
@@ -875,9 +996,42 @@ persist_result_t persist_save(int slot, const char *name, const seq_t *s, const 
     }
     b.m.song = s->song;
     b.m.opts = s->opts;
+    /* The other patterns: the pool is written to the target copy's extra sectors (only when it holds something). */
+    const seq_bank_t *bk = s->bank;
+    unsigned ext_len = bk && bk->used > 0 ? EXT_TABLE + bk->used : 0;
+    unsigned nsec = (ext_len + EXT_DATA - 1) / EXT_DATA;
+    uint32_t ext0 = ext_addr(slot, target);
+    spill_kind_t ext_state[PROJECT_EXT_SECTORS];
+    uint32_t ext_crc = 0;
+    for (unsigned k = 0; k < nsec; k++) {
+        ext_state[k] = spill_kind(ext0 + k * SECTOR, true, EXT_MAGIC);
+        if (ext_state[k] == SP_FOREIGN) {
+            return PERSIST_LOCKED;      /* somebody else's data in the way: nothing is erased, nothing is written */
+        }
+    }
+    if (ext_len) {
+        uint32_t c = 0xFFFFFFFFu;
+        for (unsigned o = 0; o < ext_len; o += EXT_DATA) {
+            unsigned n = ext_len - o < EXT_DATA ? ext_len - o : EXT_DATA;
+            stream_copy(bk, o, n, ext_buf);
+            c = crc_step(c, ext_buf, n);
+        }
+        ext_crc = ~c;
+    }
+    for (int i = 0; i < SEQ_SONG_MAX; i++) {
+        b.m.song_pat[i] = s->song.e[i].pat1 <= SEQ_PATTERNS ? s->song.e[i].pat1 : 0;
+        b.m.song.e[i].pat1 = b.m.song_pat[i];
+    }
+    b.m.pat_active = s->bank && s->pattern < SEQ_PATTERNS ? s->pattern : 0;
+    b.m.ext_len = (uint16_t)ext_len;
+    b.m.ext_crc = ext_crc;
     clean_name(b.p.name, name);
     b.h.magic = MAGIC;
-    b.h.version = VERSION;
+    bool uses_patterns = b.m.pat_active != 0 || ext_len != 0;
+    for (int i = 0; i < SEQ_SONG_MAX; i++) {
+        uses_patterns |= b.m.song_pat[i] != 0;
+    }
+    b.h.version = uses_patterns ? VERSION : VERSION_Z;      /* a project without patterns is still a version-14 one */
     b.h.counter = highest_counter() + 1;
     normalise(&b);
     static uint8_t image[MAX_IMAGE];
@@ -887,6 +1041,18 @@ persist_result_t persist_save(int slot, const char *name, const seq_t *s, const 
     uint32_t addr = sector_addr(slot, target);
     uint32_t spill = spill_addr(slot, target);
     unsigned first = image_len < PRIM_CAP ? image_len : PRIM_CAP;
+    for (unsigned k = 0; k < nsec; k++) {       /* the pattern pool first: it belongs to the copy being replaced */
+        uint32_t sa = ext0 + k * SECTOR;
+        if (ext_state[k] != SP_BLANK && !storage_erase(sa, SECTOR)) {
+            return PERSIST_ERASE_REFUSED;
+        }
+        ext_header_t h = {EXT_MAGIC, b.h.counter, k, 0xFFFFFFFFu};
+        unsigned n = ext_len - k * EXT_DATA < EXT_DATA ? ext_len - k * EXT_DATA : EXT_DATA;
+        stream_copy(bk, k * EXT_DATA, n, ext_buf);
+        if (!storage_write(sa, &h, sizeof(h)) || !storage_write(sa + sizeof(h), ext_buf, n)) {
+            return PERSIST_WRITE_FAILED;
+        }
+    }
     if (image_len > PRIM_CAP) {
         /* The rest goes to the spill sector first. It belongs to the copy being replaced (the older one), so the
          * newest project is never touched; the counter in its header ties it to this save. */
@@ -908,7 +1074,7 @@ persist_result_t persist_save(int slot, const char *name, const seq_t *s, const 
         !storage_write(addr + sizeof(header_t), image, first)) {
         return PERSIST_WRITE_FAILED;
     }
-    if (classify(addr, spill, &check, true) != SEC_VALID || memcmp(&check, &b, sizeof(b)) != 0) {
+    if (classify(addr, spill, ext0, &check, true) != SEC_VALID || memcmp(&check, &b, sizeof(b)) != 0) {
         return PERSIST_VERIFY_FAILED;
     }
     return PERSIST_OK;
@@ -984,7 +1150,7 @@ persist_result_t persist_load(int slot, seq_t *s, persist_settings_t *set, char 
     }
     static blob_t best;
     slot_scan_t sc;
-    scan_slot(slot, &sc, &best, false);
+    scan_slot(slot, &sc, &best, true);          /* a load checks the pattern pool too */
     if (sc.newest < 0) {
         return PERSIST_NOTHING_SAVED;
     }
@@ -1052,6 +1218,30 @@ persist_result_t persist_load(int slot, seq_t *s, persist_settings_t *set, char 
         s->song.e[i].page = s->song.e[i].page > SEQ_SONG_ALL ? SEQ_SONG_ALL : s->song.e[i].page;
         s->song.e[i].transpose = s->song.e[i].transpose < -12 ? -12 : s->song.e[i].transpose > 12 ? 12 : s->song.e[i].transpose;
         s->song.e[i].jump = s->song.e[i].jump > s->song.len ? 0 : s->song.e[i].jump;
+        s->song.e[i].pat1 = s->song.e[i].pat1 > SEQ_PATTERNS ? 0 : s->song.e[i].pat1;
+    }
+    s->pattern = 0;
+    if (s->bank) {                              /* the other patterns, and which one the main image is */
+        seq_bank_clear(s->bank);
+        if (best.m.ext_len >= EXT_TABLE) {
+            uint8_t tbl[EXT_TABLE];
+            if (best.m.ext_len - EXT_TABLE <= SEQ_BANK_POOL &&
+                ext_read(ext_addr(slot, sc.newest), best.h.counter, best.m.ext_len, best.m.ext_crc, tbl, s->bank->data)) {
+                memcpy(s->bank->off, tbl, sizeof(s->bank->off));
+                memcpy(s->bank->len, tbl + sizeof(s->bank->off), sizeof(s->bank->len));
+                s->bank->used = (uint16_t)(best.m.ext_len - EXT_TABLE);
+                if (!seq_bank_valid(s->bank)) {
+                    seq_bank_clear(s->bank);
+                }
+            }
+        }
+        s->pattern = best.m.pat_active < SEQ_PATTERNS ? best.m.pat_active : 0;
+        s->bank->len[s->pattern] = 0;           /* (the main image is that pattern: nothing is stored for it) */
+        s->bank->off[s->pattern] = 0;
+    } else {
+        for (int i = 0; i < SEQ_SONG_MAX; i++) {
+            s->song.e[i].pat1 = 0;
+        }
     }
     s->song.once = s->song.once ? 1 : 0;
     seq_song_restart(s);
@@ -1093,6 +1283,14 @@ persist_result_t persist_delete(int slot)
         }
         if (sc.spill[k] == SP_OURS && !storage_erase(spill_addr(slot, k), SECTOR)) {
             return PERSIST_ERASE_REFUSED;       /* the project is gone; only its spill sector is left, ours and reusable */
+        }
+    }
+    for (int k = 0; k < 2; k++) {               /* the pattern pool's sectors, the ones that are ours */
+        for (unsigned j = 0; j < PROJECT_EXT_SECTORS; j++) {
+            uint32_t a = ext_addr(slot, k) + j * SECTOR;
+            if (spill_kind(a, false, EXT_MAGIC) == SP_OURS && !storage_erase(a, SECTOR)) {
+                return PERSIST_ERASE_REFUSED;
+            }
         }
     }
     return PERSIST_OK;

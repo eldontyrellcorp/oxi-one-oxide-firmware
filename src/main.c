@@ -80,6 +80,11 @@ static int8_t audition[PADS_COLUMNS * PADS_ROWS];   /* note playing from a pad p
 typedef struct { uint8_t n; uint8_t note[SEQ_POLY]; uint8_t track; bool down, latched, arp; } kbd_pad_t;
 static kbd_pad_t kbd[PADS_ROWS][PADS_COLUMNS];
 static bool kbd_view, preview = true, hold_on;
+static bool pat_open;                           /* the pattern page: the bottom pad row is the 16 patterns */
+static int pat_arm_n = -1, pat_arm_act;         /* a copy or empty waiting for its second tap */
+static uint32_t pat_arm_until;
+static uint8_t pat_gen_seen;
+static seq_bank_t pattern_bank __attribute__((section(".ccmram")));     /* the other patterns, in CCM RAM */
 static int mx_held = -1;                        /* the NOTE cell (column) being held on a Matrix track, or -1 */
 static bool mx_held_edited;
 static int mx_held_track;
@@ -671,6 +676,7 @@ static bool load_slot(int slot, bool quiet)
         memcpy(cur_name, name, sizeof(cur_name));
         page = clampi(page, 0, (cur_pat()->length - 1) / 16);
         undo_clear(&history);               /* the history belongs to the project that was replaced */
+        pat_gen_seen = seq.pattern_gen;
         euclid_mode = false;
     }
     if (!quiet || r == PERSIST_OK) {
@@ -1085,7 +1091,7 @@ static void menu_text(int i, char *name, char *value, char *section)
         break;
     default:
         snprintf(name, 12, "FIRMWARE");
-        snprintf(value, 9, "OXIDE1.6");
+        snprintf(value, 9, "OXIDE1.7");
         break;
     }
     snprintf(section, 12, "%s", sec);
@@ -1733,6 +1739,8 @@ static void arr_encoders(void)
             arr_song_on(d > 0);
         } else if (e && shift) {                /* Shift: its transpose, -12 to +12 semitones */
             e->transpose = (int8_t)clampi(e->transpose + d, -12, 12);
+        } else if (e && button_pressed(BTN_MOD)) {      /* Mod: its pattern (0 = leave as it is) */
+            e->pat1 = (uint8_t)clampi(e->pat1 + d, 0, SEQ_PATTERNS);
         } else if (e) {
             e->page = (uint8_t)clampi(e->page + d, 0, SEQ_SONG_ALL);
         }
@@ -1763,6 +1771,17 @@ static void arr_pad(const control_event_t *e)
     if (!e->pressed || !en) {
         return;
     }
+    if (e->y == PADS_ROWS - 1) {                /* the bottom row: the pattern this section plays (tap it again for "leave as is") */
+        en->pat1 = en->pat1 == e->x + 1 ? 0 : (uint8_t)(e->x + 1);
+        char msg[24];
+        if (en->pat1) {
+            snprintf(msg, sizeof(msg), "SECTION %d: PATTERN %d", arr_sel, en->pat1);
+        } else {
+            snprintf(msg, sizeof(msg), "SECTION %d: KEEP PATTERN", arr_sel);
+        }
+        set_status(msg);
+        return;
+    }
     if (e->x < SEQ_TRACKS) {                    /* a column per track: muted in this section */
         en->mutes ^= (uint8_t)(1u << e->x);
     } else if (e->x <= 11) {                    /* the page it plays: 1-4 */
@@ -1770,6 +1789,67 @@ static void arr_pad(const control_event_t *e)
     } else if (e->x == 12) {
         en->page = SEQ_SONG_ALL;
     }
+}
+
+/* The pattern page: tap a pad of the bottom row to play that pattern; hold Copy and tap to copy the current pattern there;
+ * hold Init and tap to empty it. Overwriting or emptying a pattern that holds notes asks for a second tap. */
+
+static void pat_changed(void)
+{
+    undo_clear(&history);               /* the history is of the pattern that was there */
+    held.valid = false;
+    pat_gen_seen = seq.pattern_gen;
+    page = clampi(page, 0, (cur_pat()->length - 1) / 16);
+}
+
+static void pat_pad(const control_event_t *e)
+{
+    if (!e->pressed || e->y != PADS_ROWS - 1) {
+        return;
+    }
+    int n = e->x;
+    char msg[24];
+    int act = button_pressed(BTN_COPY) ? 1 : button_pressed(BTN_INIT) ? 2 : 0;
+    if (act == 0) {
+        pat_arm_n = -1;
+        if (n == seq.pattern) {
+            snprintf(msg, sizeof(msg), "PATTERN %d", n + 1);
+        } else if (seq_pattern_select(&seq, n)) {
+            pat_changed();
+            snprintf(msg, sizeof(msg), "PATTERN %d%s", n + 1, seq_pattern_used(&seq, n) ? "" : " (EMPTY)");
+        } else {
+            snprintf(msg, sizeof(msg), "PATTERN MEMORY FULL");
+        }
+        set_status(msg);
+        return;
+    }
+    bool used = seq_pattern_used(&seq, n);
+    bool armed = pat_arm_n == n && pat_arm_act == act && (int32_t)(pat_arm_until - system_millis()) > 0;
+    if (act == 1 && n == seq.pattern) {
+        set_status("THAT IS THIS PATTERN");
+        return;
+    }
+    if (used && !armed) {
+        pat_arm_n = n;
+        pat_arm_act = act;
+        pat_arm_until = system_millis() + 2500;
+        snprintf(msg, sizeof(msg), "%s %d: TAP AGAIN", act == 1 ? "OVERWRITE" : "EMPTY", n + 1);
+        set_status(msg);
+        return;
+    }
+    pat_arm_n = -1;
+    if (act == 1) {
+        if (seq_pattern_copy(&seq, seq.pattern, n)) {
+            snprintf(msg, sizeof(msg), "COPIED TO PATTERN %d", n + 1);
+        } else {
+            snprintf(msg, sizeof(msg), "PATTERN MEMORY FULL");
+        }
+    } else {
+        seq_pattern_wipe(&seq, n);
+        snprintf(msg, sizeof(msg), "PATTERN %d EMPTIED", n + 1);
+    }
+    pat_changed();
+    set_status(msg);
 }
 
 static void on_pad(const control_event_t *e)
@@ -1790,6 +1870,10 @@ static void on_pad(const control_event_t *e)
     }
     if (arr_open) {
         arr_pad(e);
+        return;
+    }
+    if (pat_open) {
+        pat_pad(e);
         return;
     }
     if (menu_open || confirm != CONFIRM_NONE) {
@@ -2042,6 +2126,19 @@ static void on_button(button_t b)
         arr_button(b, shift);
         return;
     }
+    if (pat_open) {
+        switch (b) {
+        case BTN_PLAY:  transport_start(shift); break;
+        case BTN_STOP:  transport_stop(); break;
+        case BTN_BACK:
+        case BTN_ARRANGER:
+            pat_open = false;
+            break;
+        default:
+            break;
+        }
+        return;
+    }
     if (menu_open && b != BTN_BACK && b != BTN_PLAY && b != BTN_STOP) {
         return;
     }
@@ -2113,10 +2210,15 @@ static void on_button(button_t b)
         }
         break;
     case BTN_ARRANGER:
-        arr_open = true;
-        arr_sel = 0;
         kbd_release_all();
         held.valid = false;
+        if (shift) {                            /* Shift + Arranger: the pattern page */
+            pat_open = true;
+            pat_arm_n = -1;
+        } else {
+            arr_open = true;
+            arr_sel = 0;
+        }
         break;
     case BTN_SEQ1: case BTN_SEQ2: case BTN_SEQ3: case BTN_SEQ4: {
         /* SEQ 1-4 are tracks 1-4; with Shift, tracks 5-8. */
@@ -2373,6 +2475,12 @@ static void on_encoders(void)
     }
     if (arr_open) {
         arr_encoders();
+        return;
+    }
+    if (pat_open) {
+        for (int i = 0; i < 4; i++) {
+            enc_read(i);
+        }
         return;
     }
     if (menu_open) {                    /* encoder 1 picks the row, encoder 2 changes it */
@@ -2682,6 +2790,8 @@ static void build_model(ui_model_t *m, uint32_t now)
         } else {
             snprintf(m->info, sizeof(m->info), "LFO T%d %s CC%d", cur + 1, tk->lfo.on ? "ON" : "OFF", tk->lfo.cc);
         }
+    } else if (pat_open) {
+        snprintf(m->info, sizeof(m->info), "PATTERN %d %s", seq.pattern + 1, seq_pattern_used(&seq, seq.pattern) ? "" : "(EMPTY)");
     } else if (kbd_view) {
         snprintf(m->info, sizeof(m->info), "%s %s %s%s", rec_armed ? "REC" : "KEYS", note_names[root],
                  multi_track() ? scales[scale_i].abbr : kbd_layout_names[kbd_layout], hold_on ? " HOLD" : "");
@@ -2731,8 +2841,13 @@ static void build_model(ui_model_t *m, uint32_t now)
             range[k++] = '-';
             note_str(range + k, hi);
         }
-        snprintf(m->info, sizeof(m->info), "%s %s P%d/%d %s", note_names[root], scales[scale_i].abbr,
-                 page + 1, (p->length + 15) / 16, range);
+        if (seq.pattern) {
+            snprintf(m->info, sizeof(m->info), "#%d %s %s P%d/%d", seq.pattern + 1, note_names[root], scales[scale_i].abbr,
+                     page + 1, (p->length + 15) / 16);
+        } else {
+            snprintf(m->info, sizeof(m->info), "%s %s P%d/%d %s", note_names[root], scales[scale_i].abbr,
+                     page + 1, (p->length + 15) / 16, range);
+        }
     }
 
     if (popup_enc >= 0 && now < popup_until && !menu_open) {
@@ -2828,7 +2943,9 @@ static void build_model(ui_model_t *m, uint32_t now)
                 }
                 bool here = running && seq.song.on && seq.song_pos == i - 1;
                 char nm[24];
-                if (en->transpose) {
+                if (en->pat1) {
+                    snprintf(nm, sizeof(nm), "%c%02d %s x%d #%d", here ? '>' : ' ', i, pg, en->bars, en->pat1);
+                } else if (en->transpose) {
                     snprintf(nm, sizeof(nm), "%c%02d %s x%d %+d", here ? '>' : ' ', i, pg, en->bars, en->transpose);
                 } else {
                     snprintf(nm, sizeof(nm), "%c%02d %s x%d", here ? '>' : ' ', i, pg, en->bars);
@@ -2930,9 +3047,36 @@ static void draw_leds(void)
                 leds_set(x, y, (uint8_t)r, (uint8_t)g, (uint8_t)b);
                 continue;
             }
+            if (pat_open) {                         /* the 16 patterns along the bottom row */
+                r = g = b = 0;
+                if (y == PADS_ROWS - 1) {
+                    if (x == seq.pattern) {
+                        r = g = b = 60;
+                    } else if (seq_pattern_used(&seq, x)) {
+                        r = track_color[cur][0] / 3; g = track_color[cur][1] / 3; b = track_color[cur][2] / 3;
+                    } else {
+                        r = g = b = 2;
+                    }
+                    if (x == pat_arm_n && (system_millis() / 200) % 2 == 0) {
+                        r = 70; g = b = 0;          /* waiting for the second tap */
+                    }
+                }
+                leds_set(x, y, (uint8_t)(r * pad_led_pct / 100), (uint8_t)(g * pad_led_pct / 100),
+                         (uint8_t)(b * pad_led_pct / 100));
+                continue;
+            }
             if (arr_open) {                         /* the section's mutes (a column per track) and its page */
                 const seq_song_entry_t *en = arr_sel >= 1 && arr_sel <= seq.song.len ? &seq.song.e[arr_sel - 1] : NULL;
-                if (en && x < SEQ_TRACKS && !((en->mutes >> x) & 1)) {
+                if (y == PADS_ROWS - 1) {           /* the bottom row: which pattern the section plays */
+                    r = g = b = 0;
+                    if (en && en->pat1 == x + 1) {
+                        r = g = b = 60;
+                    } else if (seq_pattern_used(&seq, x)) {
+                        r = track_color[cur][0] / 4; g = track_color[cur][1] / 4; b = track_color[cur][2] / 4;
+                    } else {
+                        r = g = b = 1;
+                    }
+                } else if (en && x < SEQ_TRACKS && !((en->mutes >> x) & 1)) {
                     r = track_color[x][0]; g = track_color[x][1]; b = track_color[x][2];
                 } else if (en && x >= 8 && x <= 12) {
                     r = g = b = en->page == (x == 12 ? SEQ_SONG_ALL : x - 8) ? 40 : 3;
@@ -3155,6 +3299,8 @@ int main(void)
 
     memset(audition, -1, sizeof(audition));
     seq_init(&seq, (seq_io_t){out_note_on, out_note_off, NULL, out_cc});
+    seq_bank_clear(&pattern_bank);
+    seq.bank = &pattern_bank;
     jack_seen = clock_in_count();
     proj_refresh();                         /* reading is harmless; only a confirmed save writes */
     int newest = -1;
@@ -3186,6 +3332,12 @@ int main(void)
         jack_service();
         gates_service();
         cv_mod_service();
+        if (pat_gen_seen != seq.pattern_gen) {      /* the song switched the pattern */
+            char msg[24];
+            pat_changed();
+            snprintf(msg, sizeof(msg), "PATTERN %d", seq.pattern + 1);
+            set_status(msg);
+        }
         if (seq.song_end && running) {              /* a song set to play once has reached its end */
             transport_stop();
             seq_reset(&seq);

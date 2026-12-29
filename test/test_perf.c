@@ -357,6 +357,64 @@ int main(void)
         assert(seq_gate_ticks(97, seq_div_period(s.track[0].div)) == 5 * seq_div_period(SEQ_DIV_DEFAULT));
     }
 
+    /* ---- patterns ---- */
+    {
+        static seq_bank_t bank;
+        fresh(&s);
+        seq_bank_clear(&bank);
+        s.bank = &bank;
+        seq_pattern_t *p = &s.track[0].pat;
+        seq_step_toggle(p, 0, 60); seq_step_toggle(p, 4, 64); p->steps[4].lock = 33; p->steps[4].rat = SEQ_RAT_MAKE(3, 1);
+        p->length = 32;
+        s.track[3].mode = SEQ_MODE_POLY;
+        seq_step_toggle(&s.track[3].pat, 2, 50); seq_step_toggle(&s.track[3].pat, 2, 54);
+        s.track[5].mode = SEQ_MODE_MATRIX;
+        s.track[5].mx.cell[MX_NOTE][3] = (uint8_t)(5 | 1 << 3 | 6 << 5);
+        assert(s.pattern == 0 && seq_pattern_used(&s, 0) && !seq_pattern_used(&s, 1));
+        /* to an empty pattern: fresh tracks; pattern 1 is still there */
+        assert(seq_pattern_select(&s, 1) && s.pattern == 1 && !seq_pattern_used(&s, 1) && seq_pattern_used(&s, 0));
+        assert(s.track[0].pat.length == 16 && s.track[0].pat.steps[0].note[0] == SEQ_NOTE_NONE);
+        assert(s.track[5].mx.cell[MX_NOTE][3] != (uint8_t)(5 | 1 << 3 | 6 << 5));
+        seq_step_toggle(&s.track[1].pat, 7, 70);
+        /* and back: everything of pattern 0 as it was */
+        assert(seq_pattern_select(&s, 0) && s.pattern == 0);
+        p = &s.track[0].pat;
+        assert(p->length == 32 && p->steps[0].note[0] == 60 && p->steps[4].note[0] == 64 && p->steps[4].lock == 33 && p->steps[4].rat == SEQ_RAT_MAKE(3, 1));
+        assert(s.track[3].pat.steps[2].note[0] == 50 && s.track[3].pat.steps[2].note[1] == 54);
+        assert(s.track[5].mx.cell[MX_NOTE][3] == (uint8_t)(5 | 1 << 3 | 6 << 5));
+        assert(seq_pattern_select(&s, 1) && s.track[1].pat.steps[7].note[0] == 70);
+        assert(seq_bank_valid(&bank));
+        /* copy: 1 -> 5 (stored), then 0 -> the live one */
+        assert(seq_pattern_copy(&s, 1, 5) && seq_pattern_used(&s, 5));
+        assert(seq_pattern_copy(&s, 0, 1) && s.track[0].pat.steps[4].note[0] == 64 && s.track[1].pat.steps[7].note[0] == SEQ_NOTE_NONE);
+        assert(seq_pattern_select(&s, 5) && s.track[1].pat.steps[7].note[0] == 70);
+        assert(seq_pattern_wipe(&s, 0) && !seq_pattern_used(&s, 0));
+        assert(seq_pattern_wipe(&s, 5) && !seq_pattern_used(&s, 5) && s.track[1].pat.steps[7].note[0] == SEQ_NOTE_NONE);
+        assert(seq_pattern_select(&s, 1) && s.track[0].pat.steps[4].note[0] == 64 && seq_bank_valid(&bank));
+        /* a pool that is too full refuses the switch and changes nothing */
+        bank.used = SEQ_BANK_POOL - 10;
+        bank.off[9] = 0; bank.len[9] = 0;
+        uint8_t keep = s.track[0].pat.steps[4].note[0];
+        assert(!seq_pattern_select(&s, 9) && s.pattern == 1 && s.track[0].pat.steps[4].note[0] == keep);
+        assert(!seq_pattern_select(&s, 16) && !seq_pattern_select(&s, -1));
+        s.bank = NULL;
+        assert(!seq_pattern_select(&s, 2) && seq_pattern_select(&s, 1));
+        /* the song picks the pattern of its sections */
+        seq_bank_clear(&bank);
+        s.bank = &bank;
+        fresh(&s);
+        s.bank = &bank;
+        seq_step_toggle(&s.track[0].pat, 0, 60);
+        s.song.on = 1; s.song.len = 3;
+        s.song.e[0] = (seq_song_entry_t){0, 1, SEQ_SONG_ALL, 0, 0, 0};          /* keeps the pattern */
+        s.song.e[1] = (seq_song_entry_t){0, 1, SEQ_SONG_ALL, 0, 0, 3};          /* pattern 3 (empty) */
+        s.song.e[2] = (seq_song_entry_t){0, 1, SEQ_SONG_ALL, 0, 0, 1};          /* back to pattern 1 */
+        run(&s, 384 * 1 + 2);
+        assert(s.pattern == 2 && s.track[0].pat.steps[0].note[0] == SEQ_NOTE_NONE);
+        run(&s, 384);
+        assert(s.pattern == 0 && s.track[0].pat.steps[0].note[0] == 60 && s.pattern_gen >= 2);
+    }
+
     printf("perf tests passed\n");
     return 0;
 }

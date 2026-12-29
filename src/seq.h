@@ -148,7 +148,8 @@ typedef struct {
 #define SEQ_BAR_TICKS   (4 * 4 * SEQ_STEP_TICKS)
 /* transpose: semitones added to the section's pitched notes (-12..12; not to a Multitrack's drums).
  * jump: 0 = go on to the next section, n = go to section n (1-based) when this one ends. */
-typedef struct { uint8_t mutes, bars, page; int8_t transpose; uint8_t jump; } seq_song_entry_t;
+typedef struct { uint8_t mutes, bars, page; int8_t transpose; uint8_t jump; uint8_t pat1; } seq_song_entry_t;
+/* pat1: the pattern the section plays, 1-16, 0 = leave the pattern as it is. */
 /* once: after the last section the song stops the transport instead of looping. */
 typedef struct { uint8_t on, len; seq_song_entry_t e[SEQ_SONG_MAX]; uint8_t once; } seq_song_t;
 
@@ -246,9 +247,27 @@ typedef struct {
     void (*cc)(void *ctx, int track, uint8_t cc, uint8_t value);    /* may be NULL */
 } seq_io_t;
 
+/*
+ * Patterns. A project has up to SEQ_PATTERNS patterns, each one the steps (and matrices) of all 8 tracks. The one being played and
+ * edited lives in the tracks as always; the others are kept packed in a pool (one pattern is 100 bytes if empty and about 1-5 KB
+ * if full), which is what the project saves after its main image. The pool is owned by the caller (it sits in CCM RAM on the
+ * unit); with no pool there is just the one pattern.
+ */
+#define SEQ_PATTERNS        16
+#define SEQ_BANK_POOL       40000u
+#define SEQ_BANK_STREAM_MAX (SEQ_PATTERNS * 4u + SEQ_BANK_POOL)
+typedef struct {
+    uint16_t off[SEQ_PATTERNS], len[SEQ_PATTERNS];     /* where each stored pattern is in data[]; len 0 = nothing stored (empty) */
+    uint16_t used;
+    uint8_t data[SEQ_BANK_POOL];
+} seq_bank_t;
+
 typedef struct {
     seq_track_t track[SEQ_TRACKS];
     seq_io_t io;
+    seq_bank_t *bank;           /* the stored patterns, NULL = a single pattern */
+    uint8_t pattern;            /* the pattern in the tracks, 0 .. SEQ_PATTERNS-1 */
+    uint8_t pattern_gen;        /* counts pattern switches, so the caller can tell the song changed it (undo is then stale) */
     uint8_t phase;              /* tick inside the step, 0 .. SEQ_STEP_TICKS-1 */
     uint32_t slot;              /* steps since start; odd ones are swung */
     uint8_t swing;              /* 50 (straight) .. 75 % */
@@ -261,6 +280,17 @@ typedef struct {
     bool song_end;              /* a song set to play once has reached its end: the caller stops the transport */
     seq_opts_t opts;
 } seq_t;
+
+void seq_bank_clear(seq_bank_t *b);
+bool seq_pattern_select(seq_t *s, int n);                   /* false: no pool, or the pool is full (nothing changes) */
+bool seq_pattern_copy(seq_t *s, int from, int to);          /* false: the pool is full */
+bool seq_pattern_wipe(seq_t *s, int n);                     /* make the pattern empty (the live one keeps each track's length and direction) */
+bool seq_pattern_used(const seq_t *s, int n);               /* holds any notes or locks */
+unsigned seq_pattern_pack(const seq_t *s, uint8_t *out);    /* the live pattern, packed (at most SEQ_PAT_MAX bytes) */
+bool seq_pattern_unpack(seq_t *s, const uint8_t *in, unsigned len);
+#define SEQ_PAT_MAX         (SEQ_TRACKS * (14u + SEQ_MAX_STEPS * 9u + 90u))
+/* A pool read back from the flash must hold together before it is used. */
+bool seq_bank_valid(const seq_bank_t *b);
 
 /* Re-roll one step / the whole track from the track's stochastic settings. */
 void seq_stoch_roll_step(seq_t *s, int t, int step);

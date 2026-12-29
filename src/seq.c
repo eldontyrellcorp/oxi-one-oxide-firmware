@@ -454,19 +454,344 @@ static void play_window(const seq_t *s, const seq_track_t *tr, int *lo, int *hi)
     }
 }
 
+/* ---------------------------------------------------------------- patterns */
+
+#ifdef __arm__
+#define SEQ_CCM __attribute__((section(".ccmram")))
+#else
+#define SEQ_CCM
+#endif
+static uint8_t pat_tmp_a[SEQ_PAT_MAX] SEQ_CCM;
+static uint8_t pat_tmp_b[SEQ_PAT_MAX] SEQ_CCM;
+
+static bool step_blank(const seq_step_t *st)
+{
+    if (st->lock != SEQ_LOCK_NONE) {
+        return false;
+    }
+    for (int i = 0; i < SEQ_POLY; i++) {
+        if (st->note[i] != SEQ_NOTE_NONE) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
+ * One packed pattern, per track: flags (1 = four notes per step, 2 = a matrix follows) | length dir def_vel def_gate |
+ * a 64-bit map of the steps that are not blank | for each of those: 4 notes (or 1), vel gate prob rat lock |
+ * the matrix (5 x 16 cells, 5 lengths, 5 speeds) if flagged. Blank steps come back as a fresh step.
+ */
+unsigned seq_pattern_pack(const seq_t *s, uint8_t *out)
+{
+    unsigned n = 0;
+    for (int t = 0; t < SEQ_TRACKS; t++) {
+        const seq_track_t *tr = &s->track[t];
+        const seq_pattern_t *p = &tr->pat;
+        bool poly = tr->mode == SEQ_MODE_POLY || tr->mode == SEQ_MODE_MULTI;
+        bool mx = tr->mode == SEQ_MODE_MATRIX;
+        out[n++] = (uint8_t)((poly ? 1 : 0) | (mx ? 2 : 0));
+        out[n++] = p->length;
+        out[n++] = p->dir;
+        out[n++] = p->def_vel;
+        out[n++] = p->def_gate;
+        uint8_t *map = out + n;
+        memset(map, 0, 8);
+        n += 8;
+        for (int i = 0; i < SEQ_MAX_STEPS; i++) {
+            const seq_step_t *st = &p->steps[i];
+            if (step_blank(st)) {
+                continue;
+            }
+            map[i >> 3] |= (uint8_t)(1u << (i & 7));
+            for (int k = 0; k < (poly ? SEQ_POLY : 1); k++) {
+                out[n++] = st->note[k];
+            }
+            out[n++] = st->vel;
+            out[n++] = st->gate;
+            out[n++] = st->prob;
+            out[n++] = st->rat;
+            out[n++] = st->lock;
+        }
+        if (mx) {
+            memcpy(out + n, tr->mx.cell, sizeof(tr->mx.cell)); n += sizeof(tr->mx.cell);
+            memcpy(out + n, tr->mx.len, SEQ_MX); n += SEQ_MX;
+            memcpy(out + n, tr->mx.speed, SEQ_MX); n += SEQ_MX;
+        }
+    }
+    return n;
+}
+
+#define PAT_MX_BYTES (SEQ_MX * SEQ_MX_CELLS + 2 * SEQ_MX)
+
+/* Does the packed pattern hold together (and does it hold any step)? */
+static bool pat_walk(const uint8_t *in, unsigned len, bool *any)
+{
+    unsigned n = 0;
+    bool used = false;
+    for (int t = 0; t < SEQ_TRACKS; t++) {
+        if (n + 13 > len) {
+            return false;
+        }
+        uint8_t flags = in[n];
+        if ((flags & ~3u) || in[n + 1] < 1 || in[n + 1] > SEQ_MAX_STEPS || in[n + 2] >= SEQ_DIR_COUNT) {
+            return false;
+        }
+        unsigned steps = 0;
+        for (int j = 0; j < 8; j++) {
+            steps += (unsigned)__builtin_popcount(in[n + 5 + j]);
+        }
+        n += 13 + steps * (((flags & 1) ? SEQ_POLY : 1u) + 5u) + ((flags & 2) ? PAT_MX_BYTES : 0u);
+        used |= steps > 0;
+        if (n > len) {
+            return false;
+        }
+    }
+    if (any) {
+        *any = used;
+    }
+    return n == len;
+}
+
+static void track_defaults(seq_track_t *tr)
+{
+    seq_pattern_clear(&tr->pat);
+    tr->pat.length = 16;
+    tr->pat.dir = SEQ_FWD;
+    tr->pat.def_vel = 100;
+    tr->pat.def_gate = 12;
+    if (tr->mode == SEQ_MODE_MATRIX) {
+        seq_matrix_default(&tr->mx);
+    }
+}
+
+bool seq_pattern_unpack(seq_t *s, const uint8_t *in, unsigned len)
+{
+    if (!pat_walk(in, len, NULL)) {
+        return false;
+    }
+    unsigned n = 0;
+    for (int t = 0; t < SEQ_TRACKS; t++) {
+        seq_track_t *tr = &s->track[t];
+        seq_pattern_t *p = &tr->pat;
+        uint8_t flags = in[n++];
+        bool poly = flags & 1;
+        seq_pattern_clear(p);
+        p->length = in[n++];
+        p->dir = in[n++];
+        p->def_vel = in[n] < 1 ? 1 : in[n] > 127 ? 127 : in[n]; n++;
+        p->def_gate = in[n] < 1 ? 1 : in[n] > SEQ_GATE_MAX ? SEQ_GATE_MAX : in[n]; n++;
+        const uint8_t *map = in + n;
+        n += 8;
+        for (int i = 0; i < SEQ_MAX_STEPS; i++) {
+            if (!((map[i >> 3] >> (i & 7)) & 1)) {
+                continue;
+            }
+            seq_step_t *st = &p->steps[i];
+            for (int k = 0; k < (poly ? SEQ_POLY : 1); k++) {
+                uint8_t v = in[n++];
+                st->note[k] = v > 127 ? SEQ_NOTE_NONE : v;
+            }
+            st->vel = in[n] < 1 ? 1 : in[n] > 127 ? 127 : in[n]; n++;
+            st->gate = in[n] < 1 ? 1 : in[n] > SEQ_GATE_MAX ? SEQ_GATE_MAX : in[n]; n++;
+            st->prob = in[n] > 100 ? 100 : in[n]; n++;
+            st->rat = in[n++] & 0x0F;
+            st->lock = in[n] > 127 ? SEQ_LOCK_NONE : in[n]; n++;
+        }
+        if (flags & 2) {
+            memcpy(tr->mx.cell, in + n, sizeof(tr->mx.cell)); n += sizeof(tr->mx.cell);
+            memcpy(tr->mx.len, in + n, SEQ_MX); n += SEQ_MX;
+            memcpy(tr->mx.speed, in + n, SEQ_MX); n += SEQ_MX;
+            for (int k = 0; k < SEQ_MX; k++) {
+                for (int i = 0; i < SEQ_MX_CELLS; i++) {
+                    tr->mx.cell[k][i] = seq_mx_clean(k, tr->mx.cell[k][i]);
+                }
+                tr->mx.len[k] = tr->mx.len[k] < 1 ? 1 : tr->mx.len[k] > SEQ_MX_CELLS ? SEQ_MX_CELLS : tr->mx.len[k];
+                tr->mx.speed[k] &= 7;
+            }
+        } else if (tr->mode == SEQ_MODE_MATRIX) {
+            seq_matrix_default(&tr->mx);
+        }
+    }
+    return true;
+}
+
+void seq_bank_clear(seq_bank_t *b)
+{
+    memset(b->off, 0, sizeof(b->off));
+    memset(b->len, 0, sizeof(b->len));
+    b->used = 0;
+}
+
+bool seq_bank_valid(const seq_bank_t *b)
+{
+    if (b->used > SEQ_BANK_POOL) {
+        return false;
+    }
+    for (int i = 0; i < SEQ_PATTERNS; i++) {
+        if (b->len[i] && ((unsigned)b->off[i] + b->len[i] > b->used || !pat_walk(b->data + b->off[i], b->len[i], NULL))) {
+            return false;
+        }
+        if (!b->len[i] && b->off[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void bank_remove(seq_bank_t *b, int n)
+{
+    unsigned len = b->len[n], off = b->off[n];
+    if (!len) {
+        return;
+    }
+    memmove(b->data + off, b->data + off + len, (size_t)b->used - off - len);
+    for (int i = 0; i < SEQ_PATTERNS; i++) {
+        if (b->len[i] && b->off[i] > off) {
+            b->off[i] = (uint16_t)(b->off[i] - len);
+        }
+    }
+    b->used = (uint16_t)(b->used - len);
+    b->len[n] = b->off[n] = 0;
+}
+
+static void bank_put(seq_bank_t *b, int n, const uint8_t *src, unsigned len)
+{
+    if (!len) {
+        return;
+    }
+    memcpy(b->data + b->used, src, len);
+    b->off[n] = b->used;
+    b->len[n] = (uint16_t)len;
+    b->used = (uint16_t)(b->used + len);
+}
+
+static void load_live(seq_t *s, const uint8_t *src, unsigned len)
+{
+    for (int t = 0; t < SEQ_TRACKS; t++) {
+        seq_release_track(s, t);
+    }
+    if (!len || !seq_pattern_unpack(s, src, len)) {
+        for (int t = 0; t < SEQ_TRACKS; t++) {
+            track_defaults(&s->track[t]);
+        }
+    }
+    s->pattern_gen++;
+}
+
+bool seq_pattern_select(seq_t *s, int n)
+{
+    seq_bank_t *b = s->bank;
+    if (n < 0 || n >= SEQ_PATTERNS) {
+        return false;
+    }
+    if (n == s->pattern) {
+        return true;
+    }
+    if (!b) {
+        return false;
+    }
+    unsigned cur = seq_pattern_pack(s, pat_tmp_a);
+    if ((unsigned)b->used - b->len[n] + cur > SEQ_BANK_POOL) {
+        return false;
+    }
+    unsigned nl = b->len[n];
+    memcpy(pat_tmp_b, b->data + b->off[n], nl);
+    bank_remove(b, n);
+    bank_put(b, s->pattern, pat_tmp_a, cur);
+    s->pattern = (uint8_t)n;
+    load_live(s, pat_tmp_b, nl);
+    return true;
+}
+
+bool seq_pattern_copy(seq_t *s, int from, int to)
+{
+    seq_bank_t *b = s->bank;
+    if (from < 0 || from >= SEQ_PATTERNS || to < 0 || to >= SEQ_PATTERNS) {
+        return false;
+    }
+    if (from == to) {
+        return true;
+    }
+    if (!b) {
+        return false;
+    }
+    unsigned len;
+    if (from == s->pattern) {
+        len = seq_pattern_pack(s, pat_tmp_a);
+    } else {
+        len = b->len[from];
+        memcpy(pat_tmp_a, b->data + b->off[from], len);
+    }
+    if (to == s->pattern) {
+        load_live(s, pat_tmp_a, len);
+        return true;
+    }
+    if ((unsigned)b->used - b->len[to] + len > SEQ_BANK_POOL) {
+        return false;
+    }
+    bank_remove(b, to);
+    bank_put(b, to, pat_tmp_a, len);
+    return true;
+}
+
+bool seq_pattern_wipe(seq_t *s, int n)
+{
+    if (n < 0 || n >= SEQ_PATTERNS) {
+        return false;
+    }
+    if (n != s->pattern) {
+        if (!s->bank) {
+            return false;
+        }
+        bank_remove(s->bank, n);
+        return true;
+    }
+    for (int t = 0; t < SEQ_TRACKS; t++) {
+        seq_release_track(s, t);
+        seq_pattern_t *p = &s->track[t].pat;
+        uint8_t len = p->length, dir = p->dir, vel = p->def_vel, gate = p->def_gate;
+        seq_pattern_clear(p);
+        p->length = len; p->dir = dir; p->def_vel = vel; p->def_gate = gate;
+    }
+    s->pattern_gen++;
+    return true;
+}
+
+bool seq_pattern_used(const seq_t *s, int n)
+{
+    if (n == s->pattern) {
+        for (int t = 0; t < SEQ_TRACKS; t++) {
+            for (int i = 0; i < SEQ_MAX_STEPS; i++) {
+                if (!step_blank(&s->track[t].pat.steps[i])) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    if (!s->bank || n < 0 || n >= SEQ_PATTERNS || !s->bank->len[n]) {
+        return false;
+    }
+    bool any = false;
+    pat_walk(s->bank->data + s->bank->off[n], s->bank->len[n], &any);
+    return any;
+}
+
 /* A new section: its mutes, and the tracks begin their page again. */
 static void song_enter(seq_t *s, int pos)
 {
     const seq_song_entry_t *e = &s->song.e[pos];
     s->song_pos = (int8_t)pos;
     s->song_left = e->bars < 1 ? 1 : e->bars;
+    bool newpat = e->pat1 >= 1 && e->pat1 <= SEQ_PATTERNS && e->pat1 - 1 != s->pattern && seq_pattern_select(s, e->pat1 - 1);
     for (int t = 0; t < SEQ_TRACKS; t++) {
         bool mute = (e->mutes >> t) & 1;
         if (mute && !s->track[t].muted) {
             seq_release_track(s, t);
         }
         s->track[t].muted = mute;
-        if (e->page < SEQ_SONG_ALL) {
+        if (e->page < SEQ_SONG_ALL || newpat) {
             s->track[t].restart = true;
         }
     }

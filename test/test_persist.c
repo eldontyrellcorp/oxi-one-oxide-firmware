@@ -31,6 +31,10 @@ static void put_pat3(uint8_t *d, const seq_pattern_t *p)
 typedef struct { uint32_t magic, counter, pad[2]; } spill_hdr_t;
 extern void storage_read(uint32_t a, void *b, size_t n);
 static uint32_t stub_spill(int slot, int which) { return stub_sector(slot, which) + PROJECT_COUNT * 2u * 4096u; }
+static uint32_t stub_ext(int slot, int which, int k)
+{
+    return 0x4C0000u + 2u * PROJECT_COUNT * 2u * 4096u + (uint32_t)(slot * 2 + which) * PROJECT_EXT_SECTORS * 4096u + (uint32_t)k * 4096u;
+}
 
 static persist_settings_t S(int bpm) { persist_settings_t s = {(uint16_t)bpm, 60, 3, 7, 4, 2, 1, 70, 3, 9, {9, 8, 7, 6, 5, 4, 3, 2}}; return s; }
 
@@ -653,9 +657,74 @@ int main(void)
         assert(persist_load(18, &y, &got, name) == PERSIST_OK && y.track[2].div == 2 && y.track[2].program == SEQ_PC_OFF);
     }
 
+    /* Version 15: patterns. The other patterns go to the copy's extra sectors; a project without any stays version 14. */
+    {
+        static seq_bank_t bank_a, bank_b;
+        static seq_t pa, pb;
+        seq_init(&pa, (seq_io_t){on, off, 0, 0});
+        seq_bank_clear(&bank_a);
+        pa.bank = &bank_a;
+        seq_step_toggle(&pa.track[0].pat, 0, 60);                       /* pattern 1 */
+        assert(seq_pattern_select(&pa, 3));                            /* pattern 4: a few notes on every track */
+        for (int t = 0; t < SEQ_TRACKS; t++) {
+            pa.track[t].mode = t == 6 ? SEQ_MODE_POLY : SEQ_MODE_MONO;
+            for (int i = 0; i < 40; i++) seq_step_toggle(&pa.track[t].pat, i, (uint8_t)(40 + (i * 3 + t) % 40));
+            pa.track[t].pat.length = 48;
+        }
+        pa.track[5].pat.steps[7].lock = 99;
+        assert(seq_pattern_select(&pa, 9));                            /* pattern 10 */
+        seq_step_toggle(&pa.track[2].pat, 5, 77);
+        pa.song.on = 1; pa.song.len = 3;
+        pa.song.e[0] = (seq_song_entry_t){0, 2, SEQ_SONG_ALL, 0, 0, 1};
+        pa.song.e[1] = (seq_song_entry_t){0, 2, SEQ_SONG_ALL, 0, 0, 4};
+        pa.song.e[2] = (seq_song_entry_t){0, 2, SEQ_SONG_ALL, 0, 0, 10};
+        unsigned e0 = stub_erases;
+        assert(persist_save(14, "PATS", &pa, &set) == PERSIST_OK);
+        { uint32_t eh[4]; int has = 0;
+          for (int k = 0; k < 2; k++) { storage_read(stub_ext(14, k, 0), eh, 16); has |= eh[0] == 0x5050584Fu; }
+          assert(has && stub_erases > e0); }                           /* the pool is in the copy's extra sectors */
+        seq_init(&pb, (seq_io_t){on, off, 0, 0});
+        seq_bank_clear(&bank_b);
+        pb.bank = &bank_b;
+        assert(persist_load(14, &pb, &got, name) == PERSIST_OK && !strcmp(name, "PATS"));
+        assert(pb.pattern == 9 && pb.track[2].pat.steps[5].note[0] == 77 && pb.song.e[1].pat1 == 4 && pb.song.e[2].pat1 == 10 && pb.song.e[0].pat1 == 1);
+        assert(seq_pattern_used(&pb, 0) && seq_pattern_used(&pb, 3) && !seq_pattern_used(&pb, 4));
+        assert(seq_pattern_select(&pb, 3) && pb.track[5].pat.steps[7].lock == 99 && pb.track[7].pat.length == 48 &&
+               pb.track[3].pat.steps[39].note[0] == 40 + (39 * 3 + 3) % 40);
+        assert(seq_pattern_select(&pb, 0) && pb.track[0].pat.steps[0].note[0] == 60);
+        /* a project with no extra patterns is a version-14 one and does not touch the pool sectors */
+        seq_t one;
+        seq_init(&one, (seq_io_t){on, off, 0, 0});
+        one.bank = &bank_b;
+        seq_bank_clear(&bank_b);
+        assert(persist_save(15, "ONE", &one, &set) == PERSIST_OK);
+        { uint32_t hh[4]; storage_read(stub_sector(15, 0), hh, 16); uint32_t h1[4]; storage_read(stub_sector(15, 1), h1, 16);
+          assert((hh[0] == 0x5153584Fu && hh[1] == 14u) || (h1[0] == 0x5153584Fu && h1[1] == 14u)); }
+        /* a torn pool (a pool sector rots): that copy counts as unreadable, the older copy is used */
+        assert(persist_save(14, "PATS 2", &pa, &set) == PERSIST_OK);
+        uint32_t newest_ext = 0;
+        { uint32_t best = 0; for (int k = 0; k < 2; k++) { uint32_t hh[4]; storage_read(stub_sector(14, k), hh, 16); if (hh[2] > best) { best = hh[2]; newest_ext = (uint32_t)k; } } }
+        stub_corrupt(stub_ext(14, (int)newest_ext, 0) + 300);
+        seq_init(&pb, (seq_io_t){on, off, 0, 0});
+        pb.bank = &bank_b;
+        assert(persist_load(14, &pb, &got, name) == PERSIST_OK && !strcmp(name, "PATS"));
+        /* foreign data where the pool would go: refused, nothing written */
+        stub_raw(stub_ext(16, 0, 0), "FOREIGN", 8);
+        stub_raw(stub_ext(16, 1, 0), "FOREIGN", 8);
+        unsigned w0 = stub_writes;
+        assert(persist_save(16, "NOPE", &pa, &set) == PERSIST_LOCKED && stub_writes == w0);
+        assert(persist_delete(14) == PERSIST_OK);
+        for (int k = 0; k < 2; k++) for (int j = 0; j < (int)PROJECT_EXT_SECTORS; j++) {
+            uint8_t hdr[16], ff[16]; memset(ff, 0xFF, 16); storage_read(stub_ext(14, k, j), hdr, 16); assert(!memcmp(hdr, ff, 16));
+        }
+        /* with no pool given, patterns are simply not kept */
+        pa.bank = NULL;
+        assert(persist_save(13, "NOBANK", &pa, &set) == PERSIST_OK);
+    }
+
     /* Everything stayed inside the project area: 160 KB at 0x4C0000 and the same again for spill sectors, nowhere else
      * (the official firmware's data is below 0x240000 and in a few sectors near the end of the 8 MB). */
-    assert(stub_lowest_touched >= 0x4C0000u && stub_highest_touched <= 0x4C0000u + 80 * 4096);
+    assert(stub_lowest_touched >= 0x4C0000u && stub_highest_touched <= 0x4C0000u + 80 * 4096 + PROJECT_EXT_SIZE);
     puts("persist tests passed");
     return 0;
 }

@@ -14,7 +14,7 @@ an LFO, live recording, per-track clock division, a song arranger, 20 named proj
 | | |
 |---|---|
 | Hardware | OXI ONE **MK1** only (the MKII has different hardware) |
-| Version | OXIDE 1.6 (shown in the Config menu as `OXIDE1.6`) |
+| Version | OXIDE 1.7 (shown in the Config menu as `OXIDE1.7`) |
 | Size | about 75 KB of the unit's flash |
 | Language | C (GNU C11), no RTOS, no dynamic memory |
 | Tests | host-side unit tests for the engine, the saved-project format, undo and Euclid (see [Development](#development)) |
@@ -42,7 +42,7 @@ are not photos of the unit.)*
 11. [Record](#record)
 12. [Clock division](#clock-division)
 13. [Clock and sync](#clock-and-sync)
-14. [Arranger (song mode)](#arranger-song-mode)
+14. [Arranger (song mode)](#arranger-song-mode) and [Patterns](#patterns)
 15. [Undo and redo](#undo-and-redo)
 16. [Projects: save, load, delete](#projects-save-load-delete)
 17. [Config menu](#config-menu)
@@ -507,7 +507,11 @@ played one after another and looping. Each section has:
 - **page:** `P1`-`P4` means every track plays **only that page** (16 steps) of its pattern, restarting it when the section starts (a track
   shorter than that page keeps looping itself); `ALL` leaves the tracks playing their whole pattern.
 
-So with four pages per track you can lay out a verse/chorus structure by pattern page and mute layers in and out.
+- **pattern:** which of the project's [16 patterns](#patterns) the section plays (shown as `#3` after the section's name). The pattern changes at the start
+  of the section; with no pattern set the section plays whatever pattern is already in the tracks.
+
+So with four pages per track and up to 16 patterns you can chain a whole arrangement: pick a pattern per section, set its length in bars, and use jump
+to loop or reorder sections.
 
 | Control (in the editor) | Action |
 |---|---|
@@ -522,11 +526,37 @@ So with four pages per track you can lay out a verse/chorus structure by pattern
 | **Init** | Delete the section |
 | **Pads**, columns 1-8 | Mute/unmute that track in this section (lit = plays) |
 | **Pads**, columns 9-12 / 13 | Page 1-4 / ALL |
+| **Pads**, bottom row | The section's **pattern**, 1-16 (lit = this one, dim = holds notes); tap the lit one again for "leave the pattern as it is" |
+| **Mod + Enc 2** | The same pattern choice from the encoder (0 = leave as is) |
 | **Play**, **Stop**, **Back** | Play and stop work inside the editor; Back (or Arranger) closes it |
 
 While a song plays, the main screen shows `SONG 2/4  BAR 3/4`. Sections change at the **bar line**; **Shift + Play** starts the song from the
 top. The song's mutes overrule the Mute buttons. When you switch the song off, tracks keep the last section's mutes (unmute them by hand).
 The song is saved with the project.
+
+---
+
+## Patterns
+
+A project holds up to **16 patterns**. A pattern is the steps of **all 8 tracks** (their notes, gates, ratchets, locks, lengths, directions, and a Matrix track's
+matrices); everything else (track modes, chords, arp, LFO, routing, the song, scale, tempo) is shared by all patterns. One pattern is *current*: it is what the
+pads show and edit, and it plays.
+
+**Shift + Arranger** opens the **pattern page**. The bottom pad row is patterns 1-16 (white = current, coloured = holds notes, dim = empty):
+
+| Control (in the pattern page) | Action |
+|---|---|
+| Tap a pad | Play and edit that pattern (the playing notes are cut; the clock does not stop) |
+| Hold **Copy**, tap a pad | Copy the current pattern there. If that pattern holds notes it asks for a second tap ("OVERWRITE n: TAP AGAIN") |
+| Hold **Init**, tap a pad | Empty that pattern (also asks for a second tap if it holds notes) |
+| **Play**, **Stop**, **Back** | Back (or Shift + Arranger) closes the page |
+
+The main screen shows `#3` in front of the scale on the info line when you are not on pattern 1. A **song** can chain patterns: give each section a pattern
+in the [Arranger](#arranger-song-mode). The undo history belongs to the current pattern and is cleared when the pattern changes.
+
+**Memory:** the 15 patterns that are not current are kept packed in a pool of 40 KB, empty ones taking about 100 bytes and a sparse mono pattern a few hundred.
+If the pool is full a switch or copy is refused ("PATTERN MEMORY FULL") and nothing changes; empty a pattern you don't use to make room. The pool is saved with the project
+(see below); a project that never leaves pattern 1 uses no pool.
 
 ---
 
@@ -595,7 +625,7 @@ track** come first, then the global rows.
 | | MIDI CLOCK | OFF, INT, ALWAYS |
 | | MIDI START | ON, OFF |
 | | PAD LEDS, BUTTON LED, SCREEN | Brightness |
-| | FIRMWARE | `OXIDE1.6` |
+| | FIRMWARE | `OXIDE1.7` |
 
 ---
 
@@ -621,6 +651,9 @@ OXIDE follows the SDK's rules ([AGENTS.md](https://github.com/OXI-Instruments/OX
 - It writes the **external flash only when you confirm a save or a delete**, never automatically or on a timer.
 - The SDK protects the first 8 KB of the external flash (the official settings and your unit's factory CV calibration) and limits how fast sectors
   can be erased; OXIDE also checks every erase and stops if one is refused.
+- **Pattern pool:** a project that uses patterns also writes its pool to up to 10 more sectors per copy, at **0x510000-0x6A0000** (1.6 MB, 20 slots x 2 copies x 10 sectors).
+  The same rules apply to them: a sector is only erased if it is blank or already one of ours, a foreign sector in the way locks the save, and the pool of the newest copy
+  is never touched by a save (it goes to the older copy, then the main sector, so a power cut keeps the previous project whole).
 - **Where:** 160 KB at flash address **0x4C0000** (about 4.8 MB into the 8 MB chip): 20 slots of two 4 KB sectors, and another 160 KB right after
   it (to 0x510000) of spill sectors, one per copy, used only by a project that does not fit one sector. A save writes the older copy of its slot
   (its spill sector first, then its main sector), so a power cut mid-save keeps the previous copy. That spot was chosen from a **read-only map of one unit's flash**: the official firmware's
@@ -656,6 +689,7 @@ The image is variable length so that a full 8-track project fits:
 | 12 | ratchet and lock per step; humanize, track swing, CV mode and lock CC per track; song transpose, jump and once; the spill sector |
 | 13 | bank select (MSB, LSB) and program per track |
 | 14 | a ratchet code for each NOTE cell of a Matrix track |
+| 15 | patterns: the current pattern number, each song section's pattern, and the pool of the other patterns in extra sectors (written only when a project uses patterns; otherwise a project is still saved as version 14) |
 
 **All older versions still load** (missing settings take their defaults). Lane notes and matrices are only kept for tracks that are in
 that mode when you save; the extra notes of a non-Poly track are not kept. The format code is `src/persist.c`.
@@ -733,10 +767,10 @@ unit's state and the last crash. Build with `-DOXIDE_DEBUG=OFF` to leave it out.
 - **Per-step chord types** (a different chord quality per step) are not built: every step of a Chord track shares the track's chord. (Since version 12
   a project can use a second flash sector, so there is room for it now.)
 - Bluetooth MIDI is not implemented.
-- The song arranger is a **mute-scene and page** arranger: it does not hold separate patterns per section beyond the four pages of each track.
+- A pattern holds steps and matrices, not settings: track modes, chords, arp, LFO and the like are the same in every pattern, and a mode change affects all of them.
 - A track's CV output carries its pitch, or (CV MODE) its LFO or step locks, never both.
 - A ratchet plays the step's notes together (a chord is not strummed again on the repeats); an arpeggiator ignores ratchets.
-- At most 4 notes per step, 8 tracks, 64 steps per track, 20 projects, 32 song sections.
+- At most 4 notes per step, 8 tracks, 64 steps per track, 16 patterns per project (40 KB of pattern memory), 20 projects, 32 song sections.
 - Only the **OXI ONE MK1** is supported.
 - OXIDE has been tested on one unit; the newest features (ratchets, locks, humanize, CV modulation, the song's transpose, jump and once, and the two-sector project format) have had the least hardware testing.
 

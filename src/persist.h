@@ -31,6 +31,9 @@
 #define PROJECT_AREA_SIZE   (PROJECT_COUNT * 2u * 4096u)
 /* Right after it: one spill sector per copy, where a version-12 project continues if it outgrows its first sector. */
 #define PROJECT_SPILL_SIZE  (PROJECT_COUNT * 2u * 4096u)
+/* Then, per copy, PROJECT_EXT_SECTORS sectors where a version-15 project keeps its other patterns (see seq_bank_t). */
+#define PROJECT_EXT_SECTORS 10u
+#define PROJECT_EXT_SIZE    (PROJECT_COUNT * 2u * PROJECT_EXT_SECTORS * 4096u)
 #define PROJECT_NAME_LEN    12
 
 typedef struct {
