@@ -84,7 +84,7 @@ are not photos of the unit.)*
 
 Download **OXIDE-Installer-windows.exe** (Windows) or **OXIDE-Installer-x86_64.AppImage** (Linux) from the
 [latest release](https://github.com/eldontyrellcorp/oxi-one-oxide-firmware/releases/latest) and run it (on Linux, make it executable first:
-`chmod +x OXIDE-Installer-x86_64.AppImage`). It finds the newest OXIDE release on GitHub (older ones are in the drop-down),
+`chmod +x OXIDE-Installer-x86_64.AppImage`, or tick "Allow executing file as program" in the file's Properties; downloads lose that flag, and without it double-clicking does nothing. If it still doesn't open on a recent Ubuntu or Debian, run `sudo apt install libfuse2`). It finds the newest OXIDE release on GitHub (older ones are in the drop-down),
 downloads it, checks its checksum, and uploads it to your OXI ONE:
 
 1. Switch the OXI ONE off, connect it by USB, hold **Mute** and switch it on (the screen stays blank).
