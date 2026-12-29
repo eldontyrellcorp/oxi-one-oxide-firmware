@@ -16,6 +16,7 @@ permissions:
 jobs:
   build:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: windows-latest
@@ -40,8 +41,10 @@ jobs:
       - name: Test the installer core
         working-directory: installer
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          curl -sSL -o fw.syx "https://github.com/${{ github.repository }}/releases/latest/download/$(curl -s https://api.github.com/repos/${{ github.repository }}/releases/latest | python -c 'import json,sys; print([a["name"] for a in json.load(sys.stdin)["assets"] if a["name"].endswith(".syx")][0])')"
+          gh release download --repo "${{ github.repository }}" --pattern '*.syx' --output fw.syx
           python test_core.py fw.syx fw.syx
       - name: Build
         working-directory: installer
