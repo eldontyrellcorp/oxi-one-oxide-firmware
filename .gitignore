@@ -1,0 +1,7 @@
+/build/
+/preview/out/
+/test/*
+!/test/*.c
+__pycache__/
+*.pyc
+/preview/preview

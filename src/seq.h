@@ -1,0 +1,338 @@
+/*
+ * OXSEQ sequencer engine. Pure logic, no hardware: the firmware feeds it
+ * ticks and it reports notes through callbacks, so it also builds and is
+ * tested on a PC (test/test_seq.c).
+ *
+ * Time is counted in ticks, 96 per quarter note; a step is a 16th note
+ * (24 ticks). Every track has its own length (up to 64 steps), so tracks of
+ * different lengths drift against each other (polymetric).
+ */
+#ifndef SEQ_H
+#define SEQ_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#define SEQ_TRACKS      8
+#define SEQ_MAX_STEPS   64
+#define SEQ_POLY        4           /* notes per step */
+#define SEQ_PPQN        96
+#define SEQ_STEP_TICKS  24
+#define SEQ_NOTE_NONE   0xFF
+#define SEQ_GATE_MAX    96          /* ticks: a step can be tied over 4 steps */
+
+typedef enum { SEQ_FWD, SEQ_REV, SEQ_PINGPONG, SEQ_RANDOM, SEQ_DIR_COUNT } seq_dir_t;
+
+/*
+ * What a track's steps mean. The stored notes are never rewritten by a mode change:
+ *   MONO   one note per step: the first stored one plays and shows (the rest stay hidden)
+ *   POLY   up to SEQ_POLY notes per step
+ *   CHORD  the first stored note is the chord's root; the notes that play come from the
+ *          track's chord settings
+ *   MULTI  stored values are lane numbers (see below)
+ */
+typedef enum { SEQ_MODE_MONO, SEQ_MODE_POLY, SEQ_MODE_CHORD, SEQ_MODE_MULTI, SEQ_MODE_STOCH,
+               SEQ_MODE_MATRIX, SEQ_MODE_COUNT } seq_mode_t;
+
+/*
+ * STOCH (stochastic): evolving melodies. The track is a one-note-per-step pattern like Mono, but each
+ * time a step is about to play it may be re-rolled: with chance `mutate` % the step becomes a note
+ * (chance `density` %) or a rest. A note is drawn from low..high, only from the scale tones, and
+ * favoured by the `weights` shape. mutate 0 = a plain loop (the pattern can be edited by hand),
+ * 100 = every step is new on every pass.
+ */
+typedef enum { SEQ_W_FLAT, SEQ_W_ROOT, SEQ_W_WALK, SEQ_W_COUNT } seq_weights_t;
+
+/*
+ * MATRIX (matriceal): polyrhythmic, generative. The track ignores its step pattern and instead runs five
+ * 4x4 matrices of 16 cells (levels 0-7), each with its own length (1-16 cells, row by row) and its own
+ * speed. The NOTE matrix is the clock: every time it steps, a note event happens. The others run on their
+ * own clocks and are simply read at that moment, so matrices of different lengths and speeds drift against
+ * each other into long polyrhythms:
+ *   NOTE      a scale degree (0-7) above the track's base note, plus 0-2 whole scale octaves
+ *   INTERVAL  a shift of that degree: level - 3 (-3..+4)
+ *   VELOCITY  how hard
+ *   GATE      how long
+ *   PROB      the chance the event sounds (level 0 = never ... 7 = always)
+ * Pitches are snapped to the scale and root of the whole sequencer.
+ */
+#define SEQ_MX            5
+#define SEQ_MX_CELLS      16
+#define SEQ_MX_SPEEDS     8
+enum { MX_NOTE, MX_INTERVAL, MX_VELOCITY, MX_GATE, MX_PROB };
+
+typedef struct {
+    uint8_t cell[SEQ_MX][SEQ_MX_CELLS];     /* level in bits 0-2; a NOTE cell also has an octave 0-2 in bits 3-4 */
+    uint8_t len[SEQ_MX];                    /* 1-16 */
+    uint8_t speed[SEQ_MX];                  /* 0-7: /4 /3 /2 x1 x1.5 x2 x3 x4 of the 16th-note step */
+} seq_matrix_t;
+
+typedef struct {
+    uint8_t density;            /* 0-100 */
+    uint8_t low, high;          /* MIDI note range */
+    uint8_t weights;            /* seq_weights_t */
+    uint8_t mutate;             /* 0-100 */
+} seq_stoch_t;
+
+/*
+ * MULTI (multitrack): the track is a drum machine. Each of its 8 lanes (one per pad row, lane 0 at the
+ * bottom) plays its own MIDI note, set in lane_note[]. A step stores LANE NUMBERS (0-7), not pitches, in
+ * the same four slots as Poly, so at most 4 lanes can hit on one step. Changing a lane's note re-pitches
+ * everything already placed on it.
+ */
+#define SEQ_LANES 8
+
+#define SEQ_CHORD_TYPES 13
+#define SEQ_VOICINGS    4       /* root position, 1st, 2nd, 3rd inversion */
+#define SEQ_SPREADS     4       /* close, open 1, open 2, wide */
+#define SEQ_STRUM_MAX   24      /* ticks between chord notes */
+
+typedef struct {
+    uint8_t type, voicing, spread, strum;
+} seq_chord_t;
+
+/*
+ * Arpeggiator (per track; Mono, Poly, Chord and Stoch tracks). When a step plays, its notes (the chord,
+ * for a Chord track) are not sounded together: for as long as the step's gate lasts they are played one
+ * after the other at the arp's rate, over `octaves` octaves. Also works on the keyboard (see seq_live_*).
+ */
+typedef enum { SEQ_ARP_UP, SEQ_ARP_DOWN, SEQ_ARP_UPDN, SEQ_ARP_DNUP, SEQ_ARP_RANDOM, SEQ_ARP_ORDER,
+               SEQ_ARP_PATTERNS } seq_arp_pattern_t;
+#define SEQ_ARP_RATES   6           /* 1/8, 1/8T, 1/16, 1/16T, 1/32, 1/32T */
+#define SEQ_ARP_MAXNOTES 32
+typedef struct {
+    uint8_t on;
+    uint8_t pattern;            /* seq_arp_pattern_t */
+    uint8_t rate;               /* 0 .. SEQ_ARP_RATES-1 */
+    uint8_t octaves;            /* 1-4 */
+    uint8_t gate;               /* length of each arp note, 10-100 % of the rate */
+    uint8_t len;                /* how long a step's arpeggio runs: 0 = as long as the step's gate, 1-16 steps,
+                                   SEQ_ARP_LEN_NEXT = until the next step that plays */
+} seq_arp_t;
+#define SEQ_ARP_LEN_NEXT 17
+
+/*
+ * LFO (per track), synced to the transport. It modulates one thing about the track's notes: the MIDI
+ * control change `cc` sent on the track's channel (0-127 around the middle), the velocity, or the gate length.
+ * `depth` is 0-100 %.
+ */
+typedef enum { SEQ_LFO_SINE, SEQ_LFO_TRI, SEQ_LFO_SAW_UP, SEQ_LFO_SAW_DOWN, SEQ_LFO_SQUARE, SEQ_LFO_RANDOM,
+               SEQ_LFO_SHAPES } seq_lfo_shape_t;
+typedef enum { SEQ_LFO_CC, SEQ_LFO_VEL, SEQ_LFO_GATE, SEQ_LFO_ARP, SEQ_LFO_STRUM, SEQ_LFO_DESTS } seq_lfo_dest_t;
+/* ARP: the arpeggiator's speed (up to 2x faster / 1.5x slower). STRUM: a chord's strum, +/-12 ticks around its setting. */
+#define SEQ_LFO_RATES   8           /* one cycle = 1/16, 1/8, 1/4, 1/2, 1, 2, 4, 8 bars... see seq.c */
+typedef struct {
+    uint8_t on, shape, rate, depth, dest, cc;
+} seq_lfo_t;
+
+/*
+ * Clock division (per track): how long one step lasts. 1/16 is the normal step (24 ticks); the others
+ * make a track run slower or faster than the rest, so tracks of different speeds play polyrhythms.
+ */
+#define SEQ_DIVS        8
+#define SEQ_DIV_DEFAULT 4           /* 1/16 */
+
+/*
+ * Song (arranger): a list of sections played one after the other, looping at the end. A section lasts
+ * `bars` bars (16 steps of 1/16 each). While it plays, the tracks in `mutes` (bit n = track n) are muted,
+ * and if `page` is 0-3 every track plays only that page (16 steps) of its pattern, restarting it at the
+ * section's start; SEQ_SONG_ALL leaves the tracks to play their whole pattern.
+ */
+#define SEQ_SONG_MAX    32
+#define SEQ_SONG_ALL    4
+#define SEQ_BAR_TICKS   (4 * 4 * SEQ_STEP_TICKS)
+typedef struct { uint8_t mutes, bars, page; } seq_song_entry_t;
+typedef struct { uint8_t on, len; seq_song_entry_t e[SEQ_SONG_MAX]; } seq_song_t;
+
+/* Sync options the project carries (the engine doesn't use them; main does). */
+#define SEQ_CLK_OUTS    5           /* jack clock out: 1, 2, 4, 8 or 24 pulses per quarter note */
+typedef struct {
+    uint8_t clk_out;            /* 0-4 */
+    uint8_t midi_clock;         /* 0 off, 1 only while this unit is the master, 2 always */
+    uint8_t start_stop;         /* send MIDI start/stop/continue (when the clock is sent) */
+} seq_opts_t;
+
+typedef struct {
+    uint8_t note[SEQ_POLY];     /* MIDI notes, SEQ_NOTE_NONE = free slot */
+    uint8_t vel;                /* 1-127 */
+    uint8_t gate;               /* length in ticks, 1-SEQ_GATE_MAX */
+    uint8_t prob;               /* chance to play, 0-100 % */
+} seq_step_t;
+
+/* What copy, paste and undo move around. */
+#define SEQ_PAGE_STEPS 16
+#define SEQ_PAGES      (SEQ_MAX_STEPS / SEQ_PAGE_STEPS)
+
+/* 16 steps: what page copy and paste move around. */
+typedef struct {
+    seq_step_t steps[SEQ_PAGE_STEPS];
+} seq_page_t;
+
+typedef struct {
+    seq_step_t steps[SEQ_MAX_STEPS];
+    uint8_t length;             /* 1-SEQ_MAX_STEPS */
+    uint8_t dir;                /* seq_dir_t */
+    uint8_t def_vel, def_gate;  /* given to the first note put on an empty step */
+} seq_pattern_t;
+
+typedef struct {
+    uint8_t note, vel, gate;
+    uint8_t remaining;          /* ticks until note-off, 0 = not sounding */
+    uint8_t delay;              /* ticks until note-on (a strummed chord note), 0 = none pending */
+} seq_voice_t;
+
+typedef struct {
+    seq_pattern_t pat;
+    bool muted;
+    uint8_t mode;               /* seq_mode_t */
+    seq_chord_t chord;
+    uint8_t lane_note[SEQ_LANES];   /* MULTI: the MIDI note of each lane */
+    seq_matrix_t mx;
+    uint8_t mx_base;                /* MATRIX: the track's base note; the nearest root at or below it is degree 0 */
+    seq_stoch_t stoch;
+    uint8_t stoch_last;             /* the last note drawn (WALK favours its neighbours) */
+    uint8_t svel_lo, svel_hi;       /* STOCH: velocity range of the notes it draws (hi 0 = the main screen's VEL) */
+    uint8_t sgate_lo, sgate_hi;     /* STOCH: gate range in ticks (hi 0 = the main screen's GATE) */
+    uint8_t div;                    /* clock division, 0 .. SEQ_DIVS-1 */
+    uint8_t lane_chan[SEQ_LANES];   /* MULTI: MIDI channel of each lane, 1-16, 0 = the track's own */
+    bool restart;                   /* the song asks this track to begin its page again */
+    seq_arp_t arp;
+    seq_lfo_t lfo;
+    /* arpeggiator state */
+    uint16_t arp_run;               /* ticks of arpeggio left, 0 = none */
+    uint8_t arp_cnt;                /* ticks until the next arp note */
+    uint8_t arp_n, arp_vel;
+    uint8_t arp_src[SEQ_POLY];      /* the notes being arpeggiated */
+    uint16_t arp_k;                 /* arp notes played since the arp (re)started */
+    uint8_t live_n, live_vel;       /* notes held on the keyboard and fed to the arp */
+    uint8_t live[8];
+    int16_t lfo_cc;                 /* last control change value sent, -1 = none yet */
+    int8_t pos;                 /* step played last, -1 before the first */
+    bool back;                  /* ping-pong is going backwards */
+    bool pending;               /* the step at pos still has to be triggered (swing) */
+    seq_voice_t voice[SEQ_POLY];
+} seq_track_t;
+
+typedef struct {
+    void (*note_on)(void *ctx, int track, uint8_t note, uint8_t vel);
+    void (*note_off)(void *ctx, int track, uint8_t note);
+    void *ctx;
+    void (*cc)(void *ctx, int track, uint8_t cc, uint8_t value);    /* may be NULL */
+} seq_io_t;
+
+typedef struct {
+    seq_track_t track[SEQ_TRACKS];
+    seq_io_t io;
+    uint8_t phase;              /* tick inside the step, 0 .. SEQ_STEP_TICKS-1 */
+    uint32_t slot;              /* steps since start; odd ones are swung */
+    uint8_t swing;              /* 50 (straight) .. 75 % */
+    uint32_t rng;
+    uint16_t scale_mask;        /* the scale as pitch classes (bit n = n semitones above C): set by the caller */
+    uint8_t scale_root;         /* 0-11 */
+    seq_song_t song;
+    int8_t song_pos;            /* the section playing, -1 before the first */
+    uint8_t song_left;          /* bars of it still to come */
+    seq_opts_t opts;
+} seq_t;
+
+/* Re-roll one step / the whole track from the track's stochastic settings. */
+void seq_stoch_roll_step(seq_t *s, int t, int step);
+void seq_stoch_fill(seq_t *s, int t);
+
+/* A cell value made valid: levels 0-7, and only the NOTE matrix may carry an octave (0-2). */
+static inline uint8_t seq_mx_clean(int which, uint8_t v)
+{
+    uint8_t oct = (uint8_t)((v >> 3) & 3);
+    return (uint8_t)((v & 7) | (which == MX_NOTE ? (oct > 2 ? 2 : oct) << 3 : 0));
+}
+
+void seq_matrix_default(seq_matrix_t *m);
+const char *seq_mx_speed_name(int speed);
+int seq_mx_period(int speed);                       /* ticks between steps */
+int seq_mx_index(const seq_t *s, int t, int which); /* the cell a matrix is on now */
+int seq_mx_root_note(const seq_t *s, int t);        /* degree 0 of the NOTE matrix */
+void seq_mx_randomize(seq_t *s, int t, int which);
+
+/* Clock division and song helpers. */
+int seq_div_period(int div);                        /* ticks per step */
+const char *seq_div_name(int div);
+void seq_song_default(seq_song_t *s);
+void seq_song_restart(seq_t *s);                    /* begin at the first section on the next bar */
+int seq_step_put(seq_pattern_t *p, int mode, int step, uint8_t note);   /* record: add/replace, never remove. +1 put, 0 nothing */
+
+/* Arpeggiator and LFO helpers. */
+void seq_arp_default(seq_arp_t *a);
+void seq_lfo_default(seq_lfo_t *l);
+bool seq_arp_applies(const seq_track_t *tr);        /* the arp is on and this mode can use it */
+const char *seq_arp_pattern_name(int pattern);
+const char *seq_arp_rate_name(int rate);
+const char *seq_lfo_shape_name(int shape);
+const char *seq_lfo_rate_name(int rate);
+const char *seq_lfo_dest_name(int dest);
+int seq_lfo_value(const seq_t *s, int t);           /* -1000 .. 1000 now, depth applied */
+
+/* Notes played on the keyboard go through the arp: add while a pad is down, remove when it ends. */
+void seq_live_add(seq_t *s, int t, uint8_t note, uint8_t vel);
+void seq_live_remove(seq_t *s, int t, uint8_t note);
+void seq_live_clear(seq_t *s, int t);
+
+void seq_init(seq_t *s, seq_io_t io);
+void seq_pattern_clear(seq_pattern_t *p);
+
+/* Back to the first step, all notes off. */
+void seq_reset(seq_t *s);
+void seq_release_track(seq_t *s, int track);    /* all notes of a track off */
+void seq_release_all(seq_t *s);
+
+/* Advance one tick: sends the note-offs and note-ons that are due. */
+void seq_tick(seq_t *s);
+
+uint32_t seq_random(seq_t *s);
+
+/*
+ * Fill a run of steps with one note: every step from a to b (inclusive, either
+ * order). If the note is already on both end steps, remove it from the whole
+ * run instead. Existing steps keep their velocity and gate; new ones get the
+ * defaults. A step that already holds SEQ_POLY other notes is skipped.
+ * Returns how many steps changed; *removed says which way it went.
+ */
+int seq_range_fill(seq_pattern_t *p, int a, int b, uint8_t note, bool *removed);
+
+/*
+ * Move every note of the track (all 64 steps, chords included) by `semitones`.
+ * If any note would leave 0-127, nothing changes and it returns false, so a
+ * transpose never clips and can always be undone exactly.
+ */
+bool seq_pattern_transpose(seq_pattern_t *p, int semitones);
+
+/* Same for the 16 steps of one page only. */
+bool seq_page_transpose(seq_pattern_t *p, int page, int semitones);
+
+/* Pages are 16 steps, 0-3. Paste never changes the track length. */
+void seq_page_copy(const seq_pattern_t *p, int page, seq_page_t *out);
+void seq_page_paste(seq_pattern_t *p, int page, const seq_page_t *in);
+bool seq_page_has_notes(const seq_pattern_t *p, int page);
+/*
+ * Copy a page onto the next one, and lengthen the track to include it.
+ * False (nothing changed) on the last page.
+ */
+bool seq_page_duplicate(seq_pattern_t *p, int page);
+
+bool seq_step_empty(const seq_step_t *st);
+
+/* The notes of a step that count in this mode (stored notes, not chord-expanded). Returns how many. */
+int seq_step_notes(const seq_step_t *st, int mode, uint8_t out[SEQ_POLY]);
+
+/* A chord from its root: ascending, at most SEQ_POLY notes, none above 127. Returns how many. */
+int seq_chord_notes(uint8_t root, const seq_chord_t *c, uint8_t out[SEQ_POLY]);
+const char *seq_chord_name(int type);
+
+/* Mode-aware editing. Poly adds or removes a note; mono and chord put exactly this note on the step
+ * (replacing what was there) or clear the step if it already is that note. +1 added, -1 removed, 0 refused. */
+int seq_step_toggle_mode(seq_pattern_t *p, int mode, int step, uint8_t note);
+int seq_range_fill_mode(seq_pattern_t *p, int mode, int a, int b, uint8_t note, bool *removed);
+int seq_step_find(const seq_step_t *st, uint8_t note);      /* slot or -1 */
+/* Put the note on the step or take it off. +1 added, -1 removed, 0 step full. */
+int seq_step_toggle(seq_pattern_t *p, int step, uint8_t note);
+
+#endif

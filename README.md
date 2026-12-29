@@ -1,0 +1,661 @@
+# OXSEQ: custom firmware for the OXI ONE (MK1)
+
+OXSEQ is an alternative firmware for the **OXI ONE MK1** hardware sequencer. It is built on the
+[OXI ONE MK1 SDK](https://github.com/OXI-Instruments/OXI-ONE-MK1-SDK) and turns the unit into an 8-track
+step sequencer with six track modes (mono, poly, chord, multitrack, stochastic, matriceal), an arpeggiator,
+an LFO, live recording, per-track clock division, a song arranger, 20 named projects, and 10 levels of undo and redo.
+
+> **This is unofficial, community firmware. It is not made, endorsed or supported by OXI Instruments.**
+> It has full control of the hardware. You can always go back to the official firmware through the bootloader
+> (see [Going back to the official firmware](#going-back-to-the-official-firmware)). Read
+> [Safety, and what OXSEQ writes to flash](#safety-and-what-oxseq-writes-to-flash) before you install it.
+> The official firmware is **not** included in this repository.
+
+| | |
+|---|---|
+| Hardware | OXI ONE **MK1** only (the MKII has different hardware) |
+| Version | OXSEQ 1.1 (shown in the Config menu as `OXSEQ1.1`) |
+| Size | about 75 KB of the unit's flash |
+| Language | C (GNU C11), no RTOS, no dynamic memory |
+| Tests | host-side unit tests for the engine, the saved-project format, undo and Euclid (see [Development](#development)) |
+
+![The main screen](docs/screens/1_normal.png)
+
+*(Screens in this document are renders from the PC preview tool in `preview/`, which runs the real drawing code. They
+are not photos of the unit.)*
+
+---
+
+## Contents
+
+1. [Features at a glance](#features-at-a-glance)
+2. [Install](#install)
+3. [Quick start](#quick-start)
+4. [The screen](#the-screen)
+5. [Controls reference](#controls-reference)
+6. [Editing steps](#editing-steps)
+7. [Track modes](#track-modes) (Chord, Multitrack, Stochastic, Matriceal)
+8. [Keyboard, Preview and Hold](#keyboard-preview-and-hold)
+9. [Arpeggiator](#arpeggiator)
+10. [LFO](#lfo)
+11. [Record](#record)
+12. [Clock division](#clock-division)
+13. [Clock and sync](#clock-and-sync)
+14. [Arranger (song mode)](#arranger-song-mode)
+15. [Undo and redo](#undo-and-redo)
+16. [Projects: save, load, delete](#projects-save-load-delete)
+17. [Config menu](#config-menu)
+18. [Outputs: MIDI, CV, gates, clock](#outputs-midi-cv-gates-clock)
+19. [Safety, and what OXSEQ writes to flash](#safety-and-what-oxseq-writes-to-flash)
+20. [Saved project format](#saved-project-format)
+21. [Development](#development)
+22. [Troubleshooting](#troubleshooting)
+23. [Limits and not done yet](#limits-and-not-done-yet)
+24. [Credits and licence](#credits-and-licence)
+
+---
+
+## Features at a glance
+
+- **8 tracks**, each up to **64 steps** (4 pages of 16) with its own length, direction (forward, reverse,
+  ping-pong, random), MIDI channel, mode, arpeggiator, LFO and clock division. Tracks of different lengths or
+  divisions drift against each other.
+- A step holds up to **4 notes**, a velocity, a gate length (up to 4 steps, so notes can be tied) and a probability.
+- **Six track modes**, chosen per track like on the official firmware: **Mono** (default), **Poly**, **Chord**,
+  **Multitrack** (a drum machine with 8 lanes), **Stochastic** (evolving, probabilistic melodies) and **Matriceal**
+  (five 4x4 matrices of different lengths and speeds).
+- **Live play and recording:** Keyboard view with scale-quantised pads, Preview, Hold (latch), and **Rec** for pads
+  or a MIDI keyboard.
+- **Arpeggiator** (6 patterns, 6 rates, 1-4 octaves, length in steps) and **LFO** (6 shapes; targets a MIDI CC, velocity,
+  gate length, arp speed or chord strum), per track.
+- **Song arranger:** up to 32 sections with per-section bars, track mutes and pattern page.
+- **20 named projects** with an on-screen pad keyboard for naming, and **delete**.
+- **10 levels of undo and redo.**
+- Euclidean pattern generator, range fill, page copy/paste/duplicate, transpose (track or page), random.
+- Scale quantisation (12 scales, any root), swing, **internal / MIDI / jack (4 or 24 PPQN)** clock, configurable
+  clock-out rate and MIDI clock/start-stop output.
+- **CV and gate on all 8 outputs** (1 V/oct pitch; 5 V or 10 V gates), MIDI out on USB and TRS.
+
+---
+
+## Install
+
+### What you need
+
+- An OXI ONE **MK1** and a USB data cable (a charge-only cable will not work).
+- The [Arm GNU Toolchain](https://developer.arm.com/downloads/-/arm-gnu-toolchain-downloads) (`arm-none-eabi-gcc`).
+- CMake 3.20 or newer, Python 3, and `python-rtmidi` (`pip install -r sdk/tools/requirements.txt`) for the upload tool.
+- The OXI ONE MK1 SDK **checked out next to this repository as `sdk/`, with its submodules**.
+
+### Get the code
+
+```sh
+mkdir oxi && cd oxi
+git clone --recursive https://github.com/OXI-Instruments/OXI-ONE-MK1-SDK sdk
+git clone https://github.com/eldontyrellcorp/oxi-one-oxide-firmware firmware
+cd firmware
+```
+
+The build expects the SDK at `../sdk` (change it with `-DOXI_ONE_SDK_DIR=/path/to/sdk`).
+
+### Build
+
+```sh
+export ARM_TOOLCHAIN_DIR=/path/to/arm-gnu-toolchain   # not needed if arm-none-eabi-gcc is on your PATH
+cmake -S . -B build -DCMAKE_BUILD_TYPE=MinSizeRel
+cmake --build build --parallel
+```
+
+The result is `build/oxseq.bin`. `-DOXSEQ_DEBUG=OFF` builds without the SDK's USB debug interface (the default build has it,
+for development).
+
+### Flash
+
+1. Switch the OXI ONE **off**, hold **Mute**, switch it **on**. The display stays blank and a USB MIDI port called
+   **OXI ONE FW Update** appears.
+2. Run `./flash.sh` (it builds, waits for that port, then uploads), or `./flash.sh --no-build` to upload what you
+   already built. The unit restarts into OXSEQ.
+
+On **Linux** the SDK's own uploader can fail ("MIDI output buffer overrun"). `tools/oxi_flash_raw.py` does the same upload
+through ALSA's raw MIDI device and blocks instead of overflowing:
+
+```sh
+python3 -I tools/oxi_flash_raw.py build/oxseq.bin
+```
+
+### Going back to the official firmware
+
+Bootloader mode works whatever firmware is installed, so a bad build can always be replaced. Put the unit in bootloader mode
+(as above) and upload the official update file with `python3 ../sdk/tools/oxi_one_upload.py upload <official>.syx`.
+Your official projects are not touched by either firmware switch (see the flash section below).
+
+---
+
+## Quick start
+
+1. Select a track with **SEQ 1-4** (hold **Shift** for tracks 5-8).
+2. Tap pads to put notes on steps: the 16 columns are 16 steps, the 8 rows are scale degrees (the top row is highest).
+3. Press **Play**. Hold a pad and turn **Enc 1 / 3 / 4** for that step's velocity, gate length and probability.
+4. **Shift + Back** opens the **Config** menu: set the track's **mode**, MIDI channels, clock source and more.
+5. Tap **Arp** to arpeggiate, **LFO** to modulate, or press **Keyboard** and **Rec** to play notes in live.
+6. **Save** names the project and stores it; **Load** brings it back.
+
+---
+
+## The screen
+
+![A step being held](docs/screens/3_step_held.png)
+
+- **Header:** the selected track (`T1`), play/stop, tempo, the track's **mode** (MONO, POLY, CHORD, MULTI, STOCH, MATRIX),
+  and eight small boxes for the tracks (solid = selected, a dash = muted). The clock source is shown by the **Sync** LED
+  (lit when the clock is external) and in Config or on the Shift + Division screen.
+- **Overview:** the whole selected track at a glance (notes by pitch, up to 4 per step), the playhead, and a bar under
+  the 16 steps currently on the pads. In Matriceal mode it shows the five matrices instead.
+- **Info line:** scale and page, or the held step's notes, or the Euclid pattern, or `SONG 2/4  BAR 3/4` while a song plays.
+  Messages ("TRANSPOSE +1", "ARP ON", "SAVED 03 ACID") appear here too.
+- **Four cells,** one per encoder, always showing what that encoder does *right now*. They change with the context:
+  velocity / low note / gate / direction normally; velocity / note / gate / probability while a step is held;
+  BPM / swing / scale / root with Shift; hits / length / rotation / direction in Euclid mode; the arp's, LFO's, division's
+  or sync settings while those buttons are held. Turning an encoder also shows its value large for a moment.
+- **Yes/no boxes** (Enc 1 push = yes, Back = no) for clearing a track, loading or deleting a project, duplicating a page,
+  and switching the gates to 10 V.
+
+![Shift page](docs/screens/2_shift.png)
+
+---
+
+## Controls reference
+
+`Hold` = keep pressed while doing the next thing. `Tap` = press and release.
+
+### Everywhere
+
+| Control | Action |
+|---|---|
+| **Play** / **Stop** | Play continues from where it stopped; **Shift + Play** restarts from the beginning. **Stop** twice rewinds |
+| **SEQ 1-4** | Select tracks 1-4. **Shift + SEQ 1-4** selects tracks 5-8 (the selected track's bar LED blinks while it is one of 5-8) |
+| **Mute** + SEQ 1-4 | Mute or unmute that track (with Shift for 5-8). Muting stops its notes |
+| **16 / 32 / 48 / 64** | View that page of 16 steps |
+| Hold **End** + 16 / 32 / 48 / 64 | Set the track length (the LEDs show the current length while End is held) |
+| **Shift + Enc 1 / 2 / 3 / 4** | Tempo / swing (50-75 %) / scale / root |
+| **Shift + Back** | Open the Config menu. **Back** closes it |
+| **Save**, **Load** | Open the save dialog / the project list |
+| **Undo**, **Shift + Undo** | Undo / redo (10 levels each way) |
+
+### Step editing (the step view)
+
+| Control | Action |
+|---|---|
+| Pad tap | Add or remove that note on that step (the note is previewed, see [Preview](#keyboard-preview-and-hold)) |
+| Hold a pad, tap another pad **in the same row** | Range fill: every step between the two gets that note (on the page you are viewing). If the note is already on both ends, the whole run is cleared. Existing steps keep their settings |
+| Hold a pad, turn **Enc 1 / 3 / 4** | That step's velocity / gate length / probability |
+| **Enc 1 / 3 / 4** | New-note velocity / gate length / track direction (FWD, REV, PING, RAND) |
+| **Enc 2** (push = reset) | Scroll the pad rows one scale degree per click; hold **Mod** to jump an octave. The cell shows the note of the bottom pad |
+| **Shift + Up / Down** | Transpose the whole track +1 / -1 semitone |
+| **Shift + Right / Left** | Transpose +1 / -1 octave. Refused ("OUT OF RANGE") if any note would leave 0-127 |
+| Hold **Mod** + arrows | Same transposes, but only the 16 steps of the page you are viewing |
+| **Copy**, **Paste** | Copy the track / paste onto the selected track |
+| **Shift + Copy**, **Shift + Paste** | Copy the 16 steps on the pads (a page) / paste them onto the page you are viewing, on any track. The page clipboard is separate from the track clipboard |
+| **Shift + Init** (x2) | Duplicate: copy the viewed page onto the next one and lengthen the track to include it. Asks first if that page has notes |
+| **Init** | Clear the track (asks first; Undo brings it back) |
+| **Random** | Fill the track with random notes in the scale (in Matrix mode: re-roll the selected matrix; in Stoch mode: re-roll from the track's stochastic settings) |
+| **Shift + Random** | Euclidean mode on/off (see below) |
+
+### The performance buttons
+
+| Button | Action |
+|---|---|
+| **Keyboard** | Pads become a live keyboard / back to step view |
+| **Shift + Keyboard** | Preview on/off |
+| **Arp** | Tap: arp on/off for the track. Hold + encoders: edit it |
+| **Shift + Arp** | Hold (latch) on/off |
+| **LFO** | Tap: LFO on/off for the track. Hold + encoders: edit it |
+| **Rec** | Arm/disarm live recording |
+| **Division** | Hold + Enc 1: the track's clock division |
+| **Shift + Division** | Hold + encoders: clock source and sync options |
+| **Arranger** | Open/close the song editor |
+
+### Euclidean mode (Shift + Random)
+
+![Euclidean mode](docs/screens/4_euclid.png)
+
+Entering it replaces the track's notes with E(hits, steps), using the track's first note or the scale root. **Enc 1** sets
+hits, **Enc 2** steps (1-64, repeated across the track), **Enc 3** rotation; tapping a pad sets the pitch. The Random
+button's second LED lights while it is on. Undo restores the old notes. Switching track or undoing leaves the mode.
+
+---
+
+## Editing steps
+
+The 16 x 8 pads show one page (16 steps) of the selected track and 8 scale degrees. A pad tap toggles a note;
+holding a pad and turning an encoder edits that step. Pad brightness follows velocity; the scale's root rows have a
+faint marker, beat columns have a dim marker, and the playhead column lights white.
+
+- **Gate length** is in ticks (96 per quarter note, 24 per step) from 1 to 96, so a gate of 96 ties a note over
+  4 steps. A new note on the same track cuts the previous one.
+- **Probability** is the chance a step plays, 0-100 % in 5 % clicks.
+- **Direction** is per track: forward, reverse, ping-pong or random.
+- **Tracks have independent lengths** (16/32/48/64) so they drift against each other.
+- Notes outside the current scale (after a transpose, say) show dim on the pad just below them.
+
+---
+
+## Track modes
+
+Each track has a **mode**, set in the Config menu (Shift + Back) in the **TRACK** rows at the top, for the track that is
+selected: select the track first, then open the menu. The header shows the mode.
+
+| Mode | What a step holds |
+|---|---|
+| **MONO** (default) | One note. Tapping a pad puts that note on the step, replacing the old one; tapping the same note clears it |
+| **POLY** | Up to 4 notes, tapped one by one |
+| **CHORD** | One root note; the notes that play are built from the track's chord settings |
+| **MULTI** | A drum machine: each pad row is a lane with its own note |
+| **STOCH** | One note per step like Mono, but the pattern evolves while it plays |
+| **MATRIX** | Polyrhythmic and generative: five 4x4 matrices with their own lengths and speeds |
+
+Switching mode never rewrites your notes. A Poly step with several notes keeps them when the track is Mono or Chord;
+only the first plays and shows, and switching back to Poly brings the rest back. (They are not kept when you save, see
+[Saved project format](#saved-project-format).) Range fill follows the mode.
+
+### Chord
+
+Chord tracks add four Config rows: **CHORD TYPE** (maj, min, sus2, sus4, dim, aug, maj7, min7, dom7, m7b5, 6, m6, add9),
+**VOICING** (root position, 1st-3rd inversion), **SPREAD** (close, open 1, open 2, wide) and **STRUM** (0-24 ticks between
+the chord's notes; 0 = all together). A step stores only the **root**: the chord quality, voicing, spread and strum belong to
+the track (a different quality per step is not possible yet). Chords are built from fixed semitone patterns, not from the
+scale's own chord qualities. Holding a chord step shows its root and chord name.
+
+### Multitrack
+
+A MULTI track is a drum machine on one track. The 8 pad rows are 8 **lanes** (the bottom row is lane 1). Tap a pad to put a hit
+of that lane on the step, tap it again to remove it. Lane notes default to General MIDI drums, bottom to top: kick 36, snare 38,
+closed hat 42, open hat 46, clap 39, low tom 41, mid tom 45, crash 49. Change them in Config, in the **LANE n NOTE** rows. Each lane
+can have its **own MIDI channel** (**LANE n CHAN**, 1-16, or TRACK to use the track's channel; lanes that share a note number share
+the first of their channels). The track keeps one gate/CV output (CV follows the lowest note hit). Pad presses audition the
+lane's note.
+
+- At most **4 lanes can hit on the same step** (a step stores 4 slots).
+- Steps store lane numbers, so changing a lane's note re-pitches everything on it, and **Transpose and Euclid are refused**
+  ("NOT IN MULTI"). Notes placed before switching a pitched track to MULTI are not lanes: they stay stored and silent.
+
+### Stochastic
+
+A STOCH track makes evolving melodies. It has an ordinary pattern, shown on the pads, and each time a step is about to play it may
+be **re-rolled**: you watch the pattern change under your fingers. Config rows:
+
+| Row | Meaning |
+|---|---|
+| **DENSITY** | A re-rolled step becomes a note with this chance (the rest are rests) |
+| **LOW NOTE / HIGH NOTE** | The pitch range notes are drawn from |
+| **WEIGHTS** | **FLAT** (every scale tone alike), **ROOT** (root and fifth most, then thirds), **WALK** (notes near the previous one: stepwise lines) |
+| **MUTATE** | The chance a step is re-rolled each time it plays. 0 = a plain loop you can edit by hand, 100 = every step new on every pass |
+| **VEL LOW / VEL HIGH** | Each drawn note gets a random velocity in this range. HIGH = OFF uses the main screen's VEL |
+| **GATE LOW / GATE HIGH** | Each drawn note gets a random gate (ticks, 1-96). HIGH = OFF uses the main screen's GATE |
+
+Notes are always **snapped to the scale and root** you set (Shift + Enc 3/4), so the melody stays in key. **Random** re-rolls the
+whole track from these settings. You can still tap pads to write notes yourself, and Mute stops the evolving for that track.
+Defaults: 60 % density, C3 to C5, flat weights, 30 % mutate, velocity and gate from the main screen.
+
+### Matriceal
+
+![The five matrices](docs/screens/11_matrix.png)
+
+A MATRIX track ignores steps. It has **five 4x4 matrices** of 16 cells, each cell a level from 0 to 7:
+
+| Matrix | What a cell sets |
+|---|---|
+| **NOTE** | A scale degree 0-7 above the track's base note, plus 0-2 **octaves**. **Its speed is the track's rhythm**: every time it steps, a note event happens |
+| **INTRVL** | A shift of that degree, -3 to +4 (level 3 = no shift) |
+| **VELOC** | How hard (level 0-7 = velocity 16 to 121) |
+| **GATE** | How long (3, 6, 12, 18, 24, 36, 48, 72 ticks) |
+| **PROB** | The chance the event sounds: 0, 15, 30, 45, 60, 75, 90, 100 % |
+
+Each matrix has its own **length** (1-16 cells, read row by row) and **speed** (/4, /3, /2, x1, x1.5, x2, x3, x4 relative to a
+16th note). The four other matrices run on their own clocks and are read each time the NOTE matrix steps, so matrices of
+different lengths drift against each other into long polyrhythms. Everything is snapped to the scale and root.
+
+**Octaves:** hold **Mod** and tap a pad on the NOTE matrix: that cell goes up one scale octave, a second Mod-tap two, a third back
+to none. A plain tap changes the pitch and **keeps** the octave. An octave is as many degrees as the scale has notes, so it is
+always a true octave. On the pads an octave-up cell is paler, two up nearly white; on the screen it shows as one or two dots above
+the cell's bar.
+
+**Controls:** the pads show the selected matrix as 16 bars, one column per cell: tap a pad to set that cell's level (columns past
+the length are dim). **Enc 1** picks the matrix, **Enc 2** its length, **Enc 3** its speed, **Enc 4** the base note (an octave a
+click). **Random** re-rolls the selected matrix, **Init** resets all five. Transpose, Euclid and step copy/paste do not apply
+("NOT IN MATRIX"). Arp and Rec are not available in Matrix mode; the LFO works on velocity and gate.
+
+---
+
+## Keyboard, Preview and Hold
+
+- **Keyboard** turns the pads into a live keyboard on the selected track (its MIDI channel and CV). Each pad is a scale degree:
+  one degree up per column and a third (three degrees) up per row; scale roots are brighter. **Enc 2** scrolls the range. In a Chord
+  track a pad plays the whole chord; in a Multitrack each row is a drum lane. Press Keyboard again to go back to the step view.
+- **Shift + Keyboard = Preview.** With Preview on (the default), pressing a pad in the step view also sounds it while the
+  sequencer is stopped. With it off, step edits are silent. The Preview LED shows the state.
+- **Shift + Arp = Hold** (the Arp "hold" LED): keyboard notes stay on after you let go. Tap a latched pad again to turn it off; in a
+  Chord track the next chord replaces the latched one. Switching track or leaving Keyboard view releases everything (Hold lets
+  an arpeggio keep running, see below).
+
+---
+
+## Arpeggiator
+
+Per track. **Tap Arp** to switch it on or off for the selected track (its LED shows the state). **Hold Arp** and turn the encoders to edit it;
+nothing is switched if you turned an encoder before letting go. Works in **Mono, Poly, Chord and Stoch** tracks (not Multi or Matrix).
+
+| Encoder (while Arp is held) | Setting |
+|---|---|
+| **PATT** (Enc 1) | UP, DOWN, UP-DN, DN-UP, RAND, ORDER (as entered) |
+| **RATE** (Enc 2) | 1/8, 1/8T, 1/16, 1/16T, 1/32, 1/32T |
+| **OCT** (Enc 3) | 1-4 octaves |
+| **LEN** (Enc 4) | How long the arpeggio runs: `1 ST`-`16 ST` (steps of this track), `NEXT` (until the next step that plays) or `GATE` (as long as the step's own gate, at most 4 steps) |
+
+The notes of a step (the chord, in a Chord track) are played one after another instead of together. The default length is 4 steps, and empty
+steps in between don't cut it. Each arp note's own length (10-100 % of the rate) is **ARP GATE** in Config, next to **ARP LENGTH**.
+
+**On the keyboard** (Keyboard view, while the transport runs) held pads feed the arp instead of sounding together, on the clock grid.
+With **Hold** the arpeggio keeps going after you let go, and when you leave Keyboard view, until you tap the pads again or switch Hold off.
+
+---
+
+## LFO
+
+Per track, a cycle that follows the transport (it does nothing while stopped). **Tap LFO** to switch it on or off; **hold LFO** and turn the encoders:
+
+| Encoder (while LFO is held) | Setting |
+|---|---|
+| **SHAPE** (Enc 1) | SINE, TRI, SAW+ (up), SAW- (down), SQR (square), RAND (a new random value each cycle) |
+| **RATE** (Enc 2) | One cycle = 1/16, 1/8, 1/4, 1/2, 1 BAR, 2 BAR, 4 BAR, 8 BAR |
+| **DEPTH** (Enc 3) | 0-100 % |
+| **DEST** (Enc 4) | CC, VEL, GATE, ARP, STRUM |
+
+| Destination | Effect |
+|---|---|
+| **CC** | Sends a MIDI control change on the track's channel, around the middle value 64 (at 100 % depth it covers 0-127). The CC number is **LFO CC** in Config (default 1, the mod wheel). A value is sent only when it changes |
+| **VEL** | Moves each note's velocity by up to +/-63 |
+| **GATE** | Scales each note's length, from 0 to 2x at full depth |
+| **ARP** | Speeds the arpeggiator up (to 2x) or slows it (to 1.5x) |
+| **STRUM** | Sweeps a Chord track's strum by up to +/-12 ticks around its setting |
+
+Velocity and gate also work on Matrix tracks. The LFO does not modulate CV: all 8 CV outputs carry the tracks' pitch.
+
+---
+
+## Record
+
+**Rec** arms recording (its LED lights, and blinks while the transport runs) and switches to Keyboard view. While the transport runs:
+
+- every pad you play, **or key on a MIDI keyboard sending on the selected track's channel** (any MIDI input, USB or TRS), goes into the
+  track at the **nearest step** (the second half of a step counts for the next one);
+- a note on an **empty** step takes the **length you held it for**; a note on a step that has notes joins it (Poly) or replaces it
+  (Mono, Chord, Stoch). In a Multitrack, pads and keys are lanes (a MIDI key must match a lane's note);
+- the notes of one take are **one undo level** (a gap of more than 0.8 s starts a new level);
+- press Rec again to stop. Not available in Matrix mode.
+
+Switching track while armed records onto the new track.
+
+---
+
+## Clock division
+
+Hold **Division** and turn **Enc 1** (or use **CLOCK DIV** in Config): how long one step of the selected track lasts.
+
+`1/2` · `1/4` · `1/8` · `1/8T` · **`1/16`** (normal) · `1/16T` · `1/32` · `1/32T`
+
+A track at 1/8 plays half as fast as one at 1/16, 1/16T plays three steps in the time of two. Combined with different track
+lengths this gives polyrhythms and long cycles. Swing follows the track's own steps; an arp's length in steps counts the track's
+steps. The Division LED lights when the track isn't at 1/16; a tap shows the current value. (Matrix tracks have their own speeds.)
+
+---
+
+## Clock and sync
+
+![Header and sync screen](docs/screens/12_header_mode_clock.png)
+
+Hold **Shift + Division** and turn the encoders (the same four settings are in the Config menu, saved with the project):
+
+| Cell | Setting |
+|---|---|
+| **SRC** | Clock source: `INT`, `MIDI`, `JK 4` (jack, 4 PPQN), `JK 24` (jack, 24 PPQN). Changing it stops the transport |
+| **OUT** | Pulses per quarter note of the jack clock out: 1, 2, **4** (default), 8, 24 |
+| **MCLK** | MIDI clock out: `OFF`, `INT` (default: only while this unit is the master), `ALL` (also while following an external clock) |
+| **S/S** | Send MIDI start / continue / stop (when MIDI clock is sent). Default on |
+
+---
+
+## Arranger (song mode)
+
+![The arranger](docs/screens/13_arranger.png)
+
+The **Arranger** button opens the song editor (its LED lights; a second LED shows the song is on). A song is a list of up to **32 sections**,
+played one after another and looping. Each section has:
+
+- **bars:** how long it lasts (1-32 bars of 16 steps of 1/16);
+- **mutes:** which tracks are silent in it;
+- **page:** `P1`-`P4` means every track plays **only that page** (16 steps) of its pattern, restarting it when the section starts (a track
+  shorter than that page keeps looping itself); `ALL` leaves the tracks playing their whole pattern.
+
+So with four pages per track you can lay out a verse/chorus structure by pattern page and mute layers in and out.
+
+| Control (in the editor) | Action |
+|---|---|
+| **Enc 1** | Pick a row: the first is **SONG** on/off, then the sections, the last row adds a section |
+| **Enc 2** / push **Enc 1** on SONG | Song on/off. On a section: its page |
+| **Enc 3** | Bars of the section |
+| **Enc 4** | Move the section up/down the list |
+| Push **Enc 1** on `+ ADD SECTION` | Append a copy of the last section |
+| **Copy** | Duplicate the section after itself |
+| **Init** | Delete the section |
+| **Pads**, columns 1-8 | Mute/unmute that track in this section (lit = plays) |
+| **Pads**, columns 9-12 / 13 | Page 1-4 / ALL |
+| **Play**, **Stop**, **Back** | Play and stop work inside the editor; Back (or Arranger) closes it |
+
+While a song plays, the main screen shows `SONG 2/4  BAR 3/4`. Sections change at the **bar line**; **Shift + Play** starts the song from the
+top. The song's mutes overrule the Mute buttons. When you switch the song off, tracks keep the last section's mutes (unmute them by hand).
+The song is saved with the project.
+
+---
+
+## Undo and redo
+
+**Undo** steps back one change, up to **10 levels**; **Shift + Undo** redoes, up to 10 levels (any new edit clears what could be redone). Undo
+follows the track that changed, so it may switch to it, and the status line says how many levels are left. The Undo LED lights while there is
+something to undo. It covers: tapping a note on/off, range fill, clear, paste, random, transpose, page duplicate, Euclid, editing a held step's
+velocity/gate/probability (one level per hold), recording (one level per take), and matrix cell taps, length and speed.
+
+It does **not** cover changing a track's mode, chord/lane/stochastic settings, arp/LFO, tempo, scale, the song, or other Config items.
+Loading a project clears the history.
+
+---
+
+## Projects: save, load, delete
+
+![The load list](docs/screens/9_load_list.png)
+
+Up to **20 named projects** in the OXI ONE's external flash. **Nothing is written until you confirm a save, and nothing is erased until you confirm a delete.**
+
+- **Save** opens the save dialog. **Enc 1** picks the slot (1-20), and the **top three pad rows are a keyboard** (the screen shows the 48 keys in
+  the same 16 columns as the pads: A-Z, 0-9, space and a few symbols). Tap a pad to type at the cursor; **Enc 2** moves the cursor, **Enc 3**
+  changes the character under it, **Undo** is backspace, **Init** clears the name. Press **Save** (or push Enc 1) to confirm, **Back** to cancel.
+  Saving over a different existing project asks first.
+- **Load** opens the project list (`*` marks the project you are working on). **Enc 1** scrolls; **Load** or push Enc 1 loads it (it asks first:
+  unsaved edits are lost).
+- **Delete:** in the project list, press **Init** on a project. It asks first and **there is no undo**: both of its flash sectors are erased and
+  nothing else is touched.
+- A project stores: all 8 tracks and mutes, track modes and their settings (chords, lanes and lane channels, stochastic settings and ranges,
+  matrices), arp, LFO and clock division per track, the song, tempo, swing, scale, root, pad window, clock source, MIDI channels, clock/sync options,
+  and LED/screen brightness. It does **not** store the gate level: loading never switches the gates to 10 V.
+- When you switch on, the **newest** project is loaded (read only).
+
+![The save dialog](docs/screens/10_save.png)
+
+---
+
+## Config menu
+
+![The config menu](docs/screens/8_menu.png)
+
+**Shift + Back** opens it; **Enc 1** picks a row, **Enc 2** changes it. Play, Stop and Save still work inside it. The rows for the **selected
+track** come first, then the global rows.
+
+| Section | Row | Values |
+|---|---|---|
+| TRACK n | **TRACK MODE** | MONO, POLY, CHORD, MULTI, STOCH, MATRIX |
+| | CHORD TYPE / VOICING / SPREAD / STRUM | Chord tracks only |
+| | LANE n NOTE, LANE n CHAN | Multi tracks only (8 lanes each) |
+| | DENSITY, LOW NOTE, HIGH NOTE, WEIGHTS, MUTATE, VEL LOW/HIGH, GATE LOW/HIGH | Stoch tracks only |
+| | CLOCK DIV | 1/2 ... 1/32T (not in Matrix mode) |
+| | ARP LENGTH, ARP GATE | Not in Multi or Matrix mode |
+| | LFO CC | 0-127 |
+| MIDI | T1-T8 CHANNEL | 1-16 per track (default: track n on channel n) |
+| ANALOG | GATE V OUT | 5V / 10V (10 V asks for confirmation) |
+| SYSTEM | CLOCK SRC | INT, MIDI, JACK4, JACK24 |
+| | CLK OUT PPQ | 1, 2, 4, 8, 24 |
+| | MIDI CLOCK | OFF, INT, ALWAYS |
+| | MIDI START | ON, OFF |
+| | PAD LEDS, BUTTON LED, SCREEN | Brightness |
+| | FIRMWARE | `OXSEQ1.1` |
+
+---
+
+## Outputs: MIDI, CV, gates, clock
+
+| Output | Track n (1-8) |
+|---|---|
+| **MIDI** (USB and TRS) | Notes on channel n (changeable per track; per lane in Multi). LFO control changes on the same channel |
+| **CV n** | Pitch of the lowest held note, 1 V/oct, 0 V = C2 (-3 V to +5 V). **Pitch only**: no velocity CV |
+| **Gate n** | High while a note is held (5 V, or 10 V if you switch it in Config). The CV settles about 0.4 ms before the gate rises |
+| **Clock OUT** | 4 pulses per quarter note by default (1, 2, 4, 8 or 24, see [Clock and sync](#clock-and-sync)); the ring is high while running |
+| **MIDI clock / start / stop** | On USB and TRS, as set by MIDI CLOCK and MIDI START |
+
+The device appears over USB as a MIDI device named **OXSEQ**.
+
+---
+
+## Safety, and what OXSEQ writes to flash
+
+OXSEQ follows the SDK's rules ([AGENTS.md](https://github.com/OXI-Instruments/OXI-ONE-MK1-SDK/blob/main/AGENTS.md) there):
+
+- It **never writes the processor's internal flash**, which holds the bootloader, and it does not touch the option bytes.
+- It writes the **external flash only when you confirm a save or a delete**, never automatically or on a timer.
+- The SDK protects the first 8 KB of the external flash (the official settings and your unit's factory CV calibration) and limits how fast sectors
+  can be erased; OXSEQ also checks every erase and stops if one is refused.
+- **Where:** 160 KB at flash address **0x4C0000** (about 4.8 MB into the 8 MB chip): 20 slots of two 4 KB sectors. A save writes the older sector
+  of its slot, so a power cut mid-save keeps the previous copy. That spot was chosen from a **read-only map of one unit's flash**: the official firmware's
+  data is at the start (up to about 2.3 MB) and in a few sectors at the very end, with about 5 MB blank in between.
+  **Your unit may differ**, so the firmware only ever erases a sector that is **blank or already holds one of its own saves**; anything else is treated as
+  someone else's data, the slot shows as `(LOCKED)` and is refused.
+- A save briefly pauses playback (about 20 ms).
+- The gate level is never switched to 10 V by loading a project; the Config menu asks first.
+- The debug build also logs a read-only map of the flash (`oxi_one_debug.py log`), one character per 64 KB.
+
+Earlier builds saved at the very end of the flash; those saves are no longer listed (their data is untouched).
+
+---
+
+## Saved project format
+
+A project must fit **one 4 KB sector** (16-byte header + image; the worst case is about 4.06 KB). The header is `"OXSQ"`, a version, a save counter and a CRC-32 over the image.
+The image is variable length so that a full 8-track project fits:
+
+| Version | Added |
+|---|---|
+| 3 | the first, unnamed format (all tracks Poly) |
+| 4 | names |
+| 5 | track modes and chord settings |
+| 6 | multitrack lane notes |
+| 7 | stochastic settings |
+| 8 | matriceal matrices (packed 3 bits per cell) |
+| 9 | an octave for each NOTE-matrix cell |
+| 10 | arpeggiator and LFO; steps of Mono, Chord, Stoch and Matrix tracks keep **one note** (Poly and Multi keep four) |
+| 11 | clock division, lane MIDI channels, stochastic ranges, the song, sync options |
+
+**All older versions still load** (missing settings take their defaults). Lane notes and matrices are only kept for tracks that are in
+that mode when you save; the extra notes of a non-Poly track are not kept. The format code is `src/persist.c`.
+
+---
+
+## Development
+
+### Layout
+
+| Path | What |
+|---|---|
+| `src/seq.c`, `seq.h` | The engine: ticks (96 per quarter note, 24 per step), steps, modes, arp, LFO, division, song, stochastic and matrix logic. No hardware calls: it reports notes through callbacks, so it builds and tests on a PC |
+| `src/persist.c`, `persist.h` | Projects in the external flash (all versions, delete, the erase safety rules) |
+| `src/undo.c`, `undo.h` | The 10-level undo/redo history |
+| `src/euclid.c`, `euclid.h` | Euclidean rhythm generator |
+| `src/main.c` | The hardware glue: pads, buttons, encoders, LEDs, MIDI/CV/gates/clock, menus, dialogs, the arranger editor |
+| `src/ui.c`, `ui.h`, `gfx.c`, `gfx.h`, `font.h` | Screen drawing into a frame buffer (pure code: also used by the PC preview) |
+| `src/scales.h` | The 12 scales |
+| `test/` | Host unit tests |
+| `preview/` | Renders the screens on a PC |
+| `tools/oxi_flash_raw.py` | Linux uploader through ALSA raw MIDI |
+| `flash.sh` | Build, wait for bootloader mode, upload |
+| `docs/screens/` | The rendered screen images used in this README |
+
+### Tests (no hardware)
+
+```sh
+S="-fsanitize=address,undefined -g -Wall -Wextra -Isrc -I../sdk/bsp/include"
+gcc $S test/test_seq.c   src/seq.c src/euclid.c -o test/test_seq   && test/test_seq      # engine
+gcc $S test/test_fx.c    src/seq.c             -o test/test_fx    && test/test_fx       # arp and LFO
+gcc $S test/test_ext.c   src/seq.c             -o test/test_ext   && test/test_ext      # division, song, ranges, rec helper
+gcc $S test/test_undo.c  src/undo.c src/seq.c  -o test/test_undo  && test/test_undo
+gcc $S test/test_euclid.c src/euclid.c         -o test/test_euclid && test/test_euclid
+gcc $S test/test_persist.c test/stub_storage.c src/persist.c src/seq.c -o test/test_persist && test/test_persist
+```
+
+`test_persist` runs against a RAM stand-in for the SDK's storage layer with the same protection and erase rules. It checks round-trips of every
+mode, compatibility with older versions (including a hand-built version 10 project), the worst-case size, foreign data being left alone, torn writes,
+refused erases, deleting, and that nothing is written outside the project area.
+
+### Previewing the screens
+
+```sh
+gcc -Isrc preview/preview.c src/ui.c src/gfx.c src/seq.c -o /tmp/preview && mkdir -p preview/out && /tmp/preview
+python3 -I preview/to_png.py preview/out      # needs Pillow
+```
+
+### Debugging on the unit
+
+The default build includes the SDK's USB debug interface: `python3 ../sdk/tools/oxi_one_debug.py --port OXSEQ info` and `... crash` read the
+unit's state and the last crash. Build with `-DOXSEQ_DEBUG=OFF` to leave it out.
+
+---
+
+## Troubleshooting
+
+- **"Waiting for the OXI ONE FW Update MIDI port" never finishes:** the unit is not in bootloader mode or the cable is charge-only. Switch it off, hold
+  **Mute**, switch it on (the display stays blank), and use a data cable. `amidi -l` (Linux) should list `OXI ONE FW Update`.
+- **The upload stalls or the unit never answers on Linux:** use `tools/oxi_flash_raw.py` (see [Flash](#flash)).
+- **A project slot shows `(LOCKED)`:** its flash sectors hold data that is not OXSEQ's, so it is never touched. Use another slot.
+- **"SAVE WAIT, RETRY" / "DELETE WAIT, RETRY":** the SDK limits how fast flash sectors may be erased. Wait a moment and try again.
+- **Arp plays one note or stops early:** the arp runs for its **LEN** (default 4 steps). Hold Arp and turn Enc 4 to lengthen it.
+- **Notes hang or the wrong channel is used in Multi mode:** lanes that share a note number share one channel (the first).
+- **Rec records nothing:** it needs the transport running, a non-Matrix track, and for MIDI keys the same channel as the selected track.
+- **A track is silent after switching the song off:** the song's mutes stay; unmute the track with Mute + SEQ.
+
+---
+
+## Limits and not done yet
+
+- **Per-step chord types** (a different chord quality per step) are not built: every step of a Chord track shares the track's chord. The project format is
+  nearly full, so it needs the format re-planned first.
+- Per-step ratchets and Bluetooth MIDI are not implemented.
+- The song arranger is a **mute-scene and page** arranger: it does not hold separate patterns per section beyond the four pages of each track.
+- The LFO does not modulate CV; CV is pitch only.
+- At most 4 notes per step, 8 tracks, 64 steps per track, 20 projects, 32 song sections.
+- Only the **OXI ONE MK1** is supported.
+- OXSEQ 1.1 has been tested on one unit; the arranger, Rec, division and sync settings are newer than the rest and have had the least hardware testing.
+
+---
+
+## Credits and licence
+
+OXSEQ is built on the OXI ONE MK1 SDK by OXI Instruments (MIT licence), which is not included here: it is expected next to this repository as `sdk/`.
+"OXI ONE" and "OXI Instruments" belong to their owners; this project is independent of them.
+
+No licence has been chosen for OXSEQ's own code yet. Until one is added, all rights are reserved by the author.

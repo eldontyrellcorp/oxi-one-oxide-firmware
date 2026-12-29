@@ -1,0 +1,466 @@
+/* gcc -Wall -Isrc -I../sdk/bsp/include test/test_persist.c test/stub_storage.c src/persist.c src/seq.c */
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "persist.h"
+
+extern unsigned stub_erases, stub_writes, stub_lowest_touched, stub_highest_touched;
+extern bool stub_refuse_erase;
+void stub_corrupt(uint32_t a);
+void stub_raw(uint32_t a, const void *d, size_t n);
+uint32_t stub_sector(int slot, int which);
+
+static void on(void *c, int t, uint8_t n, uint8_t v) { (void)c; (void)t; (void)n; (void)v; }
+static void off(void *c, int t, uint8_t n) { (void)c; (void)t; (void)n; }
+
+static persist_settings_t S(int bpm) { persist_settings_t s = {(uint16_t)bpm, 60, 3, 7, 4, 2, 1, 70, 3, 9, {9, 8, 7, 6, 5, 4, 3, 2}}; return s; }
+
+int main(void)
+{
+    seq_t a, b;
+    seq_init(&a, (seq_io_t){on, off, 0, 0});
+    seq_init(&b, (seq_io_t){on, off, 0, 0});
+    persist_settings_t set = S(133), got;
+    project_info_t info[PROJECT_COUNT];
+    char name[PROJECT_NAME_LEN + 1];
+
+    /* A blank flash: 20 empty slots; looking never writes. */
+    assert(persist_list(info) == PERSIST_OK);
+    for (int i = 0; i < PROJECT_COUNT; i++) assert(info[i].state == SLOT_EMPTY);
+    assert(persist_load(3, &b, &got, name) == PERSIST_NOTHING_SAVED);
+    assert(stub_erases == 0 && stub_writes == 0);
+    assert(persist_save(-1, "x", &a, &set) == PERSIST_BAD_SLOT && persist_save(20, "x", &a, &set) == PERSIST_BAD_SLOT);
+
+    /* Save a named project, list it, load it back. */
+    seq_step_toggle(&a.track[7].pat, 9, 71);
+    seq_step_toggle(&a.track[2].pat, 5, 64);
+    seq_step_toggle(&a.track[2].pat, 5, 67);
+    a.track[2].pat.length = 48;
+    a.track[6].muted = true;
+    a.track[2].mode = SEQ_MODE_CHORD;
+    a.track[2].chord = (seq_chord_t){8, 2, 3, 5};
+    a.track[4].mode = SEQ_MODE_POLY;
+    a.track[5].mode = SEQ_MODE_MULTI;
+    a.track[5].lane_note[0] = 35;
+    a.track[5].lane_note[7] = 127;
+    a.track[7].mode = SEQ_MODE_MATRIX;
+    a.track[7].mx.cell[MX_NOTE][5] = 6 | 2 << 3;           /* with two octaves up */
+    a.track[7].mx.cell[MX_NOTE][9] = 3 | 1 << 3;
+    a.track[7].mx.len[MX_NOTE] = 9;
+    a.track[7].mx.speed[MX_PROB] = 6;
+    a.track[7].mx_base = 36;
+    a.track[6].mode = SEQ_MODE_STOCH;
+    a.track[6].stoch = (seq_stoch_t){45, 40, 90, SEQ_W_WALK, 15};
+    assert(persist_save(3, "Jazz Tune", &a, &set) == PERSIST_OK);
+    assert(stub_erases == 1);
+    assert(persist_list(info) == PERSIST_OK);
+    assert(info[3].state == SLOT_USED && !strcmp(info[3].name, "Jazz Tune") && info[2].state == SLOT_EMPTY);
+    assert(persist_load(3, &b, &got, name) == PERSIST_OK && !strcmp(name, "Jazz Tune"));
+    assert(got.bpm == 133 && got.channel[7] == 2 && got.screen_level == 9 && got.gate_10v == 1);
+    assert(b.track[2].pat.length == 48 && seq_step_find(&b.track[2].pat.steps[5], 64) >= 0);   /* a chord track keeps the root only */
+    assert(seq_step_find(&b.track[7].pat.steps[9], 71) >= 0 && b.track[6].muted && !b.track[0].muted);
+    assert(b.track[2].mode == SEQ_MODE_CHORD && b.track[2].chord.type == 8 && b.track[2].chord.voicing == 2);
+    assert(b.track[2].chord.spread == 3 && b.track[2].chord.strum == 5);
+    assert(b.track[4].mode == SEQ_MODE_POLY && b.track[0].mode == SEQ_MODE_MONO);
+    assert(b.track[5].mode == SEQ_MODE_MULTI && b.track[5].lane_note[0] == 35 && b.track[5].lane_note[7] == 127);
+    assert(b.track[5].lane_note[1] == 38 && b.track[0].lane_note[0] == 36);
+    assert(b.track[6].mode == SEQ_MODE_STOCH && b.track[6].stoch.density == 45 && b.track[6].stoch.low == 40);
+    assert(b.track[6].stoch.high == 90 && b.track[6].stoch.weights == SEQ_W_WALK && b.track[6].stoch.mutate == 15);
+    assert(b.track[0].stoch.density == 60 && b.track[0].stoch.mutate == 30);
+    assert(b.track[7].mx.cell[MX_NOTE][9] == (3 | 1 << 3) && b.track[7].mx.cell[MX_NOTE][4] == 0);
+    assert(b.track[7].mode == SEQ_MODE_MATRIX && b.track[7].mx.cell[MX_NOTE][5] == (6 | 2 << 3) && b.track[7].mx.len[MX_NOTE] == 9);
+    assert(b.track[7].mx.speed[MX_PROB] == 6 && b.track[7].mx_base == 36 && b.track[7].mx.len[MX_PROB] == 1);
+    assert(b.track[0].mx.cell[MX_NOTE][3] == 2 && b.track[0].mx_base == 48);
+
+    /* Counters run across slots; resaving uses the slot's other sector and keeps the old as a fallback. */
+    seq_step_toggle(&a.track[0].pat, 0, 40);
+    assert(persist_save(11, "Second", &a, &set) == PERSIST_OK);
+    set.bpm = 90;
+    assert(persist_save(3, "Jazz Tune 2", &a, &set) == PERSIST_OK);
+    assert(persist_list(info) == PERSIST_OK);
+    assert(info[3].counter > info[11].counter && info[11].counter > 0);          /* slot 3 was saved last */
+    assert(!strcmp(info[3].name, "Jazz Tune 2"));
+    assert(persist_load(3, &b, &got, name) == PERSIST_OK && got.bpm == 90);
+    int newest_sector = -1;
+    for (int k = 0; k < 2; k++) {
+        uint32_t hdr[4];
+        extern void storage_read(uint32_t, void *, size_t);
+        storage_read(stub_sector(3, k), hdr, sizeof(hdr));
+        if (hdr[2] == info[3].counter) newest_sector = k;
+    }
+    assert(newest_sector >= 0);
+    stub_corrupt(stub_sector(3, newest_sector) + 100);                            /* the newest copy rots */
+    assert(persist_load(3, &b, &got, name) == PERSIST_OK && got.bpm == 133 && !strcmp(name, "Jazz Tune"));
+    assert(persist_load(11, &b, &got, name) == PERSIST_OK && !strcmp(name, "Second"));
+
+    /* Names are cleaned: printable only, trailing spaces cut, never empty, 12 characters. */
+    assert(persist_save(0, "", &a, &set) == PERSIST_OK);
+    assert(persist_save(1, "   ", &a, &set) == PERSIST_OK);
+    assert(persist_save(2, "A\x01" "B  ", &a, &set) == PERSIST_OK);
+    assert(persist_save(4, "ABCDEFGHIJKLMNOP", &a, &set) == PERSIST_OK);
+    persist_list(info);
+    assert(!strcmp(info[0].name, "UNTITLED") && !strcmp(info[1].name, "UNTITLED"));
+    assert(!strcmp(info[2].name, "A B") && !strcmp(info[4].name, "ABCDEFGHIJKL"));
+
+    /* FOREIGN DATA IS NEVER TOUCHED: another firmware's bytes in a slot lock it, even deep in the sector. */
+    uint8_t other[16] = "OFFICIAL-PROJEC";
+    stub_raw(stub_sector(5, 0), other, sizeof(other));
+    uint8_t deep = 0x42;
+    stub_raw(stub_sector(6, 1) + 3000, &deep, 1);                                 /* one stray byte, far from the header */
+    unsigned e = stub_erases, w = stub_writes;
+    assert(persist_save(5, "mine", &a, &set) == PERSIST_LOCKED);
+    assert(persist_save(6, "mine", &a, &set) == PERSIST_LOCKED);
+    assert(stub_erases == e && stub_writes == w);                                  /* not a single erase or write */
+    persist_list(info);
+    assert(info[5].state == SLOT_LOCKED && info[7].state == SLOT_EMPTY);
+    /* The quick listing only looks at the start of a sector, so a lone stray byte deep inside slot 6
+     * isn't seen there; the save's full check still catches it (asserted above). */
+    assert(info[6].state == SLOT_EMPTY);
+    assert(persist_load(5, &b, &got, name) == PERSIST_NOTHING_SAVED);
+    assert(persist_save(7, "fine", &a, &set) == PERSIST_OK);                       /* other slots still work */
+
+    /* A save that lost power half-way (header with a bad checksum) is ours: the slot stays usable. */
+    uint32_t torn[4] = {0x5153584Fu, 4u, 99u, 0xDEADBEEFu};
+    stub_raw(stub_sector(8, 0), torn, sizeof(torn));
+    persist_list(info);
+    assert(info[8].state == SLOT_EMPTY);
+    assert(persist_save(8, "recovered", &a, &set) == PERSIST_OK);
+
+    /* The old save format (version 3, unnamed) is still readable if one is found in a slot. */
+    {
+        enum { P3 = sizeof(persist_settings_t) + SEQ_TRACKS * sizeof(seq_pattern_t) + SEQ_TRACKS };
+        uint8_t blob[16 + P3];
+        persist_settings_t ls = S(77);
+        memcpy(blob + 16, &ls, sizeof(ls));
+        seq_t old;
+        seq_init(&old, (seq_io_t){on, off, 0, 0});
+        seq_step_toggle(&old.track[0].pat, 1, 55);
+        for (int t = 0; t < SEQ_TRACKS; t++) memcpy(blob + 16 + sizeof(ls) + t * sizeof(seq_pattern_t), &old.track[t].pat, sizeof(seq_pattern_t));
+        memset(blob + 16 + sizeof(ls) + SEQ_TRACKS * sizeof(seq_pattern_t), 0, SEQ_TRACKS);
+        uint32_t h[4] = {0x5153584Fu, 3u, 2u, persist_crc32(blob + 16, P3)};
+        memcpy(blob, h, sizeof(h));
+        stub_raw(stub_sector(19, 0), blob, sizeof(blob));
+        persist_list(info);
+        assert(info[19].state == SLOT_USED && !strcmp(info[19].name, "SAVE"));
+        assert(persist_load(19, &b, &got, name) == PERSIST_OK && got.bpm == 77 && seq_step_find(&b.track[0].pat.steps[1], 55) >= 0);
+        assert(b.track[0].mode == SEQ_MODE_POLY);       /* old saves were all poly: nothing gets hidden */
+    }
+
+    /* The biggest project: eight matrix tracks, every pattern full. It must still fit one sector and survive. */
+    {
+        seq_t big;
+        seq_init(&big, (seq_io_t){on, off, 0, 0});
+        for (int t = 0; t < SEQ_TRACKS; t++) {
+            big.track[t].mode = SEQ_MODE_MATRIX;
+            big.track[t].mx_base = (uint8_t)(24 + t * 7);
+            for (int k = 0; k < SEQ_MX; k++) {
+                big.track[t].mx.len[k] = (uint8_t)(1 + (t + k * 3) % 16);
+                big.track[t].mx.speed[k] = (uint8_t)((t + k) % 8);
+                for (int i = 0; i < SEQ_MX_CELLS; i++) big.track[t].mx.cell[k][i] = (uint8_t)((t * 5 + k * 3 + i) % 8);
+            }
+            for (int i = 0; i < SEQ_MAX_STEPS; i++) for (int n = 0; n < SEQ_POLY; n++) seq_step_toggle(&big.track[t].pat, i, (uint8_t)(30 + n + t));
+        }
+        assert(persist_save(14, "Big One", &big, &set) == PERSIST_OK);
+        assert(persist_load(14, &b, &got, name) == PERSIST_OK && !strcmp(name, "Big One"));
+        for (int t = 0; t < SEQ_TRACKS; t++) {
+            assert(b.track[t].mode == SEQ_MODE_MATRIX && b.track[t].mx_base == 24 + t * 7);
+            assert(memcmp(&b.track[t].mx, &big.track[t].mx, sizeof(seq_matrix_t)) == 0);
+            assert(seq_step_find(&b.track[t].pat.steps[63], (uint8_t)(30 + t)) >= 0);
+        }
+        /* a track that is not in matrix mode does not keep its matrices; one that is, does */
+        big.track[2].mode = SEQ_MODE_MONO;
+        big.track[2].mx.cell[0][0] = 5;
+        assert(persist_save(14, "Big Two", &big, &set) == PERSIST_OK);
+        assert(persist_load(14, &b, &got, name) == PERSIST_OK);
+        assert(b.track[2].mode == SEQ_MODE_MONO && b.track[2].mx.cell[0][0] == 0 && b.track[3].mode == SEQ_MODE_MATRIX);
+    }
+
+    /* Version 8 (matrices, before octaves): reads as octave 0. */
+    {
+        enum { M8 = SEQ_TRACKS + 4 * SEQ_TRACKS + SEQ_TRACKS * SEQ_LANES + 5 * SEQ_TRACKS };   /* fixed part, with lanes only on MULTI tracks below */
+        enum { FIXED = SEQ_TRACKS + 4 * SEQ_TRACKS + 5 * SEQ_TRACKS };
+        enum { PAY = sizeof(persist_settings_t) + SEQ_TRACKS * sizeof(seq_pattern_t) + SEQ_TRACKS + PROJECT_NAME_LEN + 1 };
+        enum { P8 = PAY + FIXED + 36 };
+        (void)sizeof(char[M8 > 0]);
+        static uint8_t blob[16 + P8];
+        memset(blob, 0, sizeof(blob));
+        persist_settings_t ls = S(33);
+        memcpy(blob + 16, &ls, sizeof(ls));
+        uint8_t *name_at = blob + 16 + sizeof(ls) + SEQ_TRACKS * sizeof(seq_pattern_t) + SEQ_TRACKS;
+        memcpy(name_at, "EIGHT", 5);
+        uint8_t *modes = blob + 16 + PAY;
+        modes[1] = SEQ_MODE_MATRIX;                             /* track 1 only */
+        uint8_t *mx = modes + FIXED;
+        mx[0] = 5 | 6 << 3;                                     /* NOTE: cell 0 = level 5, cell 1 = level 6 (bits 3-5) */
+        for (int k = 0; k < SEQ_MX; k++) mx[k * 7 + 6] = (uint8_t)((15 << 3) | 3);   /* length 16, speed x1 */
+        mx[SEQ_MX * 7] = 36;                                    /* base note */
+        uint32_t h[4] = {0x5153584Fu, 8u, 6u, persist_crc32(blob + 16, P8)};
+        memcpy(blob, h, sizeof(h));
+        stub_raw(stub_sector(15, 0), blob, sizeof(blob));
+        persist_list(info);
+        assert(info[15].state == SLOT_USED && !strcmp(info[15].name, "EIGHT"));
+        assert(persist_load(15, &b, &got, name) == PERSIST_OK && got.bpm == 33);
+        assert(b.track[1].mode == SEQ_MODE_MATRIX && b.track[1].mx.cell[MX_NOTE][0] == 5 && b.track[1].mx.cell[MX_NOTE][1] == 6);
+        assert(b.track[1].mx_base == 36 && b.track[1].mx.len[MX_NOTE] == 16 && b.track[1].mx.speed[MX_NOTE] == 3);
+    }
+
+    /* Version 7 (stochastic, before matrices): modes and stochastic settings kept, matrices get defaults. */
+    {
+        enum { M7 = SEQ_TRACKS + 4 * SEQ_TRACKS + SEQ_TRACKS * SEQ_LANES + 5 * SEQ_TRACKS };
+        enum { P7 = sizeof(persist_settings_t) + SEQ_TRACKS * sizeof(seq_pattern_t) + SEQ_TRACKS + PROJECT_NAME_LEN + 1 + M7 };
+        static uint8_t blob[16 + P7];
+        memset(blob, 0, sizeof(blob));
+        persist_settings_t ls = S(44);
+        memcpy(blob + 16, &ls, sizeof(ls));
+        uint8_t *name_at = blob + 16 + sizeof(ls) + SEQ_TRACKS * sizeof(seq_pattern_t) + SEQ_TRACKS;
+        memcpy(name_at, "SEVEN", 5);
+        uint8_t *modes = name_at + PROJECT_NAME_LEN + 1;
+        modes[3] = SEQ_MODE_STOCH;
+        uint8_t *stoch = modes + SEQ_TRACKS + 4 * SEQ_TRACKS + SEQ_TRACKS * SEQ_LANES;
+        stoch[3 * 5 + 0] = 77;                                  /* track 3 density */
+        stoch[3 * 5 + 4] = 11;                                  /* mutate */
+        uint32_t h[4] = {0x5153584Fu, 7u, 5u, persist_crc32(blob + 16, P7)};
+        memcpy(blob, h, sizeof(h));
+        stub_raw(stub_sector(16, 0), blob, sizeof(blob));
+        persist_list(info);
+        assert(info[16].state == SLOT_USED && !strcmp(info[16].name, "SEVEN"));
+        assert(persist_load(16, &b, &got, name) == PERSIST_OK && got.bpm == 44);
+        assert(b.track[3].mode == SEQ_MODE_STOCH && b.track[3].stoch.density == 77 && b.track[3].stoch.mutate == 11);
+        assert(b.track[2].mx.len[MX_NOTE] == 16 && b.track[2].mx_base == 48);
+    }
+
+    /* Version 5 (track modes and chords, before multitrack lanes) keeps its modes; lanes get the defaults. */
+    {
+        enum { P5 = sizeof(persist_settings_t) + SEQ_TRACKS * sizeof(seq_pattern_t) + SEQ_TRACKS + PROJECT_NAME_LEN + 1 + SEQ_TRACKS + 4 * SEQ_TRACKS };
+        static uint8_t blob[16 + P5];
+        memset(blob, 0, sizeof(blob));
+        persist_settings_t ls = S(55);
+        memcpy(blob + 16, &ls, sizeof(ls));
+        memcpy(blob + 16 + P5 - SEQ_TRACKS - 4 * SEQ_TRACKS - PROJECT_NAME_LEN - 1, "FIVE", 4);
+        uint8_t *modes = blob + 16 + P5 - SEQ_TRACKS - 4 * SEQ_TRACKS;
+        modes[2] = SEQ_MODE_CHORD;
+        modes[SEQ_TRACKS + 4 * 2 + 0] = 7;                    /* track 2: chord type 7 */
+        uint32_t h[4] = {0x5153584Fu, 5u, 4u, persist_crc32(blob + 16, P5)};
+        memcpy(blob, h, sizeof(h));
+        stub_raw(stub_sector(17, 0), blob, sizeof(blob));
+        persist_list(info);
+        assert(info[17].state == SLOT_USED && !strcmp(info[17].name, "FIVE"));
+        assert(persist_load(17, &b, &got, name) == PERSIST_OK && got.bpm == 55);
+        assert(b.track[2].mode == SEQ_MODE_CHORD && b.track[2].chord.type == 7 && b.track[0].mode == SEQ_MODE_MONO);
+        assert(b.track[4].lane_note[0] == 36 && b.track[4].lane_note[7] == 49);
+    }
+
+    /* Version 4 (named, before track modes) reads back as poly too. */
+    {
+        enum { P4 = sizeof(persist_settings_t) + SEQ_TRACKS * sizeof(seq_pattern_t) + SEQ_TRACKS + PROJECT_NAME_LEN + 1 };
+        uint8_t blob[16 + P4];
+        memset(blob, 0, sizeof(blob));
+        persist_settings_t ls = S(66);
+        memcpy(blob + 16, &ls, sizeof(ls));
+        seq_t old;
+        seq_init(&old, (seq_io_t){on, off, 0, 0});
+        seq_step_toggle(&old.track[1].pat, 2, 50);
+        for (int t = 0; t < SEQ_TRACKS; t++) memcpy(blob + 16 + sizeof(ls) + t * sizeof(seq_pattern_t), &old.track[t].pat, sizeof(seq_pattern_t));
+        memcpy(blob + 16 + P4 - PROJECT_NAME_LEN - 1, "OLDNAMED", 8);
+        uint32_t h[4] = {0x5153584Fu, 4u, 3u, persist_crc32(blob + 16, P4)};
+        memcpy(blob, h, sizeof(h));
+        stub_raw(stub_sector(18, 0), blob, sizeof(blob));
+        persist_list(info);
+        assert(info[18].state == SLOT_USED && !strcmp(info[18].name, "OLDNAMED"));
+        assert(persist_load(18, &b, &got, name) == PERSIST_OK && got.bpm == 66);
+        assert(b.track[1].mode == SEQ_MODE_POLY && seq_step_find(&b.track[1].pat.steps[2], 50) >= 0);
+    }
+
+    /* Arpeggiator and LFO settings round-trip, per track; hidden notes of non-poly tracks are not kept. */
+    {
+        seq_t x, y;
+        seq_init(&x, (seq_io_t){on, off, 0, 0});
+        seq_init(&y, (seq_io_t){on, off, 0, 0});
+        x.track[1].arp = (seq_arp_t){1, SEQ_ARP_UPDN, 4, 3, 80, 11};
+        x.track[5].arp = (seq_arp_t){0, SEQ_ARP_UP, 2, 2, 60, SEQ_ARP_LEN_NEXT};
+        x.track[7].arp = (seq_arp_t){1, SEQ_ARP_DOWN, 1, 4, 100, 0};
+        x.track[6].lfo = (seq_lfo_t){1, SEQ_LFO_SAW_DOWN, 6, 35, SEQ_LFO_GATE, 74};
+        x.track[3].lfo = (seq_lfo_t){1, SEQ_LFO_RANDOM, 0, 100, SEQ_LFO_CC, 127};
+        x.track[0].mode = SEQ_MODE_POLY;
+        for (int n = 60; n < 64; n++) seq_step_toggle(&x.track[0].pat, 7, (uint8_t)n);
+        x.track[2].mode = SEQ_MODE_MONO;                     /* three hidden notes on step 3 */
+        for (int n = 50; n < 53; n++) seq_step_toggle(&x.track[2].pat, 3, (uint8_t)n);
+        x.track[2].pat.steps[3].vel = 77;
+        x.track[2].pat.steps[3].gate = 33;
+        x.track[2].pat.steps[3].prob = 55;
+        x.track[4].mode = SEQ_MODE_MULTI;                    /* a multi track keeps all four lanes */
+        for (int n = 0; n < 4; n++) seq_step_toggle(&x.track[4].pat, 1, (uint8_t)n);
+        assert(persist_save(15, "FX", &x, &set) == PERSIST_OK);
+        assert(persist_load(15, &y, &got, name) == PERSIST_OK);
+        assert(y.track[1].arp.on && y.track[1].arp.pattern == SEQ_ARP_UPDN && y.track[1].arp.rate == 4 &&
+               y.track[1].arp.octaves == 3 && y.track[1].arp.gate == 80 && y.track[1].arp.len == 11);
+        assert(y.track[5].arp.len == SEQ_ARP_LEN_NEXT && y.track[5].arp.octaves == 2 && y.track[7].arp.len == 0 && y.track[7].arp.octaves == 4);
+        assert(y.track[6].lfo.on && y.track[6].lfo.shape == SEQ_LFO_SAW_DOWN && y.track[6].lfo.rate == 6 &&
+               y.track[6].lfo.depth == 35 && y.track[6].lfo.dest == SEQ_LFO_GATE && y.track[6].lfo.cc == 74);
+        assert(y.track[3].lfo.cc == 127 && y.track[3].lfo.shape == SEQ_LFO_RANDOM);
+        assert(!y.track[0].arp.on && y.track[0].arp.len == 4 && !y.track[5].lfo.on && y.track[5].lfo.depth == 50 && y.track[5].arp.gate == 60);
+        for (int n = 0; n < 4; n++) assert(seq_step_find(&y.track[0].pat.steps[7], (uint8_t)(60 + n)) >= 0);
+        assert(y.track[2].pat.steps[3].note[0] == 50 && y.track[2].pat.steps[3].note[1] == SEQ_NOTE_NONE);
+        assert(y.track[2].pat.steps[3].vel == 77 && y.track[2].pat.steps[3].gate == 33 && y.track[2].pat.steps[3].prob == 55);
+        for (int n = 0; n < 4; n++) assert(seq_step_find(&y.track[4].pat.steps[1], (uint8_t)n) >= 0);
+        /* The track in memory still has its hidden notes: only the saved copy lost them. */
+        assert(seq_step_find(&x.track[2].pat.steps[3], 52) >= 0);
+    }
+
+    /* The worst case (every track a full Multi, or a full Poly, or a full Matrix) fits one sector. */
+    {
+        static const int modes[3] = {SEQ_MODE_POLY, SEQ_MODE_MULTI, SEQ_MODE_MATRIX};
+        for (int mi = 0; mi < 3; mi++) {
+            seq_t x, y;
+            seq_init(&x, (seq_io_t){on, off, 0, 0});
+            seq_init(&y, (seq_io_t){on, off, 0, 0});
+            for (int t = 0; t < SEQ_TRACKS; t++) {
+                x.track[t].mode = (uint8_t)modes[mi];
+                x.track[t].pat.length = 64;
+                for (int i = 0; i < 64; i++) {
+                    for (int n = 0; n < 4; n++) x.track[t].pat.steps[i].note[n] = (uint8_t)(n < 4 ? (modes[mi] == SEQ_MODE_MULTI ? n : 40 + n) : 0);
+                    x.track[t].pat.steps[i].vel = (uint8_t)(1 + i);
+                }
+                x.track[t].arp = (seq_arp_t){1, SEQ_ARP_RANDOM, 5, 4, 100, 17};
+                x.track[t].lfo = (seq_lfo_t){1, SEQ_LFO_RANDOM, 7, 100, SEQ_LFO_GATE, 127};
+            }
+            assert(persist_save(16, "WORST", &x, &set) == PERSIST_OK);
+            assert(persist_load(16, &y, &got, name) == PERSIST_OK);
+            for (int t = 0; t < SEQ_TRACKS; t++) {
+                assert(y.track[t].pat.steps[63].vel == 64 && y.track[t].lfo.cc == 127 && y.track[t].arp.octaves == 4);
+                if (modes[mi] != SEQ_MODE_MATRIX) assert(y.track[t].pat.steps[63].note[3] == x.track[t].pat.steps[63].note[3]);
+            }
+        }
+    }
+
+    /* Version 11: division, lane channels, stochastic ranges, the song and the sync options round-trip. */
+    {
+        seq_t x, y;
+        seq_init(&x, (seq_io_t){on, off, 0, 0});
+        seq_init(&y, (seq_io_t){on, off, 0, 0});
+        x.track[0].div = 1;
+        x.track[7].div = 7;
+        x.track[3].mode = SEQ_MODE_MULTI;
+        for (int l = 0; l < SEQ_LANES; l++) x.track[3].lane_chan[l] = (uint8_t)(l * 2);       /* 0, 2, ... 14 */
+        x.track[3].lane_chan[7] = 16;
+        x.track[5].mode = SEQ_MODE_STOCH;
+        x.track[5].svel_lo = 40; x.track[5].svel_hi = 110; x.track[5].sgate_lo = 3; x.track[5].sgate_hi = 96;
+        x.song.on = 1;
+        x.song.len = 3;
+        x.song.e[0] = (seq_song_entry_t){0x81, 1, 0};
+        x.song.e[1] = (seq_song_entry_t){0x00, 32, SEQ_SONG_ALL};
+        x.song.e[2] = (seq_song_entry_t){0x7E, 7, 3};
+        x.song.e[31] = (seq_song_entry_t){0x55, 9, 2};
+        x.opts = (seq_opts_t){4, 2, 0};
+        assert(persist_save(13, "EXT", &x, &set) == PERSIST_OK);
+        assert(persist_load(13, &y, &got, name) == PERSIST_OK);
+        assert(y.track[0].div == 1 && y.track[7].div == 7 && y.track[1].div == SEQ_DIV_DEFAULT);
+        for (int l = 0; l < SEQ_LANES; l++) assert(y.track[3].lane_chan[l] == x.track[3].lane_chan[l]);
+        assert(y.track[5].svel_lo == 40 && y.track[5].svel_hi == 110 && y.track[5].sgate_lo == 3 && y.track[5].sgate_hi == 96);
+        assert(y.song.on == 1 && y.song.len == 3 && memcmp(&y.song, &x.song, sizeof(x.song)) == 0);
+        assert(y.song_pos == -1);
+        assert(y.opts.clk_out == 4 && y.opts.midi_clock == 2 && y.opts.start_stop == 0);
+        /* the worst case still fits when all of it is in use */
+        for (int t = 0; t < SEQ_TRACKS; t++) {
+            x.track[t].mode = SEQ_MODE_MULTI;
+            x.track[t].pat.length = 64;
+            for (int i = 0; i < 64; i++) for (int n = 0; n < 4; n++) x.track[t].pat.steps[i].note[n] = (uint8_t)n;
+        }
+        assert(persist_save(13, "EXT WORST", &x, &set) == PERSIST_OK);
+        assert(persist_load(13, &y, &got, name) == PERSIST_OK && y.song.e[31].bars == 9 && y.opts.clk_out == 4);
+    }
+
+    /* A project saved by the previous version (10) still loads; the new settings take their defaults. */
+    {
+        uint8_t img[4096];
+        unsigned n = 0;
+        persist_settings_t old = S(111);
+        memcpy(img + n, &old, sizeof(old)); n += sizeof(old);
+        uint8_t muted[SEQ_TRACKS] = {0, 1, 0, 0, 0, 0, 0, 0};
+        memcpy(img + n, muted, SEQ_TRACKS); n += SEQ_TRACKS;
+        char nm[PROJECT_NAME_LEN + 1] = "V10 PROJECT";
+        memcpy(img + n, nm, sizeof(nm)); n += sizeof(nm);
+        memset(img + n, SEQ_MODE_MONO, SEQ_TRACKS); n += SEQ_TRACKS;                     /* modes */
+        memset(img + n, 0, sizeof(seq_chord_t) * SEQ_TRACKS); n += sizeof(seq_chord_t) * SEQ_TRACKS;
+        for (int t = 0; t < SEQ_TRACKS; t++) { seq_stoch_t st = {60, 48, 72, SEQ_W_FLAT, 30}; memcpy(img + n, &st, sizeof(st)); n += sizeof(st); }
+        for (int t = 0; t < SEQ_TRACKS; t++) {                                           /* arp: on, pattern, rate, oct|len<<3, gate */
+            uint8_t a[5] = {(uint8_t)(t == 1), SEQ_ARP_DOWN, 3, (uint8_t)(2 | 6 << 3), 70};
+            memcpy(img + n, a, 5); n += 5;
+        }
+        for (int t = 0; t < SEQ_TRACKS; t++) { seq_lfo_t l = {(uint8_t)(t == 2), SEQ_LFO_TRI, 5, 40, SEQ_LFO_VEL, 9}; memcpy(img + n, &l, sizeof(l)); n += sizeof(l); }
+        for (int t = 0; t < SEQ_TRACKS; t++) {
+            img[n++] = 24; img[n++] = SEQ_REV; img[n++] = 99; img[n++] = 11;            /* length, dir, def vel, def gate */
+            for (int i = 0; i < 64; i++) {
+                img[n++] = (t == 0 && i == 2) ? 55 : SEQ_NOTE_NONE;
+                img[n++] = 90; img[n++] = 7; img[n++] = 80;
+            }
+        }
+        uint8_t blob[16 + 4096];
+        uint32_t h[4] = {0x5153584Fu, 10u, 90u, persist_crc32(img, n)};
+        memcpy(blob, h, 16);
+        memcpy(blob + 16, img, n);
+        seq_t y;
+        seq_init(&y, (seq_io_t){on, off, 0, 0});
+        stub_raw(stub_sector(12, 0), blob, 16 + n);
+        persist_list(info);
+        assert(info[12].state == SLOT_USED && !strcmp(info[12].name, "V10 PROJECT"));
+        assert(persist_load(12, &y, &got, name) == PERSIST_OK && got.bpm == 111);
+        assert(y.track[0].pat.steps[2].note[0] == 55 && y.track[0].pat.steps[2].vel == 90 && y.track[0].pat.steps[2].gate == 7 &&
+               y.track[0].pat.steps[2].prob == 80 && y.track[0].pat.length == 24 && y.track[0].pat.dir == SEQ_REV);
+        assert(y.track[1].muted && y.track[1].arp.on && y.track[1].arp.pattern == SEQ_ARP_DOWN && y.track[1].arp.len == 6 && y.track[1].arp.octaves == 2);
+        assert(y.track[2].lfo.on && y.track[2].lfo.shape == SEQ_LFO_TRI && y.track[2].lfo.cc == 9);
+        assert(y.track[0].div == SEQ_DIV_DEFAULT && y.track[3].lane_chan[0] == 0 && y.track[0].svel_hi == 0);
+        assert(y.song.len == 0 && !y.song.on && y.opts.clk_out == 2 && y.opts.midi_clock == 1 && y.opts.start_stop == 1);
+    }
+
+    /* Delete: the project goes, nothing else is touched. */
+    {
+        seq_t x;
+        seq_init(&x, (seq_io_t){on, off, 0, 0});
+        assert(persist_save(7, "DOOMED", &x, &set) == PERSIST_OK);
+        assert(persist_save(7, "DOOMED 2", &x, &set) == PERSIST_OK);        /* both sectors of slot 7 hold a copy */
+        assert(persist_save(8, "SURVIVOR", &x, &set) == PERSIST_OK);
+        assert(persist_delete(-1) == PERSIST_BAD_SLOT && persist_delete(20) == PERSIST_BAD_SLOT);
+        unsigned e0 = stub_erases;
+        assert(persist_delete(7) == PERSIST_OK && stub_erases == e0 + 2);
+        persist_list(info);
+        assert(info[7].state == SLOT_EMPTY && info[8].state == SLOT_USED && !strcmp(info[8].name, "SURVIVOR"));
+        assert(persist_load(7, &x, &got, name) == PERSIST_NOTHING_SAVED);
+        assert(persist_delete(7) == PERSIST_NOTHING_SAVED && stub_erases == e0 + 2);        /* an empty slot: no erase */
+        assert(persist_save(7, "AGAIN", &x, &set) == PERSIST_OK);               /* and the slot is usable again */
+        persist_list(info);
+        assert(info[7].state == SLOT_USED && !strcmp(info[7].name, "AGAIN"));
+        /* Foreign data: refused, untouched. */
+        uint8_t junk[64];
+        memset(junk, 0x5A, sizeof(junk));
+        stub_raw(stub_sector(6, 1), junk, sizeof(junk));
+        e0 = stub_erases;
+        assert(persist_save(6, "x", &x, &set) == PERSIST_LOCKED);
+        assert(persist_delete(6) == PERSIST_LOCKED && stub_erases == e0);
+        /* The erase limit: refused, and the project is still there. */
+        stub_refuse_erase = true;
+        assert(persist_delete(8) == PERSIST_ERASE_REFUSED);
+        stub_refuse_erase = false;
+        persist_list(info);
+        assert(info[8].state == SLOT_USED && persist_load(8, &x, &got, name) == PERSIST_OK && !strcmp(name, "SURVIVOR"));
+        /* A slot with an old copy and a newer one: deleting must not bring the old one back. */
+        assert(persist_save(9, "OLD", &x, &set) == PERSIST_OK);
+        assert(persist_save(9, "NEW", &x, &set) == PERSIST_OK);
+        assert(persist_delete(9) == PERSIST_OK);
+        persist_list(info);
+        assert(info[9].state == SLOT_EMPTY);
+    }
+
+    /* The SDK's erase limit is honoured: nothing written, and it says so. */
+    w = stub_writes;
+    stub_refuse_erase = true;
+    assert(persist_save(9, "x", &a, &set) == PERSIST_ERASE_REFUSED && stub_writes == w);
+    stub_refuse_erase = false;
+
+    /* Everything stayed inside the project area: 160 KB at 0x4C0000, nowhere else (the official
+     * firmware's data is below 0x240000 and in a few sectors near the end of the 8 MB). */
+    assert(stub_lowest_touched >= 0x4C0000u && stub_highest_touched <= 0x4C0000u + 40 * 4096);
+    puts("persist tests passed");
+    return 0;
+}
