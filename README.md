@@ -14,7 +14,7 @@ an LFO, live recording, per-track clock division, a song arranger, 20 named proj
 | | |
 |---|---|
 | Hardware | OXI ONE **MK1** only (the MKII has different hardware) |
-| Version | OXIDE 1.2 (shown in the Config menu as `OXIDE1.2`) |
+| Version | OXIDE 1.3 (shown in the Config menu as `OXIDE1.3`) |
 | Size | about 75 KB of the unit's flash |
 | Language | C (GNU C11), no RTOS, no dynamic memory |
 | Tests | host-side unit tests for the engine, the saved-project format, undo and Euclid (see [Development](#development)) |
@@ -42,7 +42,7 @@ are not photos of the unit.)*
 11. [Record](#record)
 12. [Clock division](#clock-division)
 13. [Clock and sync](#clock-and-sync)
-14. [Arranger (song mode)](#arranger-song-mode), [Patterns](#patterns) and [Modulation lanes](#modulation-lanes)
+14. [Arranger (song mode)](#arranger-song-mode), [Patterns](#patterns), [Modulation lanes](#modulation-lanes) and [Harmonizer](#harmonizer)
 15. [Undo and redo](#undo-and-redo)
 16. [Projects: save, load, delete](#projects-save-load-delete)
 17. [Config menu](#config-menu)
@@ -74,6 +74,7 @@ are not photos of the unit.)*
 - **Per-step ratchets** (2-4 hits, flat, louder or softer) and **parameter locks** (a control change value per step), **humanize** (timing and velocity),
   **swing per track**, and CV outputs that can carry a track's **LFO or step locks** instead of its pitch.
 - **32 modulation lanes** (4 per track): independent looping rows of up to 128 values, each with its own length and speed, sent as CC, pitch bend, aftertouch or program change, to a CV output, and into up to two internal parameters (velocity, gate, probability, transpose, arp, LFO, chord type); stored per pattern, drawn on the pads or recorded from an encoder.
+- **Harmonizer:** a track's notes snap to the chord another track played last (set per track in the Config menu).
 - **20 named projects** with an on-screen pad keyboard for naming, and **delete** (a project may use two flash sectors).
 - **10 levels of undo and redo.**
 - Euclidean pattern generator, range fill, page copy/paste/duplicate, transpose (track or page), random.
@@ -602,6 +603,21 @@ destinations, CV output) belongs to the project. Lanes are saved with the projec
 
 ---
 
+## Harmonizer
+
+A track can **harmonize** to another track: every note it plays is moved to the **nearest note of what that other track played last**, so a melody or bass line
+always lands inside the current chord. Typical use: a Chord track on track 1 plays the progression, and a Mono bass and a Poly or Stochastic lead on other tracks follow it.
+
+Set it in the **Config menu** (Shift + Back) for the selected track: **HARMONIZE** = OFF or TRACK 1-8 (not itself). It is available in every mode except Multitrack (drums keep their notes).
+
+- The target is the **pitch classes** of the notes the source track played most recently (a Chord track's whole chord, a Poly track's step, a Mono track's note). A note moves to the closest of them in any
+  octave; when two are equally near it goes down. Notes that land on the same pitch are played once.
+- Until the source track has played something (after Play or Shift + Play) the harmonizing track plays its notes as written. If the source is muted, its last chord stays in force.
+- It works on Mono, Poly, Chord, Stochastic and Matriceal tracks, after the song's and the modulation lanes' transpose. A harmonizing track can itself be followed by a third track.
+- The setting is part of the project (saved as format version 17).
+
+---
+
 ## Undo and redo
 
 **Undo** steps back one change, up to **10 levels**; **Shift + Undo** redoes, up to 10 levels (any new edit clears what could be redone). Undo
@@ -659,6 +675,7 @@ track** come first, then the global rows.
 | | BANK MSB / BANK LSB | OFF, 0-127: sent as control changes 0 and 32 when playing starts |
 | | PROGRAM | OFF, 1-128: a program change sent when playing starts |
 | | SEND NOW | turn the encoder to send this track's bank and program immediately |
+| | HARMONIZE | OFF or TRACK 1-8: this track's notes snap to the chord that track played last (see [Harmonizer](#harmonizer)) |
 | | LFO CC | 0-127 |
 | MIDI | T1-T8 CHANNEL | 1-16 per track (default: track n on channel n) |
 | ANALOG | GATE V OUT | 5V / 10V (10 V asks for confirmation) |
@@ -667,7 +684,7 @@ track** come first, then the global rows.
 | | MIDI CLOCK | OFF, INT, ALWAYS |
 | | MIDI START | ON, OFF |
 | | PAD LEDS, BUTTON LED, SCREEN | Brightness |
-| | FIRMWARE | `OXIDE1.2` |
+| | FIRMWARE | `OXIDE1.3` |
 
 ---
 
@@ -733,6 +750,7 @@ The image is variable length so that a full 8-track project fits:
 | 14 | a ratchet code for each NOTE cell of a Matrix track |
 | 15 | patterns: the current pattern number, each song section's pattern, and the pool of the other patterns in extra sectors (written only when a project uses patterns; otherwise a project is still saved as version 14) |
 | 16 | modulation lanes: each lane's routing (12 bytes x 32), and the live pattern's lane values after the pattern pool in the extra sectors; the other patterns' lanes are inside the pool (written only when a project uses lanes) |
+| 17 | the harmonizer source of each track (8 bytes; written only when a track harmonizes) |
 
 **All older versions still load** (missing settings take their defaults). Lane notes and matrices are only kept for tracks that are in
 that mode when you save; the extra notes of a non-Poly track are not kept. The format code is `src/persist.c`.

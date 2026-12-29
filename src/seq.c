@@ -123,6 +123,7 @@ void seq_reset(seq_t *s)
         s->track[t].restart = false;
         s->track[t].lock_val = -1;
         s->track[t].lfo_cc = -1;
+        s->track[t].hn = 0;                         /* the harmonizer waits for the chord to play again */
         for (int l = 0; l < SEQ_MODL; l++) {
             s->track[t].mlast[l] = -1;              /* the lanes send their first value again */
             s->track[t].mlive[l] = -1;
@@ -1642,6 +1643,10 @@ static const struct { uint8_t hits, ramp; const char *name; } mx_rat[SEQ_MX_RAT_
 
 const char *seq_mx_rat_name(int code) { return mx_rat[code & 7].name; }
 
+static int harm_pitch(const seq_t *s, int t, int note);
+static bool harm_on(const seq_t *s, int t);
+static void harm_record(seq_track_t *tr, const uint8_t *notes, int count);
+
 static void matrix_service(seq_t *s, int t)
 {
     seq_track_t *tr = &s->track[t];
@@ -1662,6 +1667,13 @@ static void matrix_service(seq_t *s, int t)
     pitch += song_transpose(s) + mod_param(s, t, SEQ_MD_TRANSPOSE, 0, 24, -127, 127);
     if (pitch < 0 || pitch > 127) {
         return;
+    }
+    if (harm_on(s, t)) {
+        pitch = harm_pitch(s, t, pitch);
+    }
+    {
+        uint8_t hp = (uint8_t)pitch;
+        harm_record(tr, &hp, 1);
     }
     seq_release_track(s, t);
     seq_voice_t *v = &tr->voice[0];
@@ -1764,6 +1776,38 @@ static void ratchet_service(seq_t *s, int t)
     tr->rat_cnt = tr->rat_sub;
 }
 
+/* Harmonizer: a note moves to the nearest note of the chord that track `harm` played last (same pitch class, any octave; a tie goes down). */
+static int harm_pitch(const seq_t *s, int t, int note)
+{
+    const seq_track_t *src = &s->track[s->track[t].harm - 1];
+    int best = note, bd = 1000;
+    for (int i = 0; i < src->hn; i++) {
+        int pc = src->hnotes[i] % 12;
+        for (int o = -1; o <= 11; o++) {
+            int c = o * 12 + pc;
+            int d = c > note ? c - note : note - c;
+            if (c >= 0 && c <= 127 && (d < bd || (d == bd && c < best))) {
+                bd = d;
+                best = c;
+            }
+        }
+    }
+    return best;
+}
+
+static bool harm_on(const seq_t *s, int t)
+{
+    const seq_track_t *tr = &s->track[t];
+    return tr->harm >= 1 && tr->harm <= SEQ_TRACKS && tr->harm - 1 != t && tr->mode != SEQ_MODE_MULTI &&
+           s->track[tr->harm - 1].hn > 0;
+}
+
+static void harm_record(seq_track_t *tr, const uint8_t *notes, int count)
+{
+    tr->hn = (uint8_t)(count > SEQ_POLY ? SEQ_POLY : count);
+    memcpy(tr->hnotes, notes, tr->hn);
+}
+
 static void trigger(seq_t *s, int t)
 {
     seq_track_t *tr = &s->track[t];
@@ -1821,6 +1865,23 @@ static void trigger(seq_t *s, int t)
     int prob = mod_param(s, t, SEQ_MD_PROB, st->prob, 100, 0, 100);
     if (prob < 100 && (int)(seq_random(s) % 100) >= prob) {
         return;
+    }
+    if (harm_on(s, t)) {
+        int n = 0;
+        for (int i = 0; i < count; i++) {
+            uint8_t v = (uint8_t)harm_pitch(s, t, notes[i]);
+            bool dup = false;
+            for (int k = 0; k < n; k++) {
+                dup |= notes[k] == v;
+            }
+            if (!dup) {
+                notes[n++] = v;
+            }
+        }
+        count = n;
+    }
+    if (tr->mode != SEQ_MODE_MULTI) {
+        harm_record(tr, notes, count);
     }
     seq_release_track(s, t);    /* a new step cuts the previous one */
     int gate = seq_gate_ticks(st->gate, seq_div_period(tr->div));

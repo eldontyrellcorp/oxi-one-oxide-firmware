@@ -778,6 +778,24 @@ int main(void)
         assert(persist_delete(10) == PERSIST_OK && persist_delete(11) == PERSIST_OK && persist_delete(12) == PERSIST_OK);
     }
 
+    /* Version 17: a track's harmonizer source (with or without lanes). */
+    {
+        static seq_t ha, hb;
+        seq_init(&ha, (seq_io_t){on, off, 0, 0});
+        ha.track[3].harm = 2;
+        assert(persist_save(3, "HARM", &ha, &set) == PERSIST_OK);
+        seq_init(&hb, (seq_io_t){on, off, 0, 0});
+        assert(persist_load(3, &hb, &got, name) == PERSIST_OK && hb.track[3].harm == 2 && hb.track[0].harm == 0);
+        assert(hb.track[0].mroute[0].max == 127 && hb.track[0].mroute[0].cc == 74);
+        ha.track[3].harm = 0;
+        assert(persist_save(3, "HARM", &ha, &set) == PERSIST_OK);
+        assert(persist_load(3, &hb, &got, name) == PERSIST_OK && hb.track[3].harm == 0);
+        ha.track[1].mroute[1].type = SEQ_MT_CC; ha.track[5].harm = 7;
+        assert(persist_save(3, "HARM", &ha, &set) == PERSIST_OK);
+        assert(persist_load(3, &hb, &got, name) == PERSIST_OK && hb.track[5].harm == 7 && hb.track[1].mroute[1].type == SEQ_MT_CC);
+        assert(persist_delete(3) == PERSIST_OK);
+    }
+
     /* Everything stayed inside the project area: 160 KB at 0x4C0000 and the same again for spill sectors, nowhere else
      * (the official firmware's data is below 0x240000 and in a few sectors near the end of the 8 MB). */
     assert(stub_lowest_touched >= 0x4C0000u && stub_highest_touched <= 0x4C0000u + 80 * 4096 + PROJECT_EXT_SIZE);

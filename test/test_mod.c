@@ -184,6 +184,27 @@ int main(void)
     assert(seq_pattern_select(&s, 1) && s.track[0].mdata[0].val[1] == 33);
     assert(seq_pattern_wipe(&s, 1) && s.track[0].mdata[0].val[1] == 0 && s.track[0].mdata[0].len == 16);
 
+    /* ---- harmonizer: a track's notes snap to the chord another track played last ---- */
+    fresh(&s);
+    s.track[0].mode = SEQ_MODE_CHORD;                                   /* default chord type: major */
+    seq_step_toggle(&s.track[0].pat, 1, 60);                            /* the chord sounds on step 2 (tick 24) */
+    s.track[1].harm = 1;
+    seq_step_toggle(&s.track[1].pat, 0, 63);                            /* before any chord: plays as written */
+    seq_step_toggle(&s.track[1].pat, 2, 61);
+    seq_step_toggle(&s.track[1].pat, 3, 63);
+    seq_step_toggle(&s.track[1].pat, 4, 66);
+    seq_step_toggle(&s.track[1].pat, 5, 62);                            /* D: a tie between C and E goes down */
+    run(&s, 24 * 6);
+    int got1[6], ng = 0;
+    for (int i = 0; i < nev; i++) if (ev[i].on && ev[i].track == 1) got1[ng++] = ev[i].note;
+    assert(ng == 5 && got1[0] == 63 && got1[1] == 60 && got1[2] == 64 && got1[3] == 67 && got1[4] == 60);
+    /* it cannot follow itself, and a drum (Multi) track is left alone */
+    fresh(&s);
+    s.track[2].harm = 3;
+    seq_step_toggle(&s.track[2].pat, 0, 61);
+    run(&s, 2);
+    assert(ev[0].note == 61);
+
     printf("mod tests passed\n");
     return 0;
 }

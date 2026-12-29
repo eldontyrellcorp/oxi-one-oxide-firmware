@@ -262,6 +262,9 @@ typedef struct {
     uint8_t live_n, live_vel;       /* notes held on the keyboard and fed to the arp */
     uint8_t live[8];
     int16_t lfo_cc;                 /* last control change value sent, -1 = none yet */
+    uint8_t harm;                   /* harmonizer: 0 = off, 1-8 = lock this track's notes to the notes track harm last played */
+    uint8_t hn;                     /* how many notes this track last played (what a harmonizing track follows), */
+    uint8_t hnotes[SEQ_POLY];       /*   and which */
     seq_mroute_t mroute[SEQ_MODL];
     seq_mdata_t mdata[SEQ_MODL];
     bool mmuted[SEQ_MODL];          /* a lane silenced for the moment (not saved) */

@@ -849,7 +849,7 @@ enum { MENU_CHAN0 = 0, MENU_GATEV = SEQ_TRACKS, MENU_CLOCK, MENU_CLKOUT, MENU_MC
        /* the selected track's own settings, listed first */
        MENU_MODE = MENU_COUNT, MENU_CTYPE, MENU_CVOICE, MENU_CSPREAD, MENU_CSTRUM, MENU_LFOCC, MENU_ARPLEN, MENU_ARPGATE,
        MENU_DIV, MENU_HUMT, MENU_HUMV, MENU_TSWING, MENU_CVMODE, MENU_LOCKCC,
-       MENU_BMSB, MENU_BLSB, MENU_PROG, MENU_SENDPC,
+       MENU_BMSB, MENU_BLSB, MENU_PROG, MENU_SENDPC, MENU_HARM,
        MENU_LANE0,                                      /* ...a note per lane */
        MENU_LCHAN0 = MENU_LANE0 + SEQ_LANES,            /* ...and a MIDI channel per lane */
        MENU_STOCH0 = MENU_LCHAN0 + SEQ_LANES };         /* ...and the stochastic ones */
@@ -866,6 +866,9 @@ static int menu_ids(int ids[MENU_MAXROWS])
 {
     int n = 0;
     ids[n++] = MENU_MODE;
+    if (seq.track[cur].mode != SEQ_MODE_MULTI) {
+        ids[n++] = MENU_HARM;                   /* follow another track's chord */
+    }
     if (seq.track[cur].mode == SEQ_MODE_CHORD) {
         ids[n++] = MENU_CTYPE;
         ids[n++] = MENU_CVOICE;
@@ -1059,6 +1062,10 @@ static void menu_text(int i, char *name, char *value, char *section)
             snprintf(name, 12, "PROGRAM");
             snprintf(value, 9, tk->program <= 127 ? "%d" : "OFF", tk->program + 1);      /* shown 1-128 like most synths */
             break;
+        case MENU_HARM:
+            snprintf(name, 12, "HARMONIZE");
+            snprintf(value, 9, tk->harm ? "TRACK %d" : "OFF", tk->harm);
+            break;
         case MENU_SENDPC:
             snprintf(name, 12, "SEND NOW");
             snprintf(value, 9, "TURN");
@@ -1122,7 +1129,7 @@ static void menu_text(int i, char *name, char *value, char *section)
         break;
     default:
         snprintf(name, 12, "FIRMWARE");
-        snprintf(value, 9, "OXIDE1.2");
+        snprintf(value, 9, "OXIDE1.3");
         break;
     }
     snprintf(section, 12, "%s", sec);
@@ -1231,6 +1238,14 @@ static void menu_change(int i, int d)
     case MENU_PROG:
         tk->program = pc_step(tk->program, d);
         break;
+    case MENU_HARM: {                           /* 0 = off, else the track whose last notes this one's notes snap to (not itself) */
+        int h = clampi(tk->harm + d, 0, SEQ_TRACKS);
+        if (h == cur + 1) {
+            h = clampi(h + (d > 0 ? 1 : -1), 0, SEQ_TRACKS);
+        }
+        tk->harm = (uint8_t)h;
+        break;
+    }
     case MENU_SENDPC:                           /* send this track's bank and program right now */
         send_program(chan[cur], tk);
         set_status(tk->bank_msb > 127 && tk->bank_lsb > 127 && tk->program > 127 ? "NOTHING SET" : "SENT");
