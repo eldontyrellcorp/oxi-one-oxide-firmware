@@ -935,6 +935,14 @@ void seq_live_clear(seq_t *s, int t)
 }
 
 static int hum_vel(seq_t *s, const seq_track_t *tr, int vel);
+static int rat_vel_at(int vel, int ramp, int k, int n);
+
+/* The ratchet of a NOTE cell: code -> hits and ramp (0 flat, 1 louder, 2 softer). */
+static const struct { uint8_t hits, ramp; const char *name; } mx_rat[SEQ_MX_RAT_CODES] = {
+    {1, 0, "OFF"}, {2, 0, "2X"}, {3, 0, "3X"}, {4, 0, "4X"}, {2, 1, "2X+"}, {4, 1, "4X+"}, {2, 2, "2X-"}, {4, 2, "4X-"},
+};
+
+const char *seq_mx_rat_name(int code) { return mx_rat[code & 7].name; }
 
 static void matrix_service(seq_t *s, int t)
 {
@@ -964,6 +972,26 @@ static void matrix_service(seq_t *s, int t)
     v->gate = (uint8_t)lfo_apply(s, t, SEQ_LFO_GATE, mx_gate[lvl[MX_GATE]], 1, SEQ_GATE_MAX);
     v->delay = 0;
     v->remaining = v->gate;
+    int code = SEQ_MX_RAT(m->cell[MX_NOTE][seq_mx_index(s, t, MX_NOTE)]);
+    int hits = mx_rat[code].hits;
+    int period = seq_mx_period(m->speed[MX_NOTE]);
+    int sub = period / hits;
+    if (hits > 1 && sub >= 2) {                     /* a ratcheted cell: the first hit now, the rest at equal spacing */
+        int hit_gate = v->gate * sub / period;
+        hit_gate = hit_gate < 1 ? 1 : hit_gate > sub ? sub : hit_gate;
+        int base = lfo_apply(s, t, SEQ_LFO_VEL, 16 + lvl[MX_VELOCITY] * 15, 1, 127);
+        tr->rat_note[0] = v->note;
+        tr->rat_n = 1;
+        tr->rat_vel = (uint8_t)base;
+        tr->rat_ramp = mx_rat[code].ramp;
+        tr->rat_gate = (uint8_t)hit_gate;
+        tr->rat_sub = tr->rat_cnt = (uint8_t)sub;
+        tr->rat_k = 1;
+        tr->rat_left = (uint8_t)(hits - 1);
+        v->vel = (uint8_t)hum_vel(s, tr, rat_vel_at(base, mx_rat[code].ramp, 0, hits));
+        v->gate = (uint8_t)hit_gate;
+        v->remaining = v->gate;
+    }
     s->io.note_on(s->io.ctx, t, v->note, v->vel);
 }
 

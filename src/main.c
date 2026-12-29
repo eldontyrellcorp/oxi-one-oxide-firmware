@@ -80,6 +80,9 @@ static int8_t audition[PADS_COLUMNS * PADS_ROWS];   /* note playing from a pad p
 typedef struct { uint8_t n; uint8_t note[SEQ_POLY]; uint8_t track; bool down, latched, arp; } kbd_pad_t;
 static kbd_pad_t kbd[PADS_ROWS][PADS_COLUMNS];
 static bool kbd_view, preview = true, hold_on;
+static int mx_held = -1;                        /* the NOTE cell (column) being held on a Matrix track, or -1 */
+static bool mx_held_edited;
+static int mx_held_track;
 enum { KL_SCALE, KL_CHROM, KL_PIANO, KL_SCALE_OCT, KL_COUNT };     /* the layouts of the keyboard view */
 static uint8_t kbd_layout = KL_SCALE;
 
@@ -1082,7 +1085,7 @@ static void menu_text(int i, char *name, char *value, char *section)
         break;
     default:
         snprintf(name, 12, "FIRMWARE");
-        snprintf(value, 9, "OXIDE1.4");
+        snprintf(value, 9, "OXIDE1.5");
         break;
     }
     snprintf(section, 12, "%s", sec);
@@ -1801,7 +1804,13 @@ static void on_pad(const control_event_t *e)
         return;
     }
     if (matrix_track()) {       /* the pads are the bars of the selected matrix: a column per cell */
+        if (!e->pressed && mx_held == e->x) {
+            mx_held = -1;
+        }
         if (e->pressed) {
+            mx_held = mx_sel == MX_NOTE ? e->x : -1;        /* hold a NOTE cell and turn Enc 2: its ratchet */
+            mx_held_track = cur;
+            mx_held_edited = false;
             uint8_t level = (uint8_t)(PADS_ROWS - 1 - e->y);
             uint8_t *cell = &seq.track[cur].mx.cell[mx_sel][e->x];
             uint8_t want = level;
@@ -2394,8 +2403,20 @@ static void on_encoders(void)
         }
         if ((d = enc_read(1)) != 0) {
             poke(1);
-            snapshot_burst(1);
-            tk->mx.len[mx_sel] = (uint8_t)clampi(tk->mx.len[mx_sel] + d, 1, SEQ_MX_CELLS);
+            if (mx_held >= 0 && mx_held_track == cur && mx_sel == MX_NOTE) {            /* a held cell: its ratchet instead of the length */
+                uint8_t *cell = &tk->mx.cell[MX_NOTE][mx_held];
+                int code = clampi(SEQ_MX_RAT(*cell) + d, 0, SEQ_MX_RAT_CODES - 1);
+                if (code != SEQ_MX_RAT(*cell)) {
+                    if (!mx_held_edited) {
+                        snapshot();
+                        mx_held_edited = true;
+                    }
+                    *cell = (uint8_t)((*cell & 0x1F) | code << 5);
+                }
+            } else {
+                snapshot_burst(1);
+                tk->mx.len[mx_sel] = (uint8_t)clampi(tk->mx.len[mx_sel] + d, 1, SEQ_MX_CELLS);
+            }
         }
         if ((d = enc_read(2)) != 0) {
             poke(2);
@@ -2578,6 +2599,10 @@ static void fill_cells(ui_model_t *m, bool shift)
         memcpy(m->label, matrix_l, sizeof(matrix_l));
         snprintf(m->value[0], 9, "%s", mx_names[mx_sel]);
         snprintf(m->value[1], 9, "%d", mx->len[mx_sel]);
+        if (mx_held >= 0 && mx_held_track == cur && mx_sel == MX_NOTE) {
+            m->label[1] = "RATCH";
+            snprintf(m->value[1], 9, "%s", seq_mx_rat_name(SEQ_MX_RAT(mx->cell[MX_NOTE][mx_held])));
+        }
         snprintf(m->value[2], 9, "%s", seq_mx_speed_name(mx->speed[mx_sel]));
         note_str(m->value[3], seq_mx_root_note(&seq, cur));
     } else if (euclid_mode) {
@@ -2948,6 +2973,9 @@ static void draw_leds(void)
                         g = (g + (oct == 1 ? 30 : 70)) * 2 / 3 + (oct == 1 ? 8 : 12);
                         b = (b + (oct == 1 ? 30 : 70)) * 2 / 3 + (oct == 1 ? 8 : 12);
                         r = r > 76 ? 76 : r; g = g > 76 ? 76 : g; b = b > 76 ? 76 : b;
+                    }
+                    if (mx_sel == MX_NOTE && y == PADS_ROWS - 1 && SEQ_MX_RAT(mx->cell[MX_NOTE][x]) > 0) {
+                        r = g = b = inside ? 36 : 8;   /* a ratcheted cell: a white foot */
                     }
                     if (head) {
                         r = g = b = 76;

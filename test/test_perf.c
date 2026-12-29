@@ -290,6 +290,34 @@ int main(void)
     run(&s, 384 * 5);
     assert(!s.song_end);
 
+    /* ---- matrix NOTE cell ratchets ---- */
+    fresh(&s);
+    {
+        seq_track_t *xt = &s.track[0];
+        xt->mode = SEQ_MODE_MATRIX;
+        memset(&xt->mx, 0, sizeof(xt->mx));
+        for (int k = 0; k < SEQ_MX; k++) { xt->mx.len[k] = 2; xt->mx.speed[k] = 3; }      /* x1: one event per 24 ticks */
+        for (int i = 0; i < 2; i++) { xt->mx.cell[MX_INTERVAL][i] = 3; xt->mx.cell[MX_VELOCITY][i] = 6; xt->mx.cell[MX_GATE][i] = 4; xt->mx.cell[MX_PROB][i] = 7; }
+        xt->mx.cell[MX_NOTE][0] = (uint8_t)(3 << 5);          /* 4X, flat */
+        xt->mx.cell[MX_NOTE][1] = (uint8_t)(4 << 5);          /* 2X louder */
+        assert(!strcmp(seq_mx_rat_name(3), "4X") && !strcmp(seq_mx_rat_name(7), "4X-"));
+        assert(SEQ_MX_RAT(seq_mx_clean(MX_NOTE, (uint8_t)(5 << 5 | 2 << 3 | 4))) == 5 && SEQ_MX_RAT(seq_mx_clean(MX_VELOCITY, (uint8_t)(5 << 5)) ) == 0);
+        run(&s, 48);
+        assert(count_on(0, 0, 24) == 4 && count_on(0, 24, 48) == 2);
+        int a0 = nth_on(0, 0), a1 = nth_on(0, 1), a3 = nth_on(0, 3), b0 = nth_on(0, 4), b1 = nth_on(0, 5);
+        assert(ev[a0].tick == 0 && ev[a1].tick == 6 && ev[a3].tick == 18 && ev[a0].vel == ev[a1].vel);
+        assert(ev[b0].tick == 24 && ev[b1].tick == 36 && ev[b1].vel > ev[b0].vel);      /* 2X louder */
+        /* a cell that is too fast to split plays once */
+        fresh(&s);
+        xt = &s.track[0]; xt->mode = SEQ_MODE_MATRIX;
+        memset(&xt->mx, 0, sizeof(xt->mx));
+        for (int k = 0; k < SEQ_MX; k++) { xt->mx.len[k] = 1; xt->mx.speed[k] = 7; }      /* x4: 6 ticks, 4X would be 1.5 */
+        xt->mx.cell[MX_NOTE][0] = (uint8_t)(3 << 5);
+        xt->mx.cell[MX_PROB][0] = 7; xt->mx.cell[MX_GATE][0] = 2;
+        run(&s, 12);
+        assert(count_on(0, 0, 12) == 2);
+    }
+
     printf("perf tests passed\n");
     return 0;
 }

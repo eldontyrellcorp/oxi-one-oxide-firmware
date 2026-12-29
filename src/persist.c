@@ -17,7 +17,8 @@
 #define VERSION_DIV     11u             /* + clock division, lane channels, stochastic ranges, song, sync options */
 #define VERSION_X       12u             /* + ratchets, parameter locks, humanize, track swing, CV modes, song transpose/jump/once;
                                            a project may now spill into a second sector */
-#define VERSION         13u             /* + bank select and program change per track */
+#define VERSION_Y       13u             /* + bank select and program change per track */
+#define VERSION         14u             /* + a ratchet per NOTE cell of a Matrix track */
 #define SECTOR          4096u
 #define SPILL_MAGIC     0x5053584Fu     /* "OXSP": the second sector of a version-12 project that outgrew the first */
 
@@ -150,7 +151,8 @@ typedef struct __attribute__((packed)) {
 /* Version 12 adds: per step ratchet and lock (2 bytes x 64 x 8), per track 5 bytes, per song section transpose and jump, song once. */
 #define X_SIZE        (SEQ_TRACKS * SEQ_MAX_STEPS * 2 + SEQ_TRACKS * 5 + SEQ_SONG_MAX * 2 + 1)
 #define Y_SIZE        (SEQ_TRACKS * 3)
-#define MAX_IMAGE12   (MAX_IMAGE11 + X_SIZE + Y_SIZE)
+#define Z_SIZE        (SEQ_TRACKS * 6)                  /* the ratchet code of each NOTE cell: 3 bits x 16 cells per track */
+#define MAX_IMAGE12   (MAX_IMAGE11 + X_SIZE + Y_SIZE + Z_SIZE)
 #define MAX_IMAGE     (MAX_IMAGE12 > MAX_IMAGE9 ? MAX_IMAGE12 : MAX_IMAGE9)
 #define PRIM_CAP      (SECTOR - (unsigned)sizeof(header_t))       /* image bytes that fit after the header */
 
@@ -381,6 +383,18 @@ static unsigned pack_image(const blob_t *b, uint8_t *out)
     }
     out[n++] = b->m.song.once;
     memcpy(out + n, b->m.trk_y, sizeof(b->m.trk_y)); n += sizeof(b->m.trk_y);       /* version 13 */
+    for (int t = 0; t < SEQ_TRACKS; t++) {                                          /* version 14: Matrix tracks only */
+        if (b->m.mode[t] != SEQ_MODE_MATRIX) {
+            continue;
+        }
+        uint64_t acc = 0;
+        for (int i = 0; i < SEQ_MX_CELLS; i++) {
+            acc |= (uint64_t)SEQ_MX_RAT(b->m.mx[t].cell[MX_NOTE][i]) << (3 * i);
+        }
+        for (int j = 0; j < 6; j++) {
+            out[n++] = (uint8_t)(acc >> (8 * j));
+        }
+    }
     return n;
 }
 
@@ -420,6 +434,31 @@ static void unpack_x(const uint8_t *in, blob_t *b)
 static void unpack_y(const uint8_t *in, blob_t *b)
 {
     memcpy(b->m.trk_y, in, sizeof(b->m.trk_y));
+}
+
+static unsigned z_len(const uint8_t mode[SEQ_TRACKS])
+{
+    unsigned n = 0;
+    for (int t = 0; t < SEQ_TRACKS; t++) {
+        n += mode[t] == SEQ_MODE_MATRIX ? 6 : 0;
+    }
+    return n;
+}
+
+static void unpack_z(const uint8_t *in, blob_t *b)
+{
+    for (int t = 0; t < SEQ_TRACKS; t++) {
+        if (b->m.mode[t] != SEQ_MODE_MATRIX) {
+            continue;
+        }
+        uint64_t acc = 0;
+        for (int j = 0; j < 6; j++) {
+            acc |= (uint64_t)*in++ << (8 * j);
+        }
+        for (int i = 0; i < SEQ_MX_CELLS; i++) {
+            b->m.mx[t].cell[MX_NOTE][i] = (uint8_t)((b->m.mx[t].cell[MX_NOTE][i] & 0x1F) | (((acc >> (3 * i)) & 7) << 5));
+        }
+    }
 }
 
 static unsigned image10_len(const uint8_t mode[SEQ_TRACKS])
@@ -568,7 +607,7 @@ static sec_kind_t classify(uint32_t addr, uint32_t spill, blob_t *b, bool full)
     default_fx(&b->m);
     storage_read(addr, &b->h, sizeof(b->h));
     if (b->h.magic == MAGIC) {
-        if (b->h.version == VERSION || b->h.version == VERSION_X || b->h.version == VERSION_DIV || b->h.version == VERSION_FX) {
+        if (b->h.version == VERSION || b->h.version == VERSION_Y || b->h.version == VERSION_X || b->h.version == VERSION_DIV || b->h.version == VERSION_FX) {
             static uint8_t raw10[MAX_IMAGE];
             read_image(addr, spill, 0, raw10, FIXED10_SIZE);
             const uint8_t *modes = raw10 + HEAD10_SIZE;
@@ -578,7 +617,7 @@ static sec_kind_t classify(uint32_t addr, uint32_t spill, blob_t *b, bool full)
                 }
             }
             unsigned total = image10_len(modes) + (b->h.version >= VERSION_DIV ? EXT_SIZE : 0)
-                             + (b->h.version >= VERSION_X ? X_SIZE : 0) + (b->h.version == VERSION ? Y_SIZE : 0);
+                             + (b->h.version >= VERSION_X ? X_SIZE : 0) + (b->h.version >= VERSION_Y ? Y_SIZE : 0) + (b->h.version == VERSION ? z_len(modes) : 0);
             if (total > MAX_IMAGE || (b->h.version < VERSION_X && total > PRIM_CAP)) {
                 return SEC_STALE;
             }
@@ -600,8 +639,11 @@ static sec_kind_t classify(uint32_t addr, uint32_t spill, blob_t *b, bool full)
             if (b->h.version >= VERSION_X) {
                 unpack_x(raw10 + image10_len(modes) + EXT_SIZE, b);
             }
-            if (b->h.version == VERSION) {
+            if (b->h.version >= VERSION_Y) {
                 unpack_y(raw10 + image10_len(modes) + EXT_SIZE + X_SIZE, b);
+            }
+            if (b->h.version == VERSION) {
+                unpack_z(raw10 + image10_len(modes) + EXT_SIZE + X_SIZE + Y_SIZE, b);
             }
             b->p.name[PROJECT_NAME_LEN] = 0;
             return SEC_VALID;

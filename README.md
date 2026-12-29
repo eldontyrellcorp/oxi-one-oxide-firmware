@@ -14,7 +14,7 @@ an LFO, live recording, per-track clock division, a song arranger, 20 named proj
 | | |
 |---|---|
 | Hardware | OXI ONE **MK1** only (the MKII has different hardware) |
-| Version | OXIDE 1.4 (shown in the Config menu as `OXIDE1.4`) |
+| Version | OXIDE 1.5 (shown in the Config menu as `OXIDE1.5`) |
 | Size | about 75 KB of the unit's flash |
 | Language | C (GNU C11), no RTOS, no dynamic memory |
 | Tests | host-side unit tests for the engine, the saved-project format, undo and Euclid (see [Development](#development)) |
@@ -350,6 +350,10 @@ to none. A plain tap changes the pitch and **keeps** the octave. An octave is as
 always a true octave. On the pads an octave-up cell is paler, two up nearly white; on the screen it shows as one or two dots above
 the cell's bar.
 
+**Ratchets:** on the NOTE matrix, **hold a cell's pad and turn Enc 2** (the cell reads RATCH): OFF, 2X, 3X, 4X, 2X+, 4X+, 2X-, 4X- (+ gets louder, - softer).
+The note then repeats that many times, evenly, within that cell's time (a cell too fast to split plays once). A ratcheted cell shows a white foot on its
+bottom pad. Enc 2 is the matrix length again as soon as you let go. Undo covers it.
+
 **Controls:** the pads show the selected matrix as 16 bars, one column per cell: tap a pad to set that cell's level (columns past
 the length are dim). **Enc 1** picks the matrix, **Enc 2** its length, **Enc 3** its speed, **Enc 4** the base note (an octave a
 click). **Random** re-rolls the selected matrix, **Init** resets all five. Transpose, Euclid and step copy/paste do not apply
@@ -362,7 +366,7 @@ click). **Random** re-rolls the selected matrix, **Init** resets all five. Trans
 **Ratchet (per step).** Hold a step that has notes and turn **Enc 2** (RATCH): OFF, then 2, 3 or 4 hits in the step, evenly spaced, each in three flavours:
 flat (`2X`), getting louder (`2X+`) or softer (`2X-`). A chord retriggers as a whole. Each hit is as long as the step's gate would be if the step were
 that many times shorter (never longer than the gap). A ratchet follows the track's clock division, is cut by the next step like any note, and does
-nothing on a track with its Arp on (the arp already retriggers) or in Matrix mode. Steps with a ratchet show a dot on the second line of the overview.
+nothing on a track with its Arp on (the arp already retriggers). In Matrix mode ratchets are per NOTE cell, see [Matriceal](#matriceal). Steps with a ratchet show a dot on the second line of the overview.
 
 **Parameter lock (per step).** Hold a step (empty ones too), hold **Shift** and turn **Enc 1** (LOCK): the step now sends a MIDI control change
 when it plays, on the track's channel, with that value (OFF, 64 on the first click up, then 0-127 in twos; below 0 it goes back to OFF). The control change
@@ -589,7 +593,7 @@ track** come first, then the global rows.
 | | MIDI CLOCK | OFF, INT, ALWAYS |
 | | MIDI START | ON, OFF |
 | | PAD LEDS, BUTTON LED, SCREEN | Brightness |
-| | FIRMWARE | `OXIDE1.4` |
+| | FIRMWARE | `OXIDE1.5` |
 
 ---
 
@@ -649,6 +653,7 @@ The image is variable length so that a full 8-track project fits:
 | 11 | clock division, lane MIDI channels, stochastic ranges, the song, sync options |
 | 12 | ratchet and lock per step; humanize, track swing, CV mode and lock CC per track; song transpose, jump and once; the spill sector |
 | 13 | bank select (MSB, LSB) and program per track |
+| 14 | a ratchet code for each NOTE cell of a Matrix track |
 
 **All older versions still load** (missing settings take their defaults). Lane notes and matrices are only kept for tracks that are in
 that mode when you save; the extra notes of a non-Poly track are not kept. The format code is `src/persist.c`.

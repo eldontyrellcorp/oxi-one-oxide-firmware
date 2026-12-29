@@ -260,12 +260,16 @@ typedef struct {
 void seq_stoch_roll_step(seq_t *s, int t, int step);
 void seq_stoch_fill(seq_t *s, int t);
 
-/* A cell value made valid: levels 0-7, and only the NOTE matrix may carry an octave (0-2). */
+/* A cell value made valid: levels 0-7, and only the NOTE matrix may carry an octave (0-2, bits 3-4)
+ * and a ratchet code (0-7, bits 5-7: OFF 2X 3X 4X 2X+ 4X+ 2X- 4X-). */
 static inline uint8_t seq_mx_clean(int which, uint8_t v)
 {
     uint8_t oct = (uint8_t)((v >> 3) & 3);
-    return (uint8_t)((v & 7) | (which == MX_NOTE ? (oct > 2 ? 2 : oct) << 3 : 0));
+    return (uint8_t)((v & 7) | (which == MX_NOTE ? (oct > 2 ? 2 : oct) << 3 | (v & 0xE0) : 0));
 }
+#define SEQ_MX_RAT(cell)    (((cell) >> 5) & 7)
+#define SEQ_MX_RAT_CODES    8
+const char *seq_mx_rat_name(int code);
 
 void seq_matrix_default(seq_matrix_t *m);
 const char *seq_mx_speed_name(int speed);

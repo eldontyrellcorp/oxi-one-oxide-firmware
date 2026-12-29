@@ -518,7 +518,7 @@ int main(void)
     s.scale_mask = 0x295; s.scale_root = 0;                          /* C major pentatonic: 5 degrees = an octave */
     run(&s, 2);
     assert(ev[0].note == 48 + 4 + 24);                               /* degree 2 of C D E G A is E (+4), plus two octaves */
-    assert(seq_mx_clean(MX_NOTE, 0x7F) == (7 | 2 << 3) && seq_mx_clean(MX_VELOCITY, 0x7F) == 7 && seq_mx_clean(MX_NOTE, 5) == 5);
+    assert(seq_mx_clean(MX_NOTE, 0x7F) == (7 | 2 << 3 | 0x60) && seq_mx_clean(MX_VELOCITY, 0x7F) == 7 && seq_mx_clean(MX_NOTE, 5) == 5);
     seq_mx_randomize(&s, 0, MX_NOTE);
     for (int i = 0; i < 16; i++) assert((xt->mx.cell[MX_NOTE][i] & 7) < 8 && (xt->mx.cell[MX_NOTE][i] >> 3) <= 1);
 
