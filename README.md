@@ -14,7 +14,7 @@ an LFO, live recording, per-track clock division, a song arranger, 20 named proj
 | | |
 |---|---|
 | Hardware | OXI ONE **MK1** only (the MKII has different hardware) |
-| Version | OXIDE 1.1 (shown in the Config menu as `OXIDE1.1`) |
+| Version | OXIDE 1.2 (shown in the Config menu as `OXIDE1.2`) |
 | Size | about 75 KB of the unit's flash |
 | Language | C (GNU C11), no RTOS, no dynamic memory |
 | Tests | host-side unit tests for the engine, the saved-project format, undo and Euclid (see [Development](#development)) |
@@ -35,6 +35,7 @@ are not photos of the unit.)*
 5. [Controls reference](#controls-reference)
 6. [Editing steps](#editing-steps)
 7. [Track modes](#track-modes) (Chord, Multitrack, Stochastic, Matriceal)
+   - [Ratchets, locks, humanize, swing and CV modulation](#ratchets-locks-humanize-track-swing-and-cv-modulation)
 8. [Keyboard, Preview and Hold](#keyboard-preview-and-hold)
 9. [Arpeggiator](#arpeggiator)
 10. [LFO](#lfo)
@@ -68,8 +69,10 @@ are not photos of the unit.)*
   or a MIDI keyboard.
 - **Arpeggiator** (6 patterns, 6 rates, 1-4 octaves, length in steps) and **LFO** (6 shapes; targets a MIDI CC, velocity,
   gate length, arp speed or chord strum), per track.
-- **Song arranger:** up to 32 sections with per-section bars, track mutes and pattern page.
-- **20 named projects** with an on-screen pad keyboard for naming, and **delete**.
+- **Song arranger:** up to 32 sections with per-section bars, track mutes, pattern page, **transpose**, and **jump** (loop or reorder), and a song can **play once**.
+- **Per-step ratchets** (2-4 hits, flat, louder or softer) and **parameter locks** (a control change value per step), **humanize** (timing and velocity),
+  **swing per track**, and CV outputs that can carry a track's **LFO or step locks** instead of its pitch.
+- **20 named projects** with an on-screen pad keyboard for naming, and **delete** (a project may use two flash sectors).
 - **10 levels of undo and redo.**
 - Euclidean pattern generator, range fill, page copy/paste/duplicate, transpose (track or page), random.
 - Scale quantisation (12 scales, any root), swing, **internal / MIDI / jack (4 or 24 PPQN)** clock, configurable
@@ -80,9 +83,10 @@ are not photos of the unit.)*
 
 ## Install
 
-### The easy way: OXIDE Installer (Windows and Linux)
+### The easy way: OXIDE Installer (Windows, macOS and Linux)
 
-Download **OXIDE-Installer-windows.exe** (Windows) or **OXIDE-Installer-x86_64.AppImage** (Linux) from the
+Download **OXIDE-Installer-windows.exe** (Windows), **OXIDE-Installer-macos-arm64.zip** (Macs with an Apple chip) or
+**OXIDE-Installer-macos-intel.zip** (Intel Macs), or **OXIDE-Installer-x86_64.AppImage** (Linux) from the
 [latest release](https://github.com/eldontyrellcorp/oxi-one-oxide-firmware/releases/latest) and run it (on Linux, make it executable first:
 `chmod +x OXIDE-Installer-x86_64.AppImage`, or tick "Allow executing file as program" in the file's Properties; downloads lose that flag, and without it double-clicking does nothing. If it still doesn't open on a recent Ubuntu or Debian, run `sudo apt install libfuse2`). It finds the newest OXIDE release on GitHub (older ones are in the drop-down),
 downloads it, checks its checksum, and uploads it to your OXI ONE:
@@ -93,7 +97,9 @@ downloads it, checks its checksum, and uploads it to your OXI ONE:
 
 It uses the same update channel as the official updates (the SDK's bootloader protocol) and nothing else: it never
 touches the bootloader or your projects. **Use a file...** installs a `.syx`/`.bin` you built yourself. Windows may show a
-SmartScreen warning because the program is not code-signed; the source is in `installer/`.
+SmartScreen warning because the program is not code-signed (More info, then Run anyway); the source is in `installer/`.
+On a Mac, unzip it and right-click **OXIDE Installer** and choose Open the first time (the app is not signed or notarized, so a double-click is refused);
+if macOS still says it is damaged, run `xattr -dr com.apple.quarantine "OXIDE-Installer.app"` in Terminal. The macOS builds have not been tested on a real Mac yet.
 The AppImage runs on any 64-bit Linux distribution with glibc 2.35 or newer (Ubuntu 22.04+, Debian 12+, Fedora, Arch, ...);
 there is also a plain binary, `OXIDE-Installer-linux`, and older systems can run it from source (below).
 Without the window: `python3 installer/oxide_installer.py --cli` (installs the latest) or `--list`, `--check FILE`.
@@ -210,7 +216,8 @@ Your official projects are not touched by either firmware switch (see the flash 
 |---|---|
 | Pad tap | Add or remove that note on that step (the note is previewed, see [Preview](#keyboard-preview-and-hold)) |
 | Hold a pad, tap another pad **in the same row** | Range fill: every step between the two gets that note (on the page you are viewing). If the note is already on both ends, the whole run is cleared. Existing steps keep their settings |
-| Hold a pad, turn **Enc 1 / 3 / 4** | That step's velocity / gate length / probability |
+| Hold a pad, turn **Enc 1 / 2 / 3 / 4** | That step's velocity / **ratchet** / gate length / probability (Enc 2 scrolls the rows only when no step is held) |
+| Hold a pad, **Shift** + **Enc 1** | That step's **lock**: a control change value sent when the step plays (OFF, then 64, up and down in twos). Works on empty steps too |
 | **Enc 1 / 3 / 4** | New-note velocity / gate length / track direction (FWD, REV, PING, RAND) |
 | **Enc 2** (push = reset) | Scroll the pad rows one scale degree per click; hold **Mod** to jump an octave. The cell shows the note of the bottom pad |
 | **Shift + Up / Down** | Transpose the whole track +1 / -1 semitone |
@@ -349,6 +356,29 @@ click). **Random** re-rolls the selected matrix, **Init** resets all five. Trans
 
 ---
 
+## Ratchets, locks, humanize, track swing and CV modulation
+
+**Ratchet (per step).** Hold a step that has notes and turn **Enc 2** (RATCH): OFF, then 2, 3 or 4 hits in the step, evenly spaced, each in three flavours:
+flat (`2X`), getting louder (`2X+`) or softer (`2X-`). A chord retriggers as a whole. Each hit is as long as the step's gate would be if the step were
+that many times shorter (never longer than the gap). A ratchet follows the track's clock division, is cut by the next step like any note, and does
+nothing on a track with its Arp on (the arp already retriggers) or in Matrix mode. Steps with a ratchet show a dot on the second line of the overview.
+
+**Parameter lock (per step).** Hold a step (empty ones too), hold **Shift** and turn **Enc 1** (LOCK): the step now sends a MIDI control change
+when it plays, on the track's channel, with that value (OFF, 64 on the first click up, then 0-127 in twos; below 0 it goes back to OFF). The control change
+number is **LOCK CC** in Config (default 74, the filter on many synths) and is the same for the whole track, so one track carries one locked parameter.
+A lock is sent whether or not the step's notes pass their probability. Steps with a lock show a dot on the top line of the overview. Undo covers both.
+
+**Humanize (per track).** **HUMAN TIME** delays each step by a random 0 to 8 ticks (at 100 %), **HUMAN VEL** adds a random +/-30 to the velocity (at 100 %).
+Notes are only ever late, never early. Both are OFF by default, and then nothing random is drawn at all.
+
+**Track swing.** **TRK SWING** gives a track its own swing (50-75 %) instead of the global one on Shift + Enc 2. GLOBAL (the default) follows the global swing.
+
+**CV modulation.** **CV MODE** decides what a track's CV output carries: **PITCH** (the default), **LFO** (the track's LFO, 0 to +5 V, 0 V while the LFO is off), or
+**LOCK** (the last lock value that played, 0 to +5 V, so the CV follows the same value as the control change). Gate and MIDI notes are unchanged. Use it
+to modulate a modular filter from a sequence while a MIDI track plays the notes.
+
+---
+
 ## Keyboard, Preview and Hold
 
 - **Keyboard** turns the pads into a live keyboard on the selected track (its MIDI channel and CV). Each pad is a scale degree:
@@ -465,7 +495,9 @@ So with four pages per track you can lay out a verse/chorus structure by pattern
 |---|---|
 | **Enc 1** | Pick a row: the first is **SONG** on/off, then the sections, the last row adds a section |
 | **Enc 2** / push **Enc 1** on SONG | Song on/off. On a section: its page |
-| **Enc 3** | Bars of the section |
+| **Enc 3** | On SONG: LOOP or ONCE (play once, stop and rewind at the end). On a section: its bars |
+| **Shift + Enc 2** | The section's **transpose**, -12 to +12 semitones (shown in the title and after the name; drums in a Multitrack keep their notes) |
+| **Shift + Enc 3** | The section's **jump**: where it goes when it ends (NEXT, or a section number). A jump to itself holds the section until you change it |
 | **Enc 4** | Move the section up/down the list |
 | Push **Enc 1** on `+ ADD SECTION` | Append a copy of the last section |
 | **Copy** | Duplicate the section after itself |
@@ -530,6 +562,10 @@ track** come first, then the global rows.
 | | DENSITY, LOW NOTE, HIGH NOTE, WEIGHTS, MUTATE, VEL LOW/HIGH, GATE LOW/HIGH | Stoch tracks only |
 | | CLOCK DIV | 1/2 ... 1/32T (not in Matrix mode) |
 | | ARP LENGTH, ARP GATE | Not in Multi or Matrix mode |
+| | HUMAN TIME / HUMAN VEL | OFF, 5-100 % |
+| | TRK SWING | GLOBAL, or 50-75 % for this track |
+| | CV MODE | PITCH, LFO, LOCK |
+| | LOCK CC | 0-127 (not in Matrix mode) |
 | | LFO CC | 0-127 |
 | MIDI | T1-T8 CHANNEL | 1-16 per track (default: track n on channel n) |
 | ANALOG | GATE V OUT | 5V / 10V (10 V asks for confirmation) |
@@ -538,7 +574,7 @@ track** come first, then the global rows.
 | | MIDI CLOCK | OFF, INT, ALWAYS |
 | | MIDI START | ON, OFF |
 | | PAD LEDS, BUTTON LED, SCREEN | Brightness |
-| | FIRMWARE | `OXIDE1.1` |
+| | FIRMWARE | `OXIDE1.2` |
 
 ---
 
@@ -547,7 +583,7 @@ track** come first, then the global rows.
 | Output | Track n (1-8) |
 |---|---|
 | **MIDI** (USB and TRS) | Notes on channel n (changeable per track; per lane in Multi). LFO control changes on the same channel |
-| **CV n** | Pitch of the lowest held note, 1 V/oct, 0 V = C2 (-3 V to +5 V). **Pitch only**: no velocity CV |
+| **CV n** | By default the pitch of the lowest held note, 1 V/oct, 0 V = C2 (-3 V to +5 V). With **CV MODE** = LFO or LOCK the output carries the track's LFO or its last step lock instead, 0 to +5 V (no pitch). No velocity CV |
 | **Gate n** | High while a note is held (5 V, or 10 V if you switch it in Config). The CV settles about 0.4 ms before the gate rises |
 | **Clock OUT** | 4 pulses per quarter note by default (1, 2, 4, 8 or 24, see [Clock and sync](#clock-and-sync)); the ring is high while running |
 | **MIDI clock / start / stop** | On USB and TRS, as set by MIDI CLOCK and MIDI START |
@@ -564,11 +600,12 @@ OXIDE follows the SDK's rules ([AGENTS.md](https://github.com/OXI-Instruments/OX
 - It writes the **external flash only when you confirm a save or a delete**, never automatically or on a timer.
 - The SDK protects the first 8 KB of the external flash (the official settings and your unit's factory CV calibration) and limits how fast sectors
   can be erased; OXIDE also checks every erase and stops if one is refused.
-- **Where:** 160 KB at flash address **0x4C0000** (about 4.8 MB into the 8 MB chip): 20 slots of two 4 KB sectors. A save writes the older sector
-  of its slot, so a power cut mid-save keeps the previous copy. That spot was chosen from a **read-only map of one unit's flash**: the official firmware's
+- **Where:** 160 KB at flash address **0x4C0000** (about 4.8 MB into the 8 MB chip): 20 slots of two 4 KB sectors, and another 160 KB right after
+  it (to 0x510000) of spill sectors, one per copy, used only by a project that does not fit one sector. A save writes the older copy of its slot
+  (its spill sector first, then its main sector), so a power cut mid-save keeps the previous copy. That spot was chosen from a **read-only map of one unit's flash**: the official firmware's
   data is at the start (up to about 2.3 MB) and in a few sectors at the very end, with about 5 MB blank in between.
-  **Your unit may differ**, so the firmware only ever erases a sector that is **blank or already holds one of its own saves**; anything else is treated as
-  someone else's data, the slot shows as `(LOCKED)` and is refused.
+  **Your unit may differ**, so the firmware only ever erases a sector that is **blank or already holds one of its own saves** (this includes the spill sectors);
+  anything else is treated as someone else's data, the slot shows as `(LOCKED)` and is refused.
 - A save briefly pauses playback (about 20 ms).
 - The gate level is never switched to 10 V by loading a project; the Config menu asks first.
 - The debug build also logs a read-only map of the flash (`oxi_one_debug.py log`), one character per 64 KB.
@@ -579,7 +616,9 @@ Earlier builds saved at the very end of the flash; those saves are no longer lis
 
 ## Saved project format
 
-A project must fit **one 4 KB sector** (16-byte header + image; the worst case is about 4.06 KB). The header is `"OXSQ"` (kept from the earlier name so existing saves still load), a version, a save counter and a CRC-32 over the image.
+A project is a 16-byte header plus an image of up to about 5.2 KB. Versions up to 11 fit one 4 KB sector; **version 12** continues in the copy's
+**spill sector** (with its own 16-byte header, `"OXSP"`, tied to the save by its counter) when the image is longer than 4080 bytes; the checksum covers the whole
+image, so a copy whose spill sector is missing or damaged simply counts as unreadable and the other copy is used. The header is `"OXSQ"` (kept from the earlier name so existing saves still load), a version, a save counter and a CRC-32 over the image.
 The image is variable length so that a full 8-track project fits:
 
 | Version | Added |
@@ -593,6 +632,7 @@ The image is variable length so that a full 8-track project fits:
 | 9 | an octave for each NOTE-matrix cell |
 | 10 | arpeggiator and LFO; steps of Mono, Chord, Stoch and Matrix tracks keep **one note** (Poly and Multi keep four) |
 | 11 | clock division, lane MIDI channels, stochastic ranges, the song, sync options |
+| 12 | ratchet and lock per step; humanize, track swing, CV mode and lock CC per track; song transpose, jump and once; the spill sector |
 
 **All older versions still load** (missing settings take their defaults). Lane notes and matrices are only kept for tracks that are in
 that mode when you save; the extra notes of a non-Poly track are not kept. The format code is `src/persist.c`.
@@ -627,13 +667,14 @@ S="-fsanitize=address,undefined -g -Wall -Wextra -Isrc -I../sdk/bsp/include"
 gcc $S test/test_seq.c   src/seq.c src/euclid.c -o test/test_seq   && test/test_seq      # engine
 gcc $S test/test_fx.c    src/seq.c             -o test/test_fx    && test/test_fx       # arp and LFO
 gcc $S test/test_ext.c   src/seq.c             -o test/test_ext   && test/test_ext      # division, song, ranges, rec helper
+gcc $S test/test_perf.c  src/seq.c             -o test/test_perf  && test/test_perf     # ratchets, locks, humanize, swing, CV, song extras
 gcc $S test/test_undo.c  src/undo.c src/seq.c  -o test/test_undo  && test/test_undo
 gcc $S test/test_euclid.c src/euclid.c         -o test/test_euclid && test/test_euclid
 gcc $S test/test_persist.c test/stub_storage.c src/persist.c src/seq.c -o test/test_persist && test/test_persist
 ```
 
 `test_persist` runs against a RAM stand-in for the SDK's storage layer with the same protection and erase rules. It checks round-trips of every
-mode, compatibility with older versions (including a hand-built version 10 project), the worst-case size, foreign data being left alone, torn writes,
+mode, compatibility with older versions (including hand-built version 10 and 11 projects), the worst-case size, spilling into a second sector, foreign data being left alone, torn writes,
 refused erases, deleting, and that nothing is written outside the project area.
 
 ### Previewing the screens
@@ -666,14 +707,15 @@ unit's state and the last crash. Build with `-DOXIDE_DEBUG=OFF` to leave it out.
 
 ## Limits and not done yet
 
-- **Per-step chord types** (a different chord quality per step) are not built: every step of a Chord track shares the track's chord. The project format is
-  nearly full, so it needs the format re-planned first.
-- Per-step ratchets and Bluetooth MIDI are not implemented.
+- **Per-step chord types** (a different chord quality per step) are not built: every step of a Chord track shares the track's chord. (Since version 12
+  a project can use a second flash sector, so there is room for it now.)
+- Bluetooth MIDI is not implemented.
 - The song arranger is a **mute-scene and page** arranger: it does not hold separate patterns per section beyond the four pages of each track.
-- The LFO does not modulate CV; CV is pitch only.
+- A track's CV output carries its pitch, or (CV MODE) its LFO or step locks, never both.
+- A ratchet plays the step's notes together (a chord is not strummed again on the repeats); an arpeggiator ignores ratchets.
 - At most 4 notes per step, 8 tracks, 64 steps per track, 20 projects, 32 song sections.
 - Only the **OXI ONE MK1** is supported.
-- OXIDE 1.1 has been tested on one unit; the arranger, Rec, division and sync settings are newer than the rest and have had the least hardware testing.
+- OXIDE has been tested on one unit; the newest features (ratchets, locks, humanize, CV modulation, the song's transpose, jump and once, and the two-sector project format) have had the least hardware testing.
 
 ---
 

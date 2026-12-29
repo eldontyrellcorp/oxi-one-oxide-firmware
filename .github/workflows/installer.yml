@@ -24,6 +24,12 @@ jobs:
           - os: ubuntu-22.04
             asset: OXIDE-Installer-linux
             dist: dist/OXIDE-Installer
+          - os: macos-latest
+            asset: OXIDE-Installer-macos-arm64.zip
+            dist: dist/OXIDE-Installer.app
+          - os: macos-15-intel
+            asset: OXIDE-Installer-macos-intel.zip
+            dist: dist/OXIDE-Installer.app
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -39,10 +45,18 @@ jobs:
           python test_core.py fw.syx fw.syx
       - name: Build
         working-directory: installer
-        run: pyinstaller --onefile --windowed --name OXIDE-Installer --hidden-import rtmidi oxide_installer.py
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then MODE="--onedir"; else MODE="--onefile"; fi
+          pyinstaller $MODE --windowed --name OXIDE-Installer --hidden-import rtmidi oxide_installer.py
       - name: Name the file
         shell: bash
-        run: cp "installer/${{ matrix.dist }}" "${{ matrix.asset }}"
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            ditto -c -k --keepParent "installer/${{ matrix.dist }}" "${{ matrix.asset }}"
+          else
+            cp "installer/${{ matrix.dist }}" "${{ matrix.asset }}"
+          fi
       - name: Make the AppImage
         if: runner.os == 'Linux'
         run: installer/build_appimage.sh

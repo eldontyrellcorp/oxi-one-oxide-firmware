@@ -141,8 +141,11 @@ typedef struct {
 #define SEQ_SONG_MAX    32
 #define SEQ_SONG_ALL    4
 #define SEQ_BAR_TICKS   (4 * 4 * SEQ_STEP_TICKS)
-typedef struct { uint8_t mutes, bars, page; } seq_song_entry_t;
-typedef struct { uint8_t on, len; seq_song_entry_t e[SEQ_SONG_MAX]; } seq_song_t;
+/* transpose: semitones added to the section's pitched notes (-12..12; not to a Multitrack's drums).
+ * jump: 0 = go on to the next section, n = go to section n (1-based) when this one ends. */
+typedef struct { uint8_t mutes, bars, page; int8_t transpose; uint8_t jump; } seq_song_entry_t;
+/* once: after the last section the song stops the transport instead of looping. */
+typedef struct { uint8_t on, len; seq_song_entry_t e[SEQ_SONG_MAX]; uint8_t once; } seq_song_t;
 
 /* Sync options the project carries (the engine doesn't use them; main does). */
 #define SEQ_CLK_OUTS    5           /* jack clock out: 1, 2, 4, 8 or 24 pulses per quarter note */
@@ -157,7 +160,13 @@ typedef struct {
     uint8_t vel;                /* 1-127 */
     uint8_t gate;               /* length in ticks, 1-SEQ_GATE_MAX */
     uint8_t prob;               /* chance to play, 0-100 % */
+    uint8_t rat;                /* ratchet: bits 0-1 = hits - 1 (1-4 hits in the step), bits 2-3 = velocity ramp */
+    uint8_t lock;               /* parameter lock: a control change value 0-127 sent when the step plays, SEQ_LOCK_NONE = none */
 } seq_step_t;
+#define SEQ_LOCK_NONE       0xFF
+#define SEQ_RAT_HITS(st)    (1 + ((st)->rat & 3))
+#define SEQ_RAT_RAMP(st)    (((st)->rat >> 2) & 3)         /* 0 flat, 1 louder, 2 softer */
+#define SEQ_RAT_MAKE(hits, ramp)  ((uint8_t)((((hits) - 1) & 3) | (((ramp) & 3) << 2)))
 
 /* What copy, paste and undo move around. */
 #define SEQ_PAGE_STEPS 16
@@ -196,6 +205,15 @@ typedef struct {
     uint8_t div;                    /* clock division, 0 .. SEQ_DIVS-1 */
     uint8_t lane_chan[SEQ_LANES];   /* MULTI: MIDI channel of each lane, 1-16, 0 = the track's own */
     bool restart;                   /* the song asks this track to begin its page again */
+    uint8_t hum_time;               /* humanize: 0-100 % random delay (up to 8 ticks) of each step */
+    uint8_t hum_vel;                /* humanize: 0-100 % random velocity (up to +/-30) */
+    uint8_t swing;                  /* this track's own swing 50-75, 0 = the global swing */
+    uint8_t cv_mode;                /* CV output: SEQ_CV_PITCH, SEQ_CV_LFO or SEQ_CV_LOCK */
+    uint8_t lock_cc;                /* the control change number the steps' locks send */
+    int16_t lock_val;               /* the last lock value played, -1 = none yet */
+    uint8_t rat_left, rat_cnt, rat_sub;     /* ratchet in progress: hits still to play, ticks to the next, ticks between hits */
+    uint8_t rat_n, rat_k, rat_ramp, rat_vel, rat_gate;
+    uint8_t rat_note[SEQ_POLY];
     seq_arp_t arp;
     seq_lfo_t lfo;
     /* arpeggiator state */
@@ -232,6 +250,7 @@ typedef struct {
     seq_song_t song;
     int8_t song_pos;            /* the section playing, -1 before the first */
     uint8_t song_left;          /* bars of it still to come */
+    bool song_end;              /* a song set to play once has reached its end: the caller stops the transport */
     seq_opts_t opts;
 } seq_t;
 
@@ -252,6 +271,13 @@ int seq_mx_period(int speed);                       /* ticks between steps */
 int seq_mx_index(const seq_t *s, int t, int which); /* the cell a matrix is on now */
 int seq_mx_root_note(const seq_t *s, int t);        /* degree 0 of the NOTE matrix */
 void seq_mx_randomize(seq_t *s, int t, int which);
+
+/* CV output modes of a track: its pitch (the default), its LFO, or the steps' lock values. The last two
+ * are 0-1000 (permille of the range 0 to +5 V) from seq_cv_mod(). */
+enum { SEQ_CV_PITCH, SEQ_CV_LFO, SEQ_CV_LOCK, SEQ_CV_MODES };
+int seq_cv_mod(const seq_t *s, int t);
+const char *seq_cv_mode_name(int mode);
+const char *seq_ratchet_name(const seq_step_t *st, char out[8]);
 
 /* Clock division and song helpers. */
 int seq_div_period(int div);                        /* ticks per step */

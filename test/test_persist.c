@@ -14,6 +14,24 @@ uint32_t stub_sector(int slot, int which);
 static void on(void *c, int t, uint8_t n, uint8_t v) { (void)c; (void)t; (void)n; (void)v; }
 static void off(void *c, int t, uint8_t n) { (void)c; (void)t; (void)n; }
 
+/* A pattern as versions 3-11 stored it: 64 steps of 7 bytes (4 notes, vel, gate, prob), then length, dir, def_vel, def_gate. */
+#define PAT3 (SEQ_MAX_STEPS * 7 + 4)
+static void put_pat3(uint8_t *d, const seq_pattern_t *p)
+{
+    for (int i = 0; i < SEQ_MAX_STEPS; i++) {
+        memcpy(d + i * 7, p->steps[i].note, SEQ_POLY);
+        d[i * 7 + 4] = p->steps[i].vel;
+        d[i * 7 + 5] = p->steps[i].gate;
+        d[i * 7 + 6] = p->steps[i].prob;
+    }
+    d += SEQ_MAX_STEPS * 7;
+    d[0] = p->length; d[1] = p->dir; d[2] = p->def_vel; d[3] = p->def_gate;
+}
+
+typedef struct { uint32_t magic, counter, pad[2]; } spill_hdr_t;
+extern void storage_read(uint32_t a, void *b, size_t n);
+static uint32_t stub_spill(int slot, int which) { return stub_sector(slot, which) + PROJECT_COUNT * 2u * 4096u; }
+
 static persist_settings_t S(int bpm) { persist_settings_t s = {(uint16_t)bpm, 60, 3, 7, 4, 2, 1, 70, 3, 9, {9, 8, 7, 6, 5, 4, 3, 2}}; return s; }
 
 int main(void)
@@ -129,15 +147,15 @@ int main(void)
 
     /* The old save format (version 3, unnamed) is still readable if one is found in a slot. */
     {
-        enum { P3 = sizeof(persist_settings_t) + SEQ_TRACKS * sizeof(seq_pattern_t) + SEQ_TRACKS };
+        enum { P3 = sizeof(persist_settings_t) + SEQ_TRACKS * PAT3 + SEQ_TRACKS };
         uint8_t blob[16 + P3];
         persist_settings_t ls = S(77);
         memcpy(blob + 16, &ls, sizeof(ls));
         seq_t old;
         seq_init(&old, (seq_io_t){on, off, 0, 0});
         seq_step_toggle(&old.track[0].pat, 1, 55);
-        for (int t = 0; t < SEQ_TRACKS; t++) memcpy(blob + 16 + sizeof(ls) + t * sizeof(seq_pattern_t), &old.track[t].pat, sizeof(seq_pattern_t));
-        memset(blob + 16 + sizeof(ls) + SEQ_TRACKS * sizeof(seq_pattern_t), 0, SEQ_TRACKS);
+        for (int t = 0; t < SEQ_TRACKS; t++) put_pat3(blob + 16 + sizeof(ls) + t * PAT3, &old.track[t].pat);
+        memset(blob + 16 + sizeof(ls) + SEQ_TRACKS * PAT3, 0, SEQ_TRACKS);
         uint32_t h[4] = {0x5153584Fu, 3u, 2u, persist_crc32(blob + 16, P3)};
         memcpy(blob, h, sizeof(h));
         stub_raw(stub_sector(19, 0), blob, sizeof(blob));
@@ -180,14 +198,14 @@ int main(void)
     {
         enum { M8 = SEQ_TRACKS + 4 * SEQ_TRACKS + SEQ_TRACKS * SEQ_LANES + 5 * SEQ_TRACKS };   /* fixed part, with lanes only on MULTI tracks below */
         enum { FIXED = SEQ_TRACKS + 4 * SEQ_TRACKS + 5 * SEQ_TRACKS };
-        enum { PAY = sizeof(persist_settings_t) + SEQ_TRACKS * sizeof(seq_pattern_t) + SEQ_TRACKS + PROJECT_NAME_LEN + 1 };
+        enum { PAY = sizeof(persist_settings_t) + SEQ_TRACKS * PAT3 + SEQ_TRACKS + PROJECT_NAME_LEN + 1 };
         enum { P8 = PAY + FIXED + 36 };
         (void)sizeof(char[M8 > 0]);
         static uint8_t blob[16 + P8];
         memset(blob, 0, sizeof(blob));
         persist_settings_t ls = S(33);
         memcpy(blob + 16, &ls, sizeof(ls));
-        uint8_t *name_at = blob + 16 + sizeof(ls) + SEQ_TRACKS * sizeof(seq_pattern_t) + SEQ_TRACKS;
+        uint8_t *name_at = blob + 16 + sizeof(ls) + SEQ_TRACKS * PAT3 + SEQ_TRACKS;
         memcpy(name_at, "EIGHT", 5);
         uint8_t *modes = blob + 16 + PAY;
         modes[1] = SEQ_MODE_MATRIX;                             /* track 1 only */
@@ -208,12 +226,12 @@ int main(void)
     /* Version 7 (stochastic, before matrices): modes and stochastic settings kept, matrices get defaults. */
     {
         enum { M7 = SEQ_TRACKS + 4 * SEQ_TRACKS + SEQ_TRACKS * SEQ_LANES + 5 * SEQ_TRACKS };
-        enum { P7 = sizeof(persist_settings_t) + SEQ_TRACKS * sizeof(seq_pattern_t) + SEQ_TRACKS + PROJECT_NAME_LEN + 1 + M7 };
+        enum { P7 = sizeof(persist_settings_t) + SEQ_TRACKS * PAT3 + SEQ_TRACKS + PROJECT_NAME_LEN + 1 + M7 };
         static uint8_t blob[16 + P7];
         memset(blob, 0, sizeof(blob));
         persist_settings_t ls = S(44);
         memcpy(blob + 16, &ls, sizeof(ls));
-        uint8_t *name_at = blob + 16 + sizeof(ls) + SEQ_TRACKS * sizeof(seq_pattern_t) + SEQ_TRACKS;
+        uint8_t *name_at = blob + 16 + sizeof(ls) + SEQ_TRACKS * PAT3 + SEQ_TRACKS;
         memcpy(name_at, "SEVEN", 5);
         uint8_t *modes = name_at + PROJECT_NAME_LEN + 1;
         modes[3] = SEQ_MODE_STOCH;
@@ -232,7 +250,7 @@ int main(void)
 
     /* Version 5 (track modes and chords, before multitrack lanes) keeps its modes; lanes get the defaults. */
     {
-        enum { P5 = sizeof(persist_settings_t) + SEQ_TRACKS * sizeof(seq_pattern_t) + SEQ_TRACKS + PROJECT_NAME_LEN + 1 + SEQ_TRACKS + 4 * SEQ_TRACKS };
+        enum { P5 = sizeof(persist_settings_t) + SEQ_TRACKS * PAT3 + SEQ_TRACKS + PROJECT_NAME_LEN + 1 + SEQ_TRACKS + 4 * SEQ_TRACKS };
         static uint8_t blob[16 + P5];
         memset(blob, 0, sizeof(blob));
         persist_settings_t ls = S(55);
@@ -253,7 +271,7 @@ int main(void)
 
     /* Version 4 (named, before track modes) reads back as poly too. */
     {
-        enum { P4 = sizeof(persist_settings_t) + SEQ_TRACKS * sizeof(seq_pattern_t) + SEQ_TRACKS + PROJECT_NAME_LEN + 1 };
+        enum { P4 = sizeof(persist_settings_t) + SEQ_TRACKS * PAT3 + SEQ_TRACKS + PROJECT_NAME_LEN + 1 };
         uint8_t blob[16 + P4];
         memset(blob, 0, sizeof(blob));
         persist_settings_t ls = S(66);
@@ -261,7 +279,7 @@ int main(void)
         seq_t old;
         seq_init(&old, (seq_io_t){on, off, 0, 0});
         seq_step_toggle(&old.track[1].pat, 2, 50);
-        for (int t = 0; t < SEQ_TRACKS; t++) memcpy(blob + 16 + sizeof(ls) + t * sizeof(seq_pattern_t), &old.track[t].pat, sizeof(seq_pattern_t));
+        for (int t = 0; t < SEQ_TRACKS; t++) put_pat3(blob + 16 + sizeof(ls) + t * PAT3, &old.track[t].pat);
         memcpy(blob + 16 + P4 - PROJECT_NAME_LEN - 1, "OLDNAMED", 8);
         uint32_t h[4] = {0x5153584Fu, 4u, 3u, persist_crc32(blob + 16, P4)};
         memcpy(blob, h, sizeof(h));
@@ -458,9 +476,164 @@ int main(void)
     assert(persist_save(9, "x", &a, &set) == PERSIST_ERASE_REFUSED && stub_writes == w);
     stub_refuse_erase = false;
 
-    /* Everything stayed inside the project area: 160 KB at 0x4C0000, nowhere else (the official
-     * firmware's data is below 0x240000 and in a few sectors near the end of the 8 MB). */
-    assert(stub_lowest_touched >= 0x4C0000u && stub_highest_touched <= 0x4C0000u + 40 * 4096);
+    /* Version 12: ratchets, locks, humanize, swing, CV mode, song extras; a big project spills into a second sector. */
+    {
+        seq_t big, y;
+        seq_init(&big, (seq_io_t){on, off, 0, 0});
+        for (int t = 0; t < SEQ_TRACKS; t++) {
+            big.track[t].mode = SEQ_MODE_POLY;
+            for (int i = 0; i < SEQ_MAX_STEPS; i++) {
+                for (int n = 0; n < SEQ_POLY; n++) seq_step_toggle(&big.track[t].pat, i, (uint8_t)(40 + n + t));
+                big.track[t].pat.steps[i].rat = SEQ_RAT_MAKE(1 + (i + t) % 4, (i + t) % 3);
+                big.track[t].pat.steps[i].lock = (i + t) % 5 == 0 ? SEQ_LOCK_NONE : (uint8_t)((i * 2 + t) & 127);
+            }
+            big.track[t].pat.length = 64;
+            big.track[t].hum_time = (uint8_t)(10 * t);
+            big.track[t].hum_vel = (uint8_t)(100 - 10 * t);
+            big.track[t].swing = t % 2 ? (uint8_t)(50 + t) : 0;
+            big.track[t].cv_mode = (uint8_t)(t % SEQ_CV_MODES);
+            big.track[t].lock_cc = (uint8_t)(20 + t);
+        }
+        big.song.on = 1; big.song.len = 3; big.song.once = 1;
+        big.song.e[0] = (seq_song_entry_t){1, 4, 0, -7, 0};
+        big.song.e[1] = (seq_song_entry_t){2, 8, SEQ_SONG_ALL, 12, 3};
+        big.song.e[2] = (seq_song_entry_t){4, 1, 2, 0, 1};
+        unsigned e0 = stub_erases;
+        assert(persist_save(10, "Spills", &big, &set) == PERSIST_OK);
+        assert(stub_erases == e0 + 1);                                   /* the first sector (the spill sector was blank: not erased) */
+        spill_hdr_t sh;
+        int used = -1;
+        for (int k = 0; k < 2; k++) {
+            storage_read(stub_sector(10, k), &sh, 8);
+            if (sh.magic == 0x5153584Fu) used = k;
+        }
+        assert(used >= 0);
+        storage_read(stub_spill(10, used), &sh, sizeof(sh));
+        assert(sh.magic == 0x5053584Fu);
+        assert(persist_load(10, &y, &got, name) == PERSIST_OK && !strcmp(name, "Spills"));
+        for (int t = 0; t < SEQ_TRACKS; t++) {
+            assert(memcmp(&y.track[t].pat, &big.track[t].pat, sizeof(seq_pattern_t)) == 0);
+            assert(y.track[t].hum_time == big.track[t].hum_time && y.track[t].hum_vel == big.track[t].hum_vel);
+            assert(y.track[t].swing == big.track[t].swing && y.track[t].cv_mode == big.track[t].cv_mode);
+            assert(y.track[t].lock_cc == big.track[t].lock_cc && y.track[t].lock_val == -1);
+        }
+        assert(y.song.once == 1 && y.song.len == 3 && y.song.e[0].transpose == -7 && y.song.e[1].transpose == 12 &&
+               y.song.e[1].jump == 3 && y.song.e[2].jump == 1 && y.song.e[2].page == 2 && y.song.e[1].bars == 8);
+        persist_list(info);
+        assert(info[10].state == SLOT_USED && !strcmp(info[10].name, "Spills"));
+
+        /* A second save goes to the other copy, with its own spill sector; the first stays valid until then. */
+        big.track[0].pat.steps[0].lock = 5;
+        assert(persist_save(10, "Spills 2", &big, &set) == PERSIST_OK);
+        assert(persist_load(10, &y, &got, name) == PERSIST_OK && !strcmp(name, "Spills 2") && y.track[0].pat.steps[0].lock == 5);
+        /* The newest copy's spill sector rots: the load falls back to the older copy, whole. */
+        int newest = -1;
+        uint32_t best = 0;
+        for (int k = 0; k < 2; k++) {
+            uint32_t hh[4];
+            storage_read(stub_sector(10, k), hh, sizeof(hh));
+            if (hh[2] > best) { best = hh[2]; newest = k; }
+        }
+        stub_corrupt(stub_spill(10, newest) + 200);
+        assert(persist_load(10, &y, &got, name) == PERSIST_OK && !strcmp(name, "Spills"));
+        assert(y.track[0].pat.steps[0].lock != 5);
+
+        /* An erase the SDK refuses stops the save before anything is touched in the newest copy. */
+        stub_refuse_erase = true;
+        assert(persist_save(10, "No", &big, &set) == PERSIST_ERASE_REFUSED);
+        stub_refuse_erase = false;
+        assert(persist_load(10, &y, &got, name) == PERSIST_OK && !strcmp(name, "Spills"));
+
+        /* A small project needs no spill sector: one erase, and the spill sector stays blank. */
+        seq_t small;
+        seq_init(&small, (seq_io_t){on, off, 0, 0});
+        e0 = stub_erases;
+        assert(persist_save(11, "Tiny", &small, &set) == PERSIST_OK && stub_erases == e0 + 1);
+        uint8_t blank[16], ff[16];
+        memset(ff, 0xFF, sizeof(ff));
+        for (int k = 0; k < 2; k++) { storage_read(stub_spill(11, k), blank, 16); assert(!memcmp(blank, ff, 16)); }
+        assert(persist_load(11, &y, &got, name) == PERSIST_OK && y.track[3].pat.steps[9].lock == SEQ_LOCK_NONE && y.track[3].lock_cc == 74);
+
+        /* Deleting a project takes its spill sectors too (and only those). */
+        assert(persist_save(10, "Spills 3", &big, &set) == PERSIST_OK);
+        e0 = stub_erases;
+        assert(persist_delete(10) == PERSIST_OK && stub_erases >= e0 + 3);
+        for (int k = 0; k < 2; k++) {
+            storage_read(stub_spill(10, k), blank, 16);
+            assert(!memcmp(blank, ff, 16));
+            storage_read(stub_sector(10, k), blank, 16);
+            assert(!memcmp(blank, ff, 16));
+        }
+        persist_list(info);
+        assert(info[10].state == SLOT_EMPTY && info[11].state == SLOT_USED);
+
+        /* Foreign data in a spill sector locks the slot just like in the first one: nothing written or erased. */
+        uint8_t other[16] = "NOT-OUR-DATA!!!";
+        stub_raw(stub_spill(9, 1) + 100, other, sizeof(other));
+        e0 = stub_erases; w = stub_writes;
+        assert(persist_save(9, "x", &big, &set) == PERSIST_LOCKED && persist_delete(9) == PERSIST_LOCKED);
+        assert(stub_erases == e0 && stub_writes == w);
+        stub_raw(stub_spill(2, 0), other, sizeof(other));
+        persist_list(info);
+        assert(info[2].state == SLOT_LOCKED);
+
+        /* A version-11 project (the same image without the version-12 part) still loads, with the new settings at their defaults. */
+        seq_t v;
+        seq_init(&v, (seq_io_t){on, off, 0, 0});
+        seq_step_toggle(&v.track[2].pat, 5, 66);
+        v.track[2].div = 2;
+        v.song.on = 1; v.song.len = 1; v.song.e[0].bars = 3; v.song.e[0].mutes = 4;
+        assert(persist_save(16, "V11", &v, &set) == PERSIST_OK);
+        {
+            static uint8_t sec[4096];
+            int k = 0;
+            uint32_t hh[4];
+            storage_read(stub_sector(16, 0), hh, sizeof(hh));
+            if (hh[0] != 0x5153584Fu) k = 1;
+            storage_read(stub_sector(16, k), sec, sizeof(sec));
+            memcpy(hh, sec, sizeof(hh));
+            assert(hh[1] == 12u);
+            unsigned image_len = 0;
+            for (unsigned n = 4095; n > 16; n--) if (sec[n] != 0xFF) { image_len = n + 1 - 16; break; }
+            (void)image_len;
+            /* the image of a version-12 save is [v11 image][X block]: cut the X block off and rewrite the header */
+            unsigned x_len = SEQ_TRACKS * SEQ_MAX_STEPS * 2 + SEQ_TRACKS * 5 + SEQ_SONG_MAX * 2 + 1;
+            static uint8_t full12[4096];
+            memcpy(full12, sec + 16, 4080);
+            /* the X block ends the image, which ends where the 0xFF fill begins; the last X byte (song once) is 0, not 0xFF */
+            unsigned len12 = 0;
+            for (unsigned n = 4079; n > 0; n--) if (full12[n] != 0xFF) { len12 = n + 1; break; }
+            /* the final bytes of a small image can legitimately be 0xFF (lock NONE), so find the length from the modes instead */
+            (void)len12;
+            unsigned len11 = 0;
+            {
+                /* version 11 length = fixed part + per track records + ext; compute from the mode bytes (all MONO here: 4-byte steps) */
+                unsigned fixed10 = sizeof(persist_settings_t) + SEQ_TRACKS + PROJECT_NAME_LEN + 1 + SEQ_TRACKS + 4 * SEQ_TRACKS + 5 * SEQ_TRACKS + 5 * SEQ_TRACKS + 6 * SEQ_TRACKS;
+                unsigned tracks = SEQ_TRACKS * (4 + SEQ_MAX_STEPS * 4);
+                unsigned ext = SEQ_TRACKS + SEQ_TRACKS * SEQ_LANES + SEQ_TRACKS * 4 + 2 + SEQ_SONG_MAX * 2 + 3;
+                len11 = fixed10 + tracks + ext;
+            }
+            (void)x_len;
+            hh[1] = 11u;
+            hh[3] = persist_crc32(full12, len11);
+            static uint8_t out[4096];
+            memset(out, 0xFF, sizeof(out));
+            memcpy(out, hh, sizeof(hh));
+            memcpy(out + 16, full12, len11);
+            stub_raw(stub_sector(17, 0), out, 16 + len11);
+        }
+        persist_list(info);
+        assert(info[17].state == SLOT_USED && !strcmp(info[17].name, "V11"));
+        assert(persist_load(17, &y, &got, name) == PERSIST_OK);
+        assert(seq_step_find(&y.track[2].pat.steps[5], 66) >= 0 && y.track[2].div == 2 && y.song.on && y.song.e[0].bars == 3 && y.song.e[0].mutes == 4);
+        assert(y.track[2].pat.steps[5].rat == 0 && y.track[2].pat.steps[5].lock == SEQ_LOCK_NONE);
+        assert(y.track[2].hum_time == 0 && y.track[2].swing == 0 && y.track[2].cv_mode == SEQ_CV_PITCH && y.track[2].lock_cc == 74);
+        assert(y.song.e[0].transpose == 0 && y.song.e[0].jump == 0 && y.song.once == 0);
+    }
+
+    /* Everything stayed inside the project area: 160 KB at 0x4C0000 and the same again for spill sectors, nowhere else
+     * (the official firmware's data is below 0x240000 and in a few sectors near the end of the 8 MB). */
+    assert(stub_lowest_touched >= 0x4C0000u && stub_highest_touched <= 0x4C0000u + 80 * 4096);
     puts("persist tests passed");
     return 0;
 }

@@ -4,7 +4,8 @@
  * Only called when the user confirms a save or a load. 160 KB at
  * PROJECT_AREA_BASE are 20 slots of two 4 KB sectors; a save erases and
  * writes the older sector of its slot, so the newest good copy survives a
- * power cut mid-save.
+ * power cut mid-save. A project that needs more than one sector continues in
+ * that copy's spill sector (another 160 KB after the first area).
  *
  * Safety: a sector is only ever erased if it is blank (all 0xFF) or already
  * holds one of our saves. Anything else is foreign data (the official
@@ -28,6 +29,8 @@
  */
 #define PROJECT_AREA_BASE   0x4C0000u
 #define PROJECT_AREA_SIZE   (PROJECT_COUNT * 2u * 4096u)
+/* Right after it: one spill sector per copy, where a version-12 project continues if it outgrows its first sector. */
+#define PROJECT_SPILL_SIZE  (PROJECT_COUNT * 2u * 4096u)
 #define PROJECT_NAME_LEN    12
 
 typedef struct {

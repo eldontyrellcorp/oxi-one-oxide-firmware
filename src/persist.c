@@ -14,16 +14,26 @@
 #define VERSION_MX      8u              /* + matriceal matrices */
 #define VERSION_OCT     9u              /* + an octave for each NOTE-matrix cell */
 #define VERSION_FX      10u             /* + arpeggiator and LFO; steps of Mono/Chord/Stoch/Matrix tracks keep one note */
-#define VERSION         11u             /* + clock division, lane channels, stochastic ranges, song, sync options */
+#define VERSION_DIV     11u             /* + clock division, lane channels, stochastic ranges, song, sync options */
+#define VERSION         12u             /* + ratchets, parameter locks, humanize, track swing, CV modes, song transpose/jump/once;
+                                           a project may now spill into a second sector */
 #define SECTOR          4096u
+#define SPILL_MAGIC     0x5053584Fu     /* "OXSP": the second sector of a version-12 project that outgrew the first */
 
 typedef struct __attribute__((packed)) {
     uint32_t magic, version, counter, crc;      /* crc covers the payload */
 } header_t;
 
+/* The step and pattern as versions 3-11 stored them: the raw structs are read from flash by the old loaders. */
+typedef struct __attribute__((packed)) { uint8_t note[SEQ_POLY], vel, gate, prob; } step_v3_t;
+typedef struct __attribute__((packed)) {
+    step_v3_t steps[SEQ_MAX_STEPS];
+    uint8_t length, dir, def_vel, def_gate;
+} pattern_v3_t;
+
 typedef struct __attribute__((packed)) {
     persist_settings_t set;
-    seq_pattern_t pat[SEQ_TRACKS];
+    pattern_v3_t pat[SEQ_TRACKS];
     uint8_t muted[SEQ_TRACKS];
 } payload3_t;
 
@@ -46,6 +56,8 @@ typedef struct __attribute__((packed)) {
     uint8_t stoch2[SEQ_TRACKS][4];              /* svel_lo, svel_hi, sgate_lo, sgate_hi */
     seq_song_t song;
     seq_opts_t opts;
+    uint8_t step_x[SEQ_TRACKS][SEQ_MAX_STEPS][2];   /* version 12 on: each step's ratchet and lock */
+    uint8_t trk_x[SEQ_TRACKS][5];                   /* hum_time, hum_vel, swing, cv_mode, lock_cc */
 } modes_t;
 
 static void default_fx(modes_t *m)
@@ -59,6 +71,14 @@ static void default_fx(modes_t *m)
     }
     seq_song_default(&m->song);
     m->opts = (seq_opts_t){2, 1, 1};
+    for (int t = 0; t < SEQ_TRACKS; t++) {
+        for (int i = 0; i < SEQ_MAX_STEPS; i++) {
+            m->step_x[t][i][0] = 0;
+            m->step_x[t][i][1] = SEQ_LOCK_NONE;
+        }
+        memset(m->trk_x[t], 0, sizeof(m->trk_x[t]));
+        m->trk_x[t][4] = 74;
+    }
 }
 
 #define MODES_V6_SIZE offsetof(modes_t, stoch)
@@ -124,9 +144,19 @@ typedef struct __attribute__((packed)) {
 /* Version 11 adds, after the tracks: div[8], lane_chan[8][8], stoch2[8][4], the song (on, len, 32 x 2 bytes), 3 sync options. */
 #define EXT_SIZE      (SEQ_TRACKS + SEQ_TRACKS * SEQ_LANES + SEQ_TRACKS * 4 + 2 + SEQ_SONG_MAX * 2 + 3)
 #define MAX_IMAGE11   (MAX_IMAGE10 + EXT_SIZE)
-#define MAX_IMAGE     (MAX_IMAGE11 > MAX_IMAGE9 ? MAX_IMAGE11 : MAX_IMAGE9)
+/* Version 12 adds: per step ratchet and lock (2 bytes x 64 x 8), per track 5 bytes, per song section transpose and jump, song once. */
+#define X_SIZE        (SEQ_TRACKS * SEQ_MAX_STEPS * 2 + SEQ_TRACKS * 5 + SEQ_SONG_MAX * 2 + 1)
+#define MAX_IMAGE12   (MAX_IMAGE11 + X_SIZE)
+#define MAX_IMAGE     (MAX_IMAGE12 > MAX_IMAGE9 ? MAX_IMAGE12 : MAX_IMAGE9)
+#define PRIM_CAP      (SECTOR - (unsigned)sizeof(header_t))       /* image bytes that fit after the header */
 
-_Static_assert(sizeof(header_t) + MAX_IMAGE <= SECTOR, "a project must fit one sector");
+typedef struct __attribute__((packed)) { uint32_t magic, counter, pad[2]; } spill_header_t;
+
+/* Versions up to 11 fit one sector; version 12 may use a second one (the spill sector) for the rest. */
+_Static_assert(sizeof(header_t) + MAX_IMAGE11 <= SECTOR, "a version 11 project must fit one sector");
+_Static_assert(sizeof(header_t) + MAX_IMAGE9 <= SECTOR, "a version 9 project must fit one sector");
+_Static_assert(MAX_IMAGE12 <= PRIM_CAP + SECTOR - sizeof(spill_header_t), "a project must fit two sectors");
+_Static_assert(sizeof(spill_header_t) == 16, "spill header size");
 _Static_assert(TRACK10_MAX >= 4 + SEQ_MAX_STEPS * 4 + MX_PACKED, "a matrix track record must fit too");
 
 static bool full_notes(int mode) { return mode == SEQ_MODE_POLY || mode == SEQ_MODE_MULTI; }
@@ -146,6 +176,9 @@ static unsigned extras_len(const uint8_t mode[SEQ_TRACKS], unsigned version)
     }
     return n;
 }
+
+static void pat_to_blob(blob_t *b, int t, const seq_pattern_t *p);
+static void pat_from_blob(seq_pattern_t *p, const blob_t *b, int t);
 
 /* Matrices, normalised the way they come back from the flash. */
 static void normalise(blob_t *b)
@@ -205,6 +238,22 @@ static void normalise(blob_t *b)
     for (int i = 0; i < SEQ_SONG_MAX; i++) {
         g->e[i].bars = g->e[i].bars < 1 ? 1 : g->e[i].bars > 32 ? 32 : g->e[i].bars;
         g->e[i].page = g->e[i].page > SEQ_SONG_ALL ? SEQ_SONG_ALL : g->e[i].page;
+        g->e[i].transpose = g->e[i].transpose < -12 ? -12 : g->e[i].transpose > 12 ? 12 : g->e[i].transpose;
+        g->e[i].jump = g->e[i].jump > g->len ? 0 : g->e[i].jump;
+    }
+    g->once = g->once ? 1 : 0;
+    for (int t = 0; t < SEQ_TRACKS; t++) {
+        for (int i = 0; i < SEQ_MAX_STEPS; i++) {
+            uint8_t *x = b->m.step_x[t][i];
+            x[0] &= 0x0F;
+            x[1] = x[1] > 127 ? SEQ_LOCK_NONE : x[1];
+        }
+        uint8_t *k = b->m.trk_x[t];
+        k[0] = k[0] > 100 ? 100 : k[0];
+        k[1] = k[1] > 100 ? 100 : k[1];
+        k[2] = (k[2] >= 50 && k[2] <= 75) ? k[2] : 0;
+        k[3] = k[3] < SEQ_CV_MODES ? k[3] : 0;
+        k[4] &= 0x7F;
     }
     b->m.opts.clk_out = b->m.opts.clk_out < SEQ_CLK_OUTS ? b->m.opts.clk_out : 2;
     b->m.opts.midi_clock = b->m.opts.midi_clock > 2 ? 1 : b->m.opts.midi_clock;
@@ -282,14 +331,14 @@ static unsigned pack_image(const blob_t *b, uint8_t *out)
     }
     memcpy(out + n, b->m.lfo, sizeof(b->m.lfo)); n += sizeof(b->m.lfo);
     for (int t = 0; t < SEQ_TRACKS; t++) {
-        const seq_pattern_t *p = &b->p.base.pat[t];
+        const pattern_v3_t *p = &b->p.base.pat[t];
         out[n++] = p->length;
         out[n++] = p->dir;
         out[n++] = p->def_vel;
         out[n++] = p->def_gate;
         bool full = full_notes(b->m.mode[t]);
         for (int i = 0; i < SEQ_MAX_STEPS; i++) {
-            const seq_step_t *st = &p->steps[i];
+            const step_v3_t *st = &p->steps[i];
             for (int k = 0; k < (full ? SEQ_POLY : 1); k++) {
                 out[n++] = st->note[k];
             }
@@ -315,6 +364,15 @@ static unsigned pack_image(const blob_t *b, uint8_t *out)
     out[n++] = b->m.opts.clk_out;
     out[n++] = b->m.opts.midi_clock;
     out[n++] = b->m.opts.start_stop;
+    for (int t = 0; t < SEQ_TRACKS; t++) {              /* version 12 */
+        memcpy(out + n, b->m.step_x[t], SEQ_MAX_STEPS * 2); n += SEQ_MAX_STEPS * 2;
+    }
+    memcpy(out + n, b->m.trk_x, sizeof(b->m.trk_x)); n += sizeof(b->m.trk_x);
+    for (int i = 0; i < SEQ_SONG_MAX; i++) {
+        out[n++] = (uint8_t)b->m.song.e[i].transpose;
+        out[n++] = b->m.song.e[i].jump;
+    }
+    out[n++] = b->m.song.once;
     return n;
 }
 
@@ -335,6 +393,20 @@ static void unpack_ext(const uint8_t *in, blob_t *b)
     b->m.opts.clk_out = in[n++];
     b->m.opts.midi_clock = in[n++];
     b->m.opts.start_stop = in[n++];
+}
+
+static void unpack_x(const uint8_t *in, blob_t *b)
+{
+    unsigned n = 0;
+    for (int t = 0; t < SEQ_TRACKS; t++) {
+        memcpy(b->m.step_x[t], in + n, SEQ_MAX_STEPS * 2); n += SEQ_MAX_STEPS * 2;
+    }
+    memcpy(b->m.trk_x, in + n, sizeof(b->m.trk_x)); n += sizeof(b->m.trk_x);
+    for (int i = 0; i < SEQ_SONG_MAX; i++) {
+        b->m.song.e[i].transpose = (int8_t)in[n++];
+        b->m.song.e[i].jump = in[n++];
+    }
+    b->m.song.once = in[n++];
 }
 
 static unsigned image10_len(const uint8_t mode[SEQ_TRACKS])
@@ -365,14 +437,14 @@ static void unpack_image10(const uint8_t *in, blob_t *b)
     default_lanes(&b->m);
     default_matrix(&b->m);
     for (int t = 0; t < SEQ_TRACKS; t++) {
-        seq_pattern_t *p = &b->p.base.pat[t];
+        pattern_v3_t *p = &b->p.base.pat[t];
         p->length = in[n++];
         p->dir = in[n++];
         p->def_vel = in[n++];
         p->def_gate = in[n++];
         bool full = full_notes(b->m.mode[t]);
         for (int i = 0; i < SEQ_MAX_STEPS; i++) {
-            seq_step_t *st = &p->steps[i];
+            step_v3_t *st = &p->steps[i];
             memset(st->note, SEQ_NOTE_NONE, SEQ_POLY);
             for (int k = 0; k < (full ? SEQ_POLY : 1); k++) {
                 st->note[k] = in[n++];
@@ -426,9 +498,33 @@ static uint32_t sector_addr(int slot, int which)
     return PROJECT_AREA_BASE + (uint32_t)(slot * 2 + which) * SECTOR;
 }
 
+/* The spill sector of one copy: where a version-12 project continues if it does not fit the first sector. */
+static uint32_t spill_addr(int slot, int which)
+{
+    return PROJECT_AREA_BASE + PROJECT_AREA_SIZE + (uint32_t)(slot * 2 + which) * SECTOR;
+}
+
 static bool flash_ok(void)
 {
-    return storage_init() && storage_size() >= PROJECT_AREA_BASE + PROJECT_AREA_SIZE;
+    return storage_init() && storage_size() >= PROJECT_AREA_BASE + PROJECT_AREA_SIZE + PROJECT_SPILL_SIZE;
+}
+
+/* Bytes `off`.. of the project image: the first PRIM_CAP of them after the header, the rest in the spill sector. */
+static void read_image(uint32_t addr, uint32_t spill, uint32_t off, uint8_t *dst, uint32_t n)
+{
+    while (n) {
+        uint32_t chunk;
+        if (off < PRIM_CAP) {
+            chunk = n < PRIM_CAP - off ? n : PRIM_CAP - off;
+            storage_read(addr + sizeof(header_t) + off, dst, chunk);
+        } else {
+            chunk = n;
+            storage_read(spill + sizeof(spill_header_t) + (off - PRIM_CAP), dst, chunk);
+        }
+        dst += chunk;
+        off += chunk;
+        n -= chunk;
+    }
 }
 
 typedef enum {
@@ -453,32 +549,43 @@ static bool all_ff(const uint8_t *p, unsigned n)
  * `full` reads the whole sector to be sure it is blank. Listing skips that (reading 160 KB takes
  * ~300 ms on this flash) and only looks at the first 256 bytes; saving always does the full check.
  */
-static sec_kind_t classify(uint32_t addr, blob_t *b, bool full)
+static sec_kind_t classify(uint32_t addr, uint32_t spill, blob_t *b, bool full)
 {
     memset(b, 0, sizeof(*b));
     default_fx(&b->m);
     storage_read(addr, &b->h, sizeof(b->h));
     if (b->h.magic == MAGIC) {
-        if (b->h.version == VERSION || b->h.version == VERSION_FX) {
+        if (b->h.version == VERSION || b->h.version == VERSION_DIV || b->h.version == VERSION_FX) {
             static uint8_t raw10[MAX_IMAGE];
-            storage_read(addr + sizeof(header_t), raw10, FIXED10_SIZE);
+            read_image(addr, spill, 0, raw10, FIXED10_SIZE);
             const uint8_t *modes = raw10 + HEAD10_SIZE;
             for (int t = 0; t < SEQ_TRACKS; t++) {
                 if (modes[t] >= SEQ_MODE_COUNT) {
                     return SEC_STALE;           /* a mode byte that makes no sense */
                 }
             }
-            unsigned total = image10_len(modes) + (b->h.version == VERSION ? EXT_SIZE : 0);
-            if (total > MAX_IMAGE) {
+            unsigned total = image10_len(modes) + (b->h.version >= VERSION_DIV ? EXT_SIZE : 0)
+                             + (b->h.version == VERSION ? X_SIZE : 0);
+            if (total > MAX_IMAGE || (b->h.version != VERSION && total > PRIM_CAP)) {
                 return SEC_STALE;
             }
-            storage_read(addr + sizeof(header_t) + FIXED10_SIZE, raw10 + FIXED10_SIZE, total - FIXED10_SIZE);
+            if (total > PRIM_CAP) {             /* the rest is in the spill sector, which must belong to this save */
+                spill_header_t sh;
+                storage_read(spill, &sh, sizeof(sh));
+                if (sh.magic != SPILL_MAGIC || sh.counter != b->h.counter) {
+                    return SEC_STALE;
+                }
+            }
+            read_image(addr, spill, FIXED10_SIZE, raw10 + FIXED10_SIZE, total - FIXED10_SIZE);
             if (b->h.crc != persist_crc32(raw10, total)) {
                 return SEC_STALE;
             }
             unpack_image10(raw10, b);
-            if (b->h.version == VERSION) {
+            if (b->h.version >= VERSION_DIV) {
                 unpack_ext(raw10 + image10_len(modes), b);
+            }
+            if (b->h.version == VERSION) {
+                unpack_x(raw10 + image10_len(modes) + EXT_SIZE, b);
             }
             b->p.name[PROJECT_NAME_LEN] = 0;
             return SEC_VALID;
@@ -560,18 +667,46 @@ static sec_kind_t classify(uint32_t addr, blob_t *b, bool full)
 }
 
 /* Our own bytes for the state of a slot. */
+typedef enum { SP_BLANK, SP_OURS, SP_FOREIGN } spill_kind_t;
+
+/* A spill sector holds one of our spill headers, or is blank, or is somebody else's. */
+static spill_kind_t spill_kind(uint32_t addr, bool full)
+{
+    spill_header_t h;
+    storage_read(addr, &h, sizeof(h));
+    if (h.magic == SPILL_MAGIC) {
+        return SP_OURS;
+    }
+    uint8_t chunk[256];
+    for (uint32_t off = 0; off < (full ? SECTOR : sizeof(chunk)); off += sizeof(chunk)) {
+        storage_read(addr + off, chunk, sizeof(chunk));
+        if (!all_ff(chunk, sizeof(chunk))) {
+            return SP_FOREIGN;
+        }
+    }
+    return SP_BLANK;
+}
+
 typedef struct {
     sec_kind_t kind[2];
+    spill_kind_t spill[2];
     uint32_t counter[2];
     int newest;             /* 0, 1, or -1 if neither sector is valid */
 } slot_scan_t;
+
+static bool slot_locked(const slot_scan_t *sc)
+{
+    return sc->kind[0] == SEC_FOREIGN || sc->kind[1] == SEC_FOREIGN
+           || sc->spill[0] == SP_FOREIGN || sc->spill[1] == SP_FOREIGN;
+}
 
 static void scan_slot(int slot, slot_scan_t *out, blob_t *newest_blob, bool full)
 {
     static blob_t tmp;
     out->newest = -1;
     for (int k = 0; k < 2; k++) {
-        out->kind[k] = classify(sector_addr(slot, k), &tmp, full);
+        out->spill[k] = spill_kind(spill_addr(slot, k), full);
+        out->kind[k] = classify(sector_addr(slot, k), spill_addr(slot, k), &tmp, full);
         out->counter[k] = tmp.h.counter;
         if (out->kind[k] == SEC_VALID &&
             (out->newest < 0 || out->counter[k] - out->counter[out->newest] < 0x80000000u)) {
@@ -593,7 +728,7 @@ persist_result_t persist_list(project_info_t out[PROJECT_COUNT])
         slot_scan_t sc;
         scan_slot(s, &sc, &b, false);
         memset(&out[s], 0, sizeof(out[s]));
-        if (sc.kind[0] == SEC_FOREIGN || sc.kind[1] == SEC_FOREIGN) {
+        if (slot_locked(&sc)) {
             out[s].state = SLOT_LOCKED;
         } else if (sc.newest >= 0) {
             out[s].state = SLOT_USED;
@@ -645,7 +780,7 @@ persist_result_t persist_save(int slot, const char *name, const seq_t *s, const 
 
     slot_scan_t sc;
     scan_slot(slot, &sc, NULL, true);          /* a save checks the whole sector */
-    if (sc.kind[0] == SEC_FOREIGN || sc.kind[1] == SEC_FOREIGN) {
+    if (slot_locked(&sc)) {
         return PERSIST_LOCKED;      /* not ours: nothing is erased, nothing is written */
     }
     int target = sc.newest < 0 ? (sc.kind[0] == SEC_BLANK ? 0 : sc.kind[1] == SEC_BLANK ? 1 : 0)
@@ -655,7 +790,12 @@ persist_result_t persist_save(int slot, const char *name, const seq_t *s, const 
     memset(&b, 0, sizeof(b));
     b.p.base.set = *set;
     for (int t = 0; t < SEQ_TRACKS; t++) {
-        b.p.base.pat[t] = s->track[t].pat;
+        pat_to_blob(&b, t, &s->track[t].pat);
+        b.m.trk_x[t][0] = s->track[t].hum_time;
+        b.m.trk_x[t][1] = s->track[t].hum_vel;
+        b.m.trk_x[t][2] = s->track[t].swing;
+        b.m.trk_x[t][3] = s->track[t].cv_mode;
+        b.m.trk_x[t][4] = s->track[t].lock_cc;
         b.p.base.muted[t] = s->track[t].muted;
         b.m.mode[t] = s->track[t].mode;
         b.m.chord[t] = s->track[t].chord;
@@ -684,22 +824,73 @@ persist_result_t persist_save(int slot, const char *name, const seq_t *s, const 
     b.h.crc = persist_crc32(image, image_len);
 
     uint32_t addr = sector_addr(slot, target);
+    uint32_t spill = spill_addr(slot, target);
+    unsigned first = image_len < PRIM_CAP ? image_len : PRIM_CAP;
+    if (image_len > PRIM_CAP) {
+        /* The rest goes to the spill sector first. It belongs to the copy being replaced (the older one), so the
+         * newest project is never touched; the counter in its header ties it to this save. */
+        if (sc.spill[target] != SP_BLANK && !storage_erase(spill, SECTOR)) {
+            return PERSIST_ERASE_REFUSED;
+        }
+        spill_header_t sh = {SPILL_MAGIC, b.h.counter, {0xFFFFFFFFu, 0xFFFFFFFFu}};
+        if (!storage_write(spill, &sh, sizeof(sh)) ||
+            !storage_write(spill + sizeof(sh), image + PRIM_CAP, image_len - PRIM_CAP)) {
+            return PERSIST_WRITE_FAILED;
+        }
+    }
     if (!storage_erase(addr, SECTOR)) {
         return PERSIST_ERASE_REFUSED;
     }
     /* Header first: if power fails halfway the checksum doesn't match, the sector reads as
      * stale (ours, reusable) and the slot's other sector still holds the previous project. */
     if (!storage_write(addr, &b.h, sizeof(b.h)) ||
-        !storage_write(addr + sizeof(header_t), image, image_len)) {
+        !storage_write(addr + sizeof(header_t), image, first)) {
         return PERSIST_WRITE_FAILED;
     }
-    if (classify(addr, &check, true) != SEC_VALID || memcmp(&check, &b, sizeof(b)) != 0) {
+    if (classify(addr, spill, &check, true) != SEC_VALID || memcmp(&check, &b, sizeof(b)) != 0) {
         return PERSIST_VERIFY_FAILED;
     }
     return PERSIST_OK;
 }
 
 static uint8_t clamp8(uint8_t v, uint8_t lo, uint8_t hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+/* The sequencer's pattern <-> the blob's (the old layout plus the version-12 per-step bytes). */
+static void pat_to_blob(blob_t *b, int t, const seq_pattern_t *p)
+{
+    pattern_v3_t *d = &b->p.base.pat[t];
+    for (int i = 0; i < SEQ_MAX_STEPS; i++) {
+        const seq_step_t *st = &p->steps[i];
+        memcpy(d->steps[i].note, st->note, SEQ_POLY);
+        d->steps[i].vel = st->vel;
+        d->steps[i].gate = st->gate;
+        d->steps[i].prob = st->prob;
+        b->m.step_x[t][i][0] = st->rat;
+        b->m.step_x[t][i][1] = st->lock;
+    }
+    d->length = p->length;
+    d->dir = p->dir;
+    d->def_vel = p->def_vel;
+    d->def_gate = p->def_gate;
+}
+
+static void pat_from_blob(seq_pattern_t *p, const blob_t *b, int t)
+{
+    const pattern_v3_t *d = &b->p.base.pat[t];
+    for (int i = 0; i < SEQ_MAX_STEPS; i++) {
+        seq_step_t *st = &p->steps[i];
+        memcpy(st->note, d->steps[i].note, SEQ_POLY);
+        st->vel = d->steps[i].vel;
+        st->gate = d->steps[i].gate;
+        st->prob = d->steps[i].prob;
+        st->rat = b->m.step_x[t][i][0] & 0x0F;
+        st->lock = b->m.step_x[t][i][1] > 127 ? SEQ_LOCK_NONE : b->m.step_x[t][i][1];
+    }
+    p->length = d->length;
+    p->dir = d->dir;
+    p->def_vel = d->def_vel;
+    p->def_gate = d->def_gate;
+}
 
 static void sanitize(seq_pattern_t *p)
 {
@@ -739,7 +930,7 @@ persist_result_t persist_load(int slot, seq_t *s, persist_settings_t *set, char 
     *set = best.p.base.set;
     for (int t = 0; t < SEQ_TRACKS; t++) {
         seq_pattern_t *p = &s->track[t].pat;
-        *p = best.p.base.pat[t];
+        pat_from_blob(p, &best, t);
         sanitize(p);
         s->track[t].muted = best.p.base.muted[t] != 0;
         s->track[t].mode = best.m.mode[t] < SEQ_MODE_COUNT ? best.m.mode[t] : SEQ_MODE_MONO;
@@ -777,6 +968,13 @@ persist_result_t persist_load(int slot, seq_t *s, persist_settings_t *set, char 
         s->track[t].svel_hi = best.m.stoch2[t][1] & 0x7F;
         s->track[t].sgate_lo = best.m.stoch2[t][2] > SEQ_GATE_MAX ? SEQ_GATE_MAX : best.m.stoch2[t][2];
         s->track[t].sgate_hi = best.m.stoch2[t][3] > SEQ_GATE_MAX ? SEQ_GATE_MAX : best.m.stoch2[t][3];
+        s->track[t].hum_time = clamp8(best.m.trk_x[t][0], 0, 100);
+        s->track[t].hum_vel = clamp8(best.m.trk_x[t][1], 0, 100);
+        s->track[t].swing = (best.m.trk_x[t][2] >= 50 && best.m.trk_x[t][2] <= 75) ? best.m.trk_x[t][2] : 0;
+        s->track[t].cv_mode = best.m.trk_x[t][3] < SEQ_CV_MODES ? best.m.trk_x[t][3] : 0;
+        s->track[t].lock_cc = best.m.trk_x[t][4] & 0x7F;
+        s->track[t].lock_val = -1;
+        s->track[t].rat_left = 0;
         s->track[t].restart = false;
         s->track[t].lfo_cc = -1;
         s->track[t].live_n = 0;
@@ -788,7 +986,10 @@ persist_result_t persist_load(int slot, seq_t *s, persist_settings_t *set, char 
     for (int i = 0; i < SEQ_SONG_MAX; i++) {
         s->song.e[i].bars = s->song.e[i].bars < 1 ? 1 : s->song.e[i].bars > 32 ? 32 : s->song.e[i].bars;
         s->song.e[i].page = s->song.e[i].page > SEQ_SONG_ALL ? SEQ_SONG_ALL : s->song.e[i].page;
+        s->song.e[i].transpose = s->song.e[i].transpose < -12 ? -12 : s->song.e[i].transpose > 12 ? 12 : s->song.e[i].transpose;
+        s->song.e[i].jump = s->song.e[i].jump > s->song.len ? 0 : s->song.e[i].jump;
     }
+    s->song.once = s->song.once ? 1 : 0;
     seq_song_restart(s);
     s->opts = best.m.opts;
     s->opts.clk_out = s->opts.clk_out < SEQ_CLK_OUTS ? s->opts.clk_out : 2;
@@ -808,8 +1009,8 @@ persist_result_t persist_delete(int slot)
         return PERSIST_NO_FLASH;
     }
     slot_scan_t sc;
-    scan_slot(slot, &sc, NULL, true);          /* the whole of both sectors is checked first */
-    if (sc.kind[0] == SEC_FOREIGN || sc.kind[1] == SEC_FOREIGN) {
+    scan_slot(slot, &sc, NULL, true);          /* the whole of every sector is checked first */
+    if (slot_locked(&sc)) {
         return PERSIST_LOCKED;      /* not ours: nothing is erased */
     }
     if (sc.kind[0] == SEC_BLANK && sc.kind[1] == SEC_BLANK) {
@@ -825,6 +1026,9 @@ persist_result_t persist_delete(int slot)
         }
         if (!storage_erase(sector_addr(slot, k), SECTOR)) {
             return PERSIST_ERASE_REFUSED;
+        }
+        if (sc.spill[k] == SP_OURS && !storage_erase(spill_addr(slot, k), SECTOR)) {
+            return PERSIST_ERASE_REFUSED;       /* the project is gone; only its spill sector is left, ours and reusable */
         }
     }
     return PERSIST_OK;

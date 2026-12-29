@@ -55,6 +55,12 @@ static void draw_overview(const ui_model_t *m)
         int x0 = i * GFX_W / len;
         int w = (i + 1) * GFX_W / len - x0;
         int bw = w > 1 ? w - 1 : 1;
+        if (p->steps[i].lock <= 127) {                      /* a parameter lock: a dot on the top line */
+            gfx_pixel(x0, OV_TOP, GFX_SET);
+        }
+        if (SEQ_RAT_HITS(&p->steps[i]) > 1) {               /* a ratchet: a dot under it */
+            gfx_pixel(x0, OV_TOP + 2, GFX_SET);
+        }
         gfx_pixel(x0, OV_BOTTOM, GFX_SET);                  /* baseline, taller on the beat */
         if (i % 4 == 0) {
             gfx_pixel(x0, OV_BOTTOM - 1, GFX_SET);

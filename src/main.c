@@ -124,8 +124,13 @@ typedef struct {
 } voice_out_t;
 static voice_out_t vout[SEQ_TRACKS];
 
+static int cv_mod_last[SEQ_TRACKS] = {-1, -1, -1, -1, -1, -1, -1, -1};
+
 static void update_cv(int t)
 {
+    if (seq.track[t].cv_mode != SEQ_CV_PITCH) {
+        return;                         /* this output carries the LFO or the step locks instead of the pitch */
+    }
     uint8_t low = 127;
     for (int i = 0; i < vout[t].count; i++) {
         if (vout[t].notes[i] < low) {
@@ -133,6 +138,21 @@ static void update_cv(int t)
         }
     }
     cv_set_mv(t, ((int32_t)low - 36) * 1000 / 12);
+}
+
+/* CV outputs set to LFO or LOCK follow that modulation, 0 to +5 V; they only change when the value does. */
+static void cv_mod_service(void)
+{
+    for (int t = 0; t < SEQ_TRACKS; t++) {
+        if (seq.track[t].cv_mode == SEQ_CV_PITCH) {
+            continue;
+        }
+        int mv = seq_cv_mod(&seq, t) * 5;
+        if (mv != cv_mod_last[t]) {
+            cv_mod_last[t] = mv;
+            cv_set_mv(t, mv);
+        }
+    }
 }
 
 /* The MIDI channel a note goes out on: the track's, or in a Multitrack the channel of the lane that has this note. */
@@ -740,7 +760,7 @@ enum { MENU_CHAN0 = 0, MENU_GATEV = SEQ_TRACKS, MENU_CLOCK, MENU_CLKOUT, MENU_MC
        MENU_PADLED, MENU_BTNLED, MENU_SCREEN, MENU_VERSION, MENU_COUNT,
        /* the selected track's own settings, listed first */
        MENU_MODE = MENU_COUNT, MENU_CTYPE, MENU_CVOICE, MENU_CSPREAD, MENU_CSTRUM, MENU_LFOCC, MENU_ARPLEN, MENU_ARPGATE,
-       MENU_DIV,
+       MENU_DIV, MENU_HUMT, MENU_HUMV, MENU_TSWING, MENU_CVMODE, MENU_LOCKCC,
        MENU_LANE0,                                      /* ...a note per lane */
        MENU_LCHAN0 = MENU_LANE0 + SEQ_LANES,            /* ...and a MIDI channel per lane */
        MENU_STOCH0 = MENU_LCHAN0 + SEQ_LANES };         /* ...and the stochastic ones */
@@ -780,6 +800,13 @@ static int menu_ids(int ids[MENU_MAXROWS])
     if (seq.track[cur].mode != SEQ_MODE_MULTI && seq.track[cur].mode != SEQ_MODE_MATRIX) {
         ids[n++] = MENU_ARPLEN;                 /* the arp only works in the other modes */
         ids[n++] = MENU_ARPGATE;
+    }
+    ids[n++] = MENU_HUMT;
+    ids[n++] = MENU_HUMV;
+    ids[n++] = MENU_TSWING;
+    ids[n++] = MENU_CVMODE;
+    if (seq.track[cur].mode != SEQ_MODE_MATRIX) {
+        ids[n++] = MENU_LOCKCC;                 /* a matrix track has no steps to lock */
     }
     ids[n++] = MENU_LFOCC;
     for (int i = 0; i < MENU_COUNT; i++) {
@@ -903,6 +930,30 @@ static void menu_text(int i, char *name, char *value, char *section)
             snprintf(name, 12, "LFO CC");
             snprintf(value, 9, "%d", tk->lfo.cc);
             break;
+        case MENU_HUMT:
+            snprintf(name, 12, "HUMAN TIME");
+            snprintf(value, 9, tk->hum_time ? "%d%%" : "OFF", tk->hum_time);
+            break;
+        case MENU_HUMV:
+            snprintf(name, 12, "HUMAN VEL");
+            snprintf(value, 9, tk->hum_vel ? "%d%%" : "OFF", tk->hum_vel);
+            break;
+        case MENU_TSWING:
+            snprintf(name, 12, "TRK SWING");
+            if (tk->swing >= 50) {
+                snprintf(value, 9, "%d%%", tk->swing);
+            } else {
+                snprintf(value, 9, "GLOBAL");
+            }
+            break;
+        case MENU_CVMODE:
+            snprintf(name, 12, "CV MODE");
+            snprintf(value, 9, "%s", seq_cv_mode_name(tk->cv_mode));
+            break;
+        case MENU_LOCKCC:
+            snprintf(name, 12, "LOCK CC");
+            snprintf(value, 9, "%d", tk->lock_cc);
+            break;
         case MENU_CTYPE:
             snprintf(name, 12, "CHORD TYPE");
             snprintf(value, 9, "%s", seq_chord_name(tk->chord.type));
@@ -962,7 +1013,7 @@ static void menu_text(int i, char *name, char *value, char *section)
         break;
     default:
         snprintf(name, 12, "FIRMWARE");
-        snprintf(value, 9, "OXIDE1.1");
+        snprintf(value, 9, "OXIDE1.2");
         break;
     }
     snprintf(section, 12, "%s", sec);
@@ -1031,6 +1082,26 @@ static void menu_change(int i, int d)
     case MENU_LFOCC:
         tk->lfo.cc = (uint8_t)clampi(tk->lfo.cc + d, 0, 127);
         tk->lfo_cc = -1;
+        break;
+    case MENU_HUMT:
+        tk->hum_time = (uint8_t)clampi(tk->hum_time + d * 5, 0, 100);
+        break;
+    case MENU_HUMV:
+        tk->hum_vel = (uint8_t)clampi(tk->hum_vel + d * 5, 0, 100);
+        break;
+    case MENU_TSWING:                           /* 49 stands for "global", then 50-75 % */
+        tk->swing = (uint8_t)clampi((tk->swing >= 50 ? tk->swing : 49) + d, 49, 75);
+        tk->swing = tk->swing < 50 ? 0 : tk->swing;
+        break;
+    case MENU_CVMODE:
+        tk->cv_mode = (uint8_t)clampi(tk->cv_mode + d, 0, SEQ_CV_MODES - 1);
+        cv_mod_last[cur] = -1;
+        if (tk->cv_mode == SEQ_CV_PITCH) {
+            update_cv(cur);                     /* back to carrying the pitch */
+        }
+        break;
+    case MENU_LOCKCC:
+        tk->lock_cc = (uint8_t)clampi(tk->lock_cc + d, 0, 127);
         break;
     case MENU_CTYPE:
         seq_release_track(&seq, cur);
@@ -1476,7 +1547,8 @@ static void arr_button(button_t b, bool shift)
             arr_song_on(!seq.song.on);
         } else if (arr_sel > seq.song.len && seq.song.len < SEQ_SONG_MAX) {     /* "add": a copy of the last section */
             seq.song.e[seq.song.len] = seq.song.len ? seq.song.e[seq.song.len - 1]
-                                                    : (seq_song_entry_t){0, 4, SEQ_SONG_ALL};
+                                                    : (seq_song_entry_t){0, 4, SEQ_SONG_ALL, 0, 0};
+            seq.song.e[seq.song.len].jump = 0;
             seq.song.len++;
             arr_sel = seq.song.len;
         }
@@ -1486,6 +1558,7 @@ static void arr_button(button_t b, bool shift)
             int i = arr_sel - 1;
             memmove(&seq.song.e[i + 2], &seq.song.e[i + 1], (size_t)(seq.song.len - i - 1) * sizeof(seq.song.e[0]));
             seq.song.e[i + 1] = *e;
+            seq.song.e[i + 1].jump = 0;
             seq.song.len++;
             arr_sel++;
         }
@@ -1495,6 +1568,10 @@ static void arr_button(button_t b, bool shift)
             int i = arr_sel - 1;
             memmove(&seq.song.e[i], &seq.song.e[i + 1], (size_t)(seq.song.len - i - 1) * sizeof(seq.song.e[0]));
             seq.song.len--;
+            for (int k = 0; k < seq.song.len; k++) {        /* a jump to the removed section goes back to "next", later targets move up */
+                uint8_t *j = &seq.song.e[k].jump;
+                *j = *j == i + 1 ? 0 : *j > i + 1 ? (uint8_t)(*j - 1) : *j;
+            }
             arr_sel = clampi(arr_sel, 0, arr_rows() - 1);
         } else {
             set_status("SELECT A SECTION");
@@ -1512,15 +1589,24 @@ static void arr_encoders(void)
         arr_sel = clampi(arr_sel + d, 0, arr_rows() - 1);
     }
     seq_song_entry_t *e = arr_entry();
+    bool shift = button_pressed(BTN_SHIFT);
     if ((d = enc_read(1)) != 0) {               /* encoder 2: the page the section plays (or the song on/off) */
         if (arr_sel == 0) {
             arr_song_on(d > 0);
+        } else if (e && shift) {                /* Shift: its transpose, -12 to +12 semitones */
+            e->transpose = (int8_t)clampi(e->transpose + d, -12, 12);
         } else if (e) {
             e->page = (uint8_t)clampi(e->page + d, 0, SEQ_SONG_ALL);
         }
     }
-    if ((d = enc_read(2)) != 0 && e) {          /* encoder 3: how many bars it lasts */
-        e->bars = (uint8_t)clampi(e->bars + d, 1, 32);
+    if ((d = enc_read(2)) != 0) {               /* encoder 3: how many bars it lasts */
+        if (arr_sel == 0) {
+            seq.song.once = d > 0;              /* the song loops, or plays once and stops */
+        } else if (e && shift) {                /* Shift: where it goes when it ends (0 = the next section) */
+            e->jump = (uint8_t)clampi(e->jump + d, 0, seq.song.len);
+        } else if (e) {
+            e->bars = (uint8_t)clampi(e->bars + d, 1, 32);
+        }
     }
     if ((d = enc_read(3)) != 0 && e) {          /* encoder 4: move it up or down the list */
         int i = arr_sel - 1, j = i + (d > 0 ? 1 : -1);
@@ -2192,11 +2278,26 @@ static void on_encoders(void)
     bool edit_step = held.valid && step < p->length && !shift
                      && !seq_step_empty(&p->steps[step]);
     seq_step_t *st = edit_step ? &p->steps[step] : NULL;
+    /* Shift while a step is held: Enc 1 is that step's lock (a control change value), empty steps included. */
+    seq_step_t *lk = (held.valid && step < p->length && shift && !euclid_mode) ? &p->steps[step] : NULL;
 
     int d;
     if ((d = enc_read(0)) != 0) {
         poke(0);
-        if (shift) {
+        if (lk) {
+            if (!held.edited) {
+                snapshot();
+            }
+            int v = lk->lock;
+            if (v > 127) {                      /* none yet: the first click up starts at the middle */
+                v = d > 0 ? 64 : v;
+            } else {
+                v += d * 2;
+                v = v < 0 ? SEQ_LOCK_NONE : v > 127 ? 127 : v;
+            }
+            lk->lock = (uint8_t)v;
+            held.edited = true;
+        } else if (shift) {
             bpm = clampi(bpm + d, 20, 300);
         } else if (euclid_mode) {
             eu[cur].hits = (uint8_t)clampi(eu[cur].hits + d, 0, eu[cur].steps);
@@ -2220,6 +2321,15 @@ static void on_encoders(void)
             eu[cur].hits = (uint8_t)clampi(eu[cur].hits, 0, eu[cur].steps);
             eu[cur].rot = (int8_t)(eu[cur].rot % eu[cur].steps);
             euclid_apply();
+        } else if (st) {                        /* a held step: ratchet (off, 2-4 hits, flat / louder / softer) */
+            if (!held.edited) {
+                snapshot();
+            }
+            int hits = SEQ_RAT_HITS(st), ramp = SEQ_RAT_RAMP(st);
+            int idx = hits < 2 ? 0 : 1 + ramp * 3 + (hits - 2);
+            idx = clampi(idx + d, 0, 9);
+            st->rat = idx == 0 ? 0 : SEQ_RAT_MAKE(2 + (idx - 1) % 3, (idx - 1) / 3);
+            held.edited = true;
         } else {
             /* one row per click; hold Mod to jump a whole octave */
             base_deg = clampi(base_deg + d * (button_pressed(BTN_MOD) ? scales[scale_i].count : 1),
@@ -2270,14 +2380,26 @@ static void fill_cells(ui_model_t *m, bool shift)
 {
     static const char *const shift_l[4] = {"BPM", "SWING", "SCALE", "ROOT"};
     static const char *const euclid_l[4] = {"HITS", "LEN", "ROT", "DIR"};
-    static const char *const step_l[4] = {"VEL", "LOW", "GATE", "PROB"};
+    static const char *const step_l[4] = {"VEL", "RATCH", "GATE", "PROB"};
     static const char *const note_l[4] = {"VEL", "LOW", "GATE", "DIR"};
     const seq_pattern_t *p = view_pat(false);
     int step = page * 16 + held.x;
     const seq_step_t *st = (held.valid && step < p->length && !seq_step_empty(&p->steps[step]))
                            ? &p->steps[step] : NULL;
+    const seq_step_t *lk = (held.valid && step < p->length && shift && !euclid_mode) ? &p->steps[step] : NULL;
 
-    if (clk_down) {
+    if (lk) {                                   /* Shift + a held step: its lock, then the usual Shift cells */
+        static const char *const lock_l[4] = {"LOCK", "SWING", "SCALE", "ROOT"};
+        memcpy(m->label, lock_l, sizeof(lock_l));
+        if (lk->lock > 127) {
+            snprintf(m->value[0], 9, "OFF");
+        } else {
+            snprintf(m->value[0], 9, "%d", lk->lock);
+        }
+        snprintf(m->value[1], 9, "%d%%", seq.swing);
+        snprintf(m->value[2], 9, "%s", scales[scale_i].abbr);
+        snprintf(m->value[3], 9, "%s", note_names[root]);
+    } else if (clk_down) {
         static const char *const clk_l[4] = {"SRC", "OUT", "MCLK", "S/S"};
         static const char *const src_short[CLK_COUNT] = {"INT", "MIDI", "JK 4", "JK 24"};
         memcpy(m->label, clk_l, sizeof(clk_l));
@@ -2329,7 +2451,9 @@ static void fill_cells(ui_model_t *m, bool shift)
         memcpy(m->label, st ? step_l : note_l, sizeof(step_l));
         snprintf(m->value[0], 9, "%d", st ? st->vel : p->def_vel);
         int low = deg_note(base_deg);
-        if (low <= 127) {
+        if (st) {
+            seq_ratchet_name(st, m->value[1]);
+        } else if (low <= 127) {
             note_str(m->value[1], low);         /* the bottom pad's note, e.g. C3 */
         } else {
             snprintf(m->value[1], 9, "--");
@@ -2505,6 +2629,14 @@ static void build_model(ui_model_t *m, uint32_t now)
     } else if (arr_open) {
         m->menu = true;
         snprintf(m->menu_title, sizeof(m->menu_title), "ARRANGER");
+        if (arr_sel >= 1 && arr_sel <= seq.song.len) {          /* the selected section's transpose and where it jumps to */
+            const seq_song_entry_t *en = &seq.song.e[arr_sel - 1];
+            if (en->jump) {
+                snprintf(m->menu_title, sizeof(m->menu_title), "TRANSP %+d  JUMP %d", en->transpose, en->jump);
+            } else {
+                snprintf(m->menu_title, sizeof(m->menu_title), "TRANSP %+d  NEXT", en->transpose);
+            }
+        }
         int rows = arr_rows();
         m->menu_count = rows;
         m->menu_first = clampi(arr_sel - UI_MENU_ROWS / 2, 0, rows > UI_MENU_ROWS ? rows - UI_MENU_ROWS : 0);
@@ -2516,7 +2648,8 @@ static void build_model(ui_model_t *m, uint32_t now)
             }
             if (i == 0) {
                 snprintf(m->menu_name[r], sizeof(m->menu_name[r]), "SONG");
-                snprintf(m->menu_value[r], sizeof(m->menu_value[r]), "%s", seq.song.on ? "ON" : "OFF");
+                snprintf(m->menu_value[r], sizeof(m->menu_value[r]), "%s %s", seq.song.on ? "ON" : "OFF",
+                         seq.song.once ? "ONCE" : "LOOP");
             } else if (i <= seq.song.len) {
                 const seq_song_entry_t *en = &seq.song.e[i - 1];
                 char pg[4];
@@ -2526,7 +2659,13 @@ static void build_model(ui_model_t *m, uint32_t now)
                     snprintf(pg, sizeof(pg), "P%d", en->page + 1);
                 }
                 bool here = running && seq.song.on && seq.song_pos == i - 1;
-                snprintf(m->menu_name[r], sizeof(m->menu_name[r]), "%c%02d %s x%d", here ? '>' : ' ', i, pg, en->bars);
+                char nm[24];
+                if (en->transpose) {
+                    snprintf(nm, sizeof(nm), "%c%02d %s x%d %+d", here ? '>' : ' ', i, pg, en->bars, en->transpose);
+                } else {
+                    snprintf(nm, sizeof(nm), "%c%02d %s x%d", here ? '>' : ' ', i, pg, en->bars);
+                }
+                snprintf(m->menu_name[r], sizeof(m->menu_name[r]), "%.13s", nm);
                 for (int t = 0; t < SEQ_TRACKS; t++) {      /* M = that track is muted in this section */
                     m->menu_value[r][t] = (en->mutes >> t) & 1 ? 'M' : '-';
                 }
@@ -2871,6 +3010,12 @@ int main(void)
 #endif
         jack_service();
         gates_service();
+        cv_mod_service();
+        if (seq.song_end && running) {              /* a song set to play once has reached its end */
+            transport_stop();
+            seq_reset(&seq);
+            set_status("SONG END");
+        }
         if (clock_pulse && (int32_t)(system_micros() - clock_pulse_off_us) >= 0) {
             clock_out(false);
             clock_pulse = false;
