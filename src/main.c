@@ -2385,7 +2385,7 @@ static void on_encoders(void)
         fx_encoders();
         return;
     }
-    if (!shift && matrix_track()) {     /* matrix, length, speed, base note */
+    if (!shift && matrix_track() && !kbd_view) {     /* matrix, length, speed, base note */
         seq_track_t *tk = &seq.track[cur];
         int d;
         if ((d = enc_read(0)) != 0) {
@@ -2572,7 +2572,7 @@ static void fill_cells(ui_model_t *m, bool shift)
         snprintf(m->value[1], 9, "%d%%", seq.swing);
         snprintf(m->value[2], 9, "%s", scales[scale_i].abbr);
         snprintf(m->value[3], 9, "%s", note_names[root]);
-    } else if (matrix_track()) {
+    } else if (matrix_track() && !kbd_view) {
         static const char *const matrix_l[4] = {"GRID", "LEN", "SPEED", "BASE"};
         const seq_matrix_t *mx = &seq.track[cur].mx;
         memcpy(m->label, matrix_l, sizeof(matrix_l));

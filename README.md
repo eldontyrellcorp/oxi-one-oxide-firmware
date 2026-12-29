@@ -395,7 +395,7 @@ to modulate a modular filter from a sequence while a MIDI track plays the notes.
   **SCALE** (the default: scale degrees, rows a third of the scale apart), **CHROM** (every semitone, rows a fourth apart, like a guitar or a Linnstrument),
   **PIANO** (pairs of rows: white keys below, the black keys above them between the whites, each pair an octave higher, starting on the C at or below the bottom pad)
   and **SCALE OCT** (scale degrees, rows an octave apart). CHROM and PIANO ignore the scale; roots are lit brighter in every layout, and black keys are dim.
-  Enc 2 still moves the whole keyboard (Mod = octave). Chord and Hold work in every layout; Multitrack tracks keep their drum rows. The layout is not saved with the project.
+  Enc 2 still moves the whole keyboard (Mod = octave); on a Matrix track the encoders do the same in Keyboard view (leave it to edit the matrix). Chord and Hold work in every layout; Multitrack tracks keep their drum rows. The layout is not saved with the project.
 - **Shift + Keyboard = Preview.** With Preview on (the default), pressing a pad in the step view also sounds it while the
   sequencer is stopped. With it off, step edits are silent. The Preview LED shows the state.
 - **Shift + Arp = Hold** (the Arp "hold" LED): keyboard notes stay on after you let go. Tap a latched pad again to turn it off; in a
