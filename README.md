@@ -14,7 +14,7 @@ an LFO, live recording, per-track clock division, a song arranger, 20 named proj
 | | |
 |---|---|
 | Hardware | OXI ONE **MK1** only (the MKII has different hardware) |
-| Version | OXIDE 1.5 (shown in the Config menu as `OXIDE1.5`) |
+| Version | OXIDE 1.6 (shown in the Config menu as `OXIDE1.6`) |
 | Size | about 75 KB of the unit's flash |
 | Language | C (GNU C11), no RTOS, no dynamic memory |
 | Tests | host-side unit tests for the engine, the saved-project format, undo and Euclid (see [Development](#development)) |
@@ -261,8 +261,10 @@ The 16 x 8 pads show one page (16 steps) of the selected track and 8 scale degre
 holding a pad and turning an encoder edits that step. Pad brightness follows velocity; the scale's root rows have a
 faint marker, beat columns have a dim marker, and the playhead column lights white.
 
-- **Gate length** is in ticks (96 per quarter note, 24 per step) from 1 to 96, so a gate of 96 ties a note over
-  4 steps. A new note on the same track cuts the previous one.
+- **Gate length** (hold a step, **Enc 3**) is in ticks (96 per quarter note, 24 per step) from 1 to 96, then in **whole steps from 5 to 128** (shown as `12ST`).
+  Past 96 ticks each click adds a step (hold **Mod** to move 8 at a time). A step is the track's own step, so a track on 1/8 counts 48 ticks per step.
+  So a gate of 16 steps on a 16-step track holds the note until the pattern loops. A new note on the same track cuts the previous one, and the loop restarts
+  the step, so a note longer than its track is cut and retriggered at the loop. The Stochastic gate range stays in ticks (1-96).
 - **Probability** is the chance a step plays, 0-100 % in 5 % clicks.
 - **Direction** is per track: forward, reverse, ping-pong or random.
 - **Tracks have independent lengths** (16/32/48/64) so they drift against each other.
@@ -593,7 +595,7 @@ track** come first, then the global rows.
 | | MIDI CLOCK | OFF, INT, ALWAYS |
 | | MIDI START | ON, OFF |
 | | PAD LEDS, BUTTON LED, SCREEN | Brightness |
-| | FIRMWARE | `OXIDE1.5` |
+| | FIRMWARE | `OXIDE1.6` |
 
 ---
 

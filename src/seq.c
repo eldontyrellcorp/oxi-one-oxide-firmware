@@ -1,5 +1,6 @@
 #include "seq.h"
 
+#include <stdio.h>
 #include <string.h>
 
 uint32_t seq_random(seq_t *s)
@@ -368,6 +369,48 @@ bool seq_page_duplicate(seq_pattern_t *p, int page)
 static const uint8_t div_periods[SEQ_DIVS] = {192, 96, 48, 32, 24, 16, 12, 8};   /* "1/2" is 192 */
 static const char *const div_names[SEQ_DIVS] = {"1/2", "1/4", "1/8", "1/8T", "1/16", "1/16T", "1/32", "1/32T"};
 
+int seq_gate_ticks(uint8_t gate, int period)
+{
+    if (gate <= SEQ_GATE_TICKS_MAX) {
+        return gate < 1 ? 1 : gate;
+    }
+    return (int)((gate > SEQ_GATE_MAX ? SEQ_GATE_MAX : gate) - 92) * period;
+}
+
+uint8_t seq_gate_from_ticks(int ticks, int period)
+{
+    if (ticks <= SEQ_GATE_TICKS_MAX) {
+        return (uint8_t)(ticks < 1 ? 1 : ticks);
+    }
+    int steps = (ticks + period / 2) / (period > 0 ? period : 24);
+    steps = steps < 5 ? 5 : steps > SEQ_GATE_MAX - 92 ? SEQ_GATE_MAX - 92 : steps;
+    return (uint8_t)(92 + steps);
+}
+
+uint8_t seq_gate_step(uint8_t gate, int d, bool fast)
+{
+    int g = gate < 1 ? 1 : gate > SEQ_GATE_MAX ? SEQ_GATE_MAX : gate;
+    for (; d > 0; d--) {
+        g = g < SEQ_GATE_TICKS_MAX ? (g + (fast ? 8 : 2) > SEQ_GATE_TICKS_MAX ? SEQ_GATE_TICKS_MAX : g + (fast ? 8 : 2))
+                                    : (g + (fast ? 8 : 1) > SEQ_GATE_MAX ? SEQ_GATE_MAX : g + (fast ? 8 : 1));
+    }
+    for (; d < 0; d++) {
+        g = g > SEQ_GATE_TICKS_MAX + 1 ? (g - (fast ? 8 : 1) < SEQ_GATE_TICKS_MAX + 1 ? SEQ_GATE_TICKS_MAX + 1 : g - (fast ? 8 : 1))
+          : g == SEQ_GATE_TICKS_MAX + 1 ? SEQ_GATE_TICKS_MAX
+                                        : (g - (fast ? 8 : 2) < 1 ? 1 : g - (fast ? 8 : 2));
+    }
+    return (uint8_t)g;
+}
+
+void seq_gate_text(uint8_t gate, char out[9])
+{
+    if (gate <= SEQ_GATE_TICKS_MAX) {
+        snprintf(out, 9, "%d", gate < 1 ? 1 : gate);
+    } else {
+        snprintf(out, 9, "%dST", (gate > SEQ_GATE_MAX ? SEQ_GATE_MAX : gate) - 92);
+    }
+}
+
 int seq_div_period(int d) { return d >= 0 && d < SEQ_DIVS ? (div_periods[d] ? div_periods[d] : 192) : 24; }
 const char *seq_div_name(int d) { return div_names[d >= 0 && d < SEQ_DIVS ? d : SEQ_DIV_DEFAULT]; }
 
@@ -562,7 +605,7 @@ void seq_stoch_roll_step(seq_t *s, int t, int step)
         st->vel = (uint8_t)rand_between(s, tr->svel_lo, tr->svel_hi, 1, 127);
     }
     if (tr->sgate_hi) {
-        st->gate = (uint8_t)rand_between(s, tr->sgate_lo, tr->sgate_hi, 1, SEQ_GATE_MAX);
+        st->gate = (uint8_t)rand_between(s, tr->sgate_lo, tr->sgate_hi, 1, SEQ_GATE_TICKS_MAX);
     }
 }
 
@@ -856,7 +899,7 @@ static void arp_emit(seq_t *s, int t, const uint8_t *src, int n, uint8_t vel)
     int g = period * (tr->arp.gate < 10 ? 10 : tr->arp.gate > 100 ? 100 : tr->arp.gate) / 100;
     v->note = list[idx];
     v->vel = (uint8_t)lfo_apply(s, t, SEQ_LFO_VEL, vel, 1, 127);
-    v->gate = (uint8_t)(g < 1 ? 1 : g);
+    v->gate = (uint16_t)(g < 1 ? 1 : g);
     v->remaining = v->gate;
     v->delay = 0;
     s->io.note_on(s->io.ctx, t, v->note, v->vel);
@@ -969,7 +1012,7 @@ static void matrix_service(seq_t *s, int t)
     seq_voice_t *v = &tr->voice[0];
     v->note = (uint8_t)pitch;
     v->vel = (uint8_t)hum_vel(s, tr, lfo_apply(s, t, SEQ_LFO_VEL, 16 + lvl[MX_VELOCITY] * 15, 1, 127));
-    v->gate = (uint8_t)lfo_apply(s, t, SEQ_LFO_GATE, mx_gate[lvl[MX_GATE]], 1, SEQ_GATE_MAX);
+    v->gate = (uint16_t)lfo_apply(s, t, SEQ_LFO_GATE, mx_gate[lvl[MX_GATE]], 1, SEQ_GATE_TICKS_MAX);
     v->delay = 0;
     v->remaining = v->gate;
     int code = SEQ_MX_RAT(m->cell[MX_NOTE][seq_mx_index(s, t, MX_NOTE)]);
@@ -1020,14 +1063,14 @@ static void play_notes(seq_t *s, int t, const uint8_t *notes, int count, int vel
         seq_voice_t *v = &tr->voice[i];
         v->note = notes[i];
         v->vel = (uint8_t)vel;
-        v->gate = (uint8_t)gate;
+        v->gate = (uint16_t)gate;
         int d = i * strum + delay;
         if (d > 0) {                            /* a strummed or humanized note starts later */
             v->delay = (uint8_t)d;
             v->remaining = 0;
         } else {
             v->delay = 0;
-            v->remaining = (uint8_t)gate;
+            v->remaining = (uint16_t)gate;
             s->io.note_on(s->io.ctx, t, v->note, v->vel);
         }
     }
@@ -1122,7 +1165,7 @@ static void trigger(seq_t *s, int t)
         return;
     }
     seq_release_track(s, t);    /* a new step cuts the previous one */
-    uint8_t gate = st->gate < 1 ? 1 : st->gate > SEQ_GATE_MAX ? SEQ_GATE_MAX : st->gate;
+    int gate = seq_gate_ticks(st->gate, seq_div_period(tr->div));
     if (seq_arp_applies(tr)) {          /* the notes become an arpeggio for as long as the gate lasts */
         memcpy(tr->arp_src, notes, (size_t)count);
         tr->arp_n = (uint8_t)count;
@@ -1130,7 +1173,7 @@ static void trigger(seq_t *s, int t)
         tr->arp_k = 0;
         tr->arp_cnt = 0;
         if (tr->arp.len == 0) {
-            tr->arp_run = (uint16_t)lfo_apply(s, t, SEQ_LFO_GATE, gate, 1, SEQ_GATE_MAX);
+            tr->arp_run = (uint16_t)lfo_apply(s, t, SEQ_LFO_GATE, gate, 1, 16000);
         } else if (tr->arp.len >= SEQ_ARP_LEN_NEXT) {
             tr->arp_run = 0xFFFF;               /* until the next step that plays cuts it */
         } else {
@@ -1138,7 +1181,7 @@ static void trigger(seq_t *s, int t)
         }
         return;
     }
-    gate = (uint8_t)lfo_apply(s, t, SEQ_LFO_GATE, gate, 1, SEQ_GATE_MAX);
+    gate = lfo_apply(s, t, SEQ_LFO_GATE, gate, 1, 16000);
     int strum = tr->mode == SEQ_MODE_CHORD && tr->chord.strum <= SEQ_STRUM_MAX ? tr->chord.strum : 0;
     if (tr->mode == SEQ_MODE_CHORD && tr->lfo.on && tr->lfo.dest == SEQ_LFO_STRUM) {
         strum += seq_lfo_value(s, t) * 12 / 1000;           /* +/-12 ticks around the setting */

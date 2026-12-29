@@ -1085,7 +1085,7 @@ static void menu_text(int i, char *name, char *value, char *section)
         break;
     default:
         snprintf(name, 12, "FIRMWARE");
-        snprintf(value, 9, "OXIDE1.5");
+        snprintf(value, 9, "OXIDE1.6");
         break;
     }
     snprintf(section, 12, "%s", sec);
@@ -1119,8 +1119,8 @@ static void menu_change(int i, int d)
         case 4: st->mutate = (uint8_t)clampi(st->mutate + d * 5, 0, 100); break;
         case 5: tk->svel_lo = (uint8_t)clampi(tk->svel_lo + d, 0, 127); break;
         case 6: tk->svel_hi = (uint8_t)clampi(tk->svel_hi + d, 0, 127); break;
-        case 7: tk->sgate_lo = (uint8_t)clampi(tk->sgate_lo + d, 0, SEQ_GATE_MAX); break;
-        default: tk->sgate_hi = (uint8_t)clampi(tk->sgate_hi + d, 0, SEQ_GATE_MAX); break;
+        case 7: tk->sgate_lo = (uint8_t)clampi(tk->sgate_lo + d, 0, SEQ_GATE_TICKS_MAX); break;
+        default: tk->sgate_hi = (uint8_t)clampi(tk->sgate_hi + d, 0, SEQ_GATE_TICKS_MAX); break;
         }
         return;
     }
@@ -1482,7 +1482,7 @@ static void rec_end(rec_hold_t *h)
     h->on = false;
     if (h->new_step && running && h->track == cur && !multi_track()) {
         int ticks = (int)(now_ticks() - h->start);
-        seq.track[cur].pat.steps[h->step].gate = (uint8_t)clampi(ticks, 6, SEQ_GATE_MAX);
+        seq.track[cur].pat.steps[h->step].gate = seq_gate_from_ticks(ticks < 6 ? 6 : ticks, seq_div_period(seq.track[cur].div));
     }
 }
 
@@ -2505,10 +2505,10 @@ static void on_encoders(void)
             if (!held.edited) {
                 snapshot();             /* one undo level for the whole gesture */
             }
-            st->gate = (uint8_t)clampi(st->gate + d * 2, 1, SEQ_GATE_MAX);
+            st->gate = seq_gate_step(st->gate, d, button_pressed(BTN_MOD));
             held.edited = true;
         } else {
-            p->def_gate = (uint8_t)clampi(p->def_gate + d * 2, 1, SEQ_GATE_MAX);
+            p->def_gate = seq_gate_step(p->def_gate, d, button_pressed(BTN_MOD));
         }
     }
     if ((d = enc_read(3)) != 0) {
@@ -2622,7 +2622,7 @@ static void fill_cells(ui_model_t *m, bool shift)
         } else {
             snprintf(m->value[1], 9, "--");
         }
-        snprintf(m->value[2], 9, "%d", st ? st->gate : p->def_gate);
+        seq_gate_text(st ? st->gate : p->def_gate, m->value[2]);
         if (st) {
             snprintf(m->value[3], 9, "%d%%", st->prob);
         } else if (kbd_view && !multi_track()) {

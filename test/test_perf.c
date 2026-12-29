@@ -318,6 +318,45 @@ int main(void)
         assert(count_on(0, 0, 12) == 2);
     }
 
+    /* ---- long gates: 1-96 ticks, then whole steps up to 128 ---- */
+    {
+        char tx[9];
+        assert(seq_gate_ticks(24, 24) == 24 && seq_gate_ticks(96, 24) == 96 && seq_gate_ticks(97, 24) == 5 * 24);
+        assert(seq_gate_ticks(SEQ_GATE_MAX, 24) == 128 * 24 && seq_gate_ticks(SEQ_GATE_MAX, 48) == 128 * 48);
+        seq_gate_text(18, tx); assert(!strcmp(tx, "18"));
+        seq_gate_text(97, tx); assert(!strcmp(tx, "5ST"));
+        seq_gate_text(SEQ_GATE_MAX, tx); assert(!strcmp(tx, "128ST"));
+        assert(seq_gate_step(94, 1, false) == 96 && seq_gate_step(96, 1, false) == 97 && seq_gate_step(97, -1, false) == 96);
+        assert(seq_gate_step(SEQ_GATE_MAX, 5, false) == SEQ_GATE_MAX && seq_gate_step(1, -3, false) == 1);
+        assert(seq_gate_step(100, 1, true) == 108 && seq_gate_step(100, -1, true) == 97 && seq_gate_step(10, 1, true) == 18);
+        assert(seq_gate_from_ticks(40, 24) == 40 && seq_gate_from_ticks(24 * 16, 24) == 92 + 16 && seq_gate_from_ticks(24 * 500, 24) == SEQ_GATE_MAX);
+        /* a 16-step note on a 16-step track holds until the loop, then retriggers */
+        fresh(&s);
+        seq_pattern_t *p = &s.track[0].pat;
+        p->length = 16;
+        seq_step_toggle(p, 0, 60);
+        p->steps[0].gate = (uint8_t)(92 + 16);
+        run(&s, 24 * 15 + 12);
+        assert(count_on(0, 0, 24 * 15 + 12) == 1);
+        for (int i = 0; i < nev; i++) assert(ev[i].on);                  /* no note-off yet: it is still sounding at step 15.5 */
+        /* a 40-step note on a 16-step track is cut by the next loop's note, never left hanging */
+        fresh(&s);
+        p = &s.track[0].pat;
+        p->length = 16;
+        seq_step_toggle(p, 0, 60);
+        p->steps[0].gate = (uint8_t)(92 + 40);
+        run(&s, 24 * 16 + 2);
+        assert(count_on(0, 0, 24 * 16 + 2) == 2);
+        run(&s, 24 * 16 * 4);
+        int ons = 0, offs = 0;
+        for (int i = 0; i < nev; i++) { ons += ev[i].on; offs += !ev[i].on; }
+        assert(ons - offs <= 1);
+        /* a division of 1/8: steps are 48 ticks, so 5 steps = 240 ticks */
+        fresh(&s);
+        s.track[0].div = SEQ_DIV_DEFAULT;
+        assert(seq_gate_ticks(97, seq_div_period(s.track[0].div)) == 5 * seq_div_period(SEQ_DIV_DEFAULT));
+    }
+
     printf("perf tests passed\n");
     return 0;
 }

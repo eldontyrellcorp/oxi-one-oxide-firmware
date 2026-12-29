@@ -19,7 +19,12 @@
 #define SEQ_PPQN        96
 #define SEQ_STEP_TICKS  24
 #define SEQ_NOTE_NONE   0xFF
-#define SEQ_GATE_MAX    96          /* ticks: a step can be tied over 4 steps */
+/*
+ * A step's gate is one byte: 1-96 are ticks (96 = 4 steps), 97-220 are a whole number of the track's steps, 5 to 128
+ * (code = 92 + steps), so a note can be held up to 128 steps. SEQ_GATE_TICKS_MAX is the longest in plain ticks.
+ */
+#define SEQ_GATE_TICKS_MAX  96
+#define SEQ_GATE_MAX        220
 
 typedef enum { SEQ_FWD, SEQ_REV, SEQ_PINGPONG, SEQ_RANDOM, SEQ_DIR_COUNT } seq_dir_t;
 
@@ -186,8 +191,9 @@ typedef struct {
 } seq_pattern_t;
 
 typedef struct {
-    uint8_t note, vel, gate;
-    uint8_t remaining;          /* ticks until note-off, 0 = not sounding */
+    uint8_t note, vel;
+    uint16_t gate;              /* ticks */
+    uint16_t remaining;         /* ticks until note-off, 0 = not sounding */
     uint8_t delay;              /* ticks until note-on (a strummed chord note), 0 = none pending */
 } seq_voice_t;
 
@@ -287,6 +293,10 @@ const char *seq_ratchet_name(const seq_step_t *st, char out[8]);
 
 /* Clock division and song helpers. */
 int seq_div_period(int div);                        /* ticks per step */
+int seq_gate_ticks(uint8_t gate, int period);       /* a step's gate code in ticks, `period` = the track's ticks per step */
+uint8_t seq_gate_from_ticks(int ticks, int period); /* the nearest gate code (a recorded note) */
+uint8_t seq_gate_step(uint8_t gate, int d, bool fast);  /* turn the gate by d clicks; fast: 8 at a time */
+void seq_gate_text(uint8_t gate, char out[9]);      /* "18" (ticks) or "12ST" (steps) */
 const char *seq_div_name(int div);
 void seq_song_default(seq_song_t *s);
 void seq_song_restart(seq_t *s);                    /* begin at the first section on the next bar */

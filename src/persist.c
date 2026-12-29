@@ -217,7 +217,7 @@ static void normalise(blob_t *b)
             b->m.lane_chan[t][i] = b->m.lane_chan[t][i] > 16 ? 0 : b->m.lane_chan[t][i];
         }
         for (int i = 0; i < 4; i++) {
-            uint8_t max = i < 2 ? 127 : SEQ_GATE_MAX;
+            uint8_t max = i < 2 ? 127 : SEQ_GATE_TICKS_MAX;
             b->m.stoch2[t][i] = b->m.stoch2[t][i] > max ? max : b->m.stoch2[t][i];
         }
         if (b->m.mode[t] != SEQ_MODE_MULTI) {
@@ -1027,8 +1027,8 @@ persist_result_t persist_load(int slot, seq_t *s, persist_settings_t *set, char 
         }
         s->track[t].svel_lo = best.m.stoch2[t][0] & 0x7F;
         s->track[t].svel_hi = best.m.stoch2[t][1] & 0x7F;
-        s->track[t].sgate_lo = best.m.stoch2[t][2] > SEQ_GATE_MAX ? SEQ_GATE_MAX : best.m.stoch2[t][2];
-        s->track[t].sgate_hi = best.m.stoch2[t][3] > SEQ_GATE_MAX ? SEQ_GATE_MAX : best.m.stoch2[t][3];
+        s->track[t].sgate_lo = best.m.stoch2[t][2] > SEQ_GATE_TICKS_MAX ? SEQ_GATE_TICKS_MAX : best.m.stoch2[t][2];
+        s->track[t].sgate_hi = best.m.stoch2[t][3] > SEQ_GATE_TICKS_MAX ? SEQ_GATE_TICKS_MAX : best.m.stoch2[t][3];
         s->track[t].hum_time = clamp8(best.m.trk_x[t][0], 0, 100);
         s->track[t].hum_vel = clamp8(best.m.trk_x[t][1], 0, 100);
         s->track[t].swing = (best.m.trk_x[t][2] >= 50 && best.m.trk_x[t][2] <= 75) ? best.m.trk_x[t][2] : 0;
