@@ -83,6 +83,7 @@ static bool kbd_view, preview = true, hold_on;
 static bool pat_open;                           /* the pattern page: the bottom pad row is the 16 patterns */
 static bool mod_open;                           /* the modulation page (Step/Chord button): 4 lanes of the selected track */
 static int mod_lane, mod_sel, mod_page;         /* the lane being edited, its parameter row, the 16 steps on the pads */
+static int pat_clip = -1;                       /* the pattern Copy picked, for Paste */
 static int pat_arm_n = -1, pat_arm_act;         /* a copy or empty waiting for its second tap */
 static uint32_t pat_arm_until;
 static uint8_t pat_gen_seen;
@@ -1839,7 +1840,7 @@ static void pat_pad(const control_event_t *e)
     }
     int n = e->x;
     char msg[24];
-    int act = button_pressed(BTN_COPY) ? 1 : button_pressed(BTN_INIT) ? 2 : 0;
+    int act = button_pressed(BTN_COPY) ? 1 : button_pressed(BTN_PASTE) ? 3 : button_pressed(BTN_INIT) ? 2 : 0;
     if (act == 0) {
         pat_arm_n = -1;
         if (n == seq.pattern) {
@@ -1853,24 +1854,35 @@ static void pat_pad(const control_event_t *e)
         set_status(msg);
         return;
     }
+    if (act == 1) {                             /* Copy + a pattern: remember it */
+        pat_arm_n = -1;
+        pat_clip = n;
+        snprintf(msg, sizeof(msg), "PATTERN %d COPIED", n + 1);
+        set_status(msg);
+        return;
+    }
     bool used = seq_pattern_used(&seq, n);
     bool armed = pat_arm_n == n && pat_arm_act == act && (int32_t)(pat_arm_until - system_millis()) > 0;
-    if (act == 1 && n == seq.pattern) {
-        set_status("THAT IS THIS PATTERN");
+    if (act == 3 && pat_clip < 0) {
+        set_status("COPY A PATTERN FIRST");
+        return;
+    }
+    if (act == 3 && n == pat_clip) {
+        set_status("THAT IS THE COPIED ONE");
         return;
     }
     if (used && !armed) {
         pat_arm_n = n;
         pat_arm_act = act;
         pat_arm_until = system_millis() + 2500;
-        snprintf(msg, sizeof(msg), "%s %d: TAP AGAIN", act == 1 ? "OVERWRITE" : "EMPTY", n + 1);
+        snprintf(msg, sizeof(msg), "%s %d: TAP AGAIN", act == 3 ? "OVERWRITE" : "EMPTY", n + 1);
         set_status(msg);
         return;
     }
     pat_arm_n = -1;
-    if (act == 1) {
-        if (seq_pattern_copy(&seq, seq.pattern, n)) {
-            snprintf(msg, sizeof(msg), "COPIED TO PATTERN %d", n + 1);
+    if (act == 3) {
+        if (seq_pattern_copy(&seq, pat_clip, n)) {
+            snprintf(msg, sizeof(msg), "PASTED TO PATTERN %d", n + 1);
         } else {
             snprintf(msg, sizeof(msg), "PATTERN MEMORY FULL");
         }

@@ -548,7 +548,8 @@ pads show and edit, and it plays.
 | Control (in the pattern page) | Action |
 |---|---|
 | Tap a pad | Play and edit that pattern (the playing notes are cut; the clock does not stop) |
-| Hold **Copy**, tap a pad | Copy the current pattern there. If that pattern holds notes it asks for a second tap ("OVERWRITE n: TAP AGAIN") |
+| Hold **Copy**, tap a pad | Copy that pattern ("PATTERN n COPIED") |
+| Hold **Paste**, tap a pad | Paste the copied pattern there (also over the current one). If the target holds notes it asks for a second tap ("OVERWRITE n: TAP AGAIN"). The copy is remembered, so you can paste it into several patterns; it is the pattern as it is at the moment you paste |
 | Hold **Init**, tap a pad | Empty that pattern (also asks for a second tap if it holds notes) |
 | **Play**, **Stop**, **Back** | Back (or Shift + Arranger) closes the page |
 
