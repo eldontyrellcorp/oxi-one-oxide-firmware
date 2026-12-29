@@ -49,6 +49,7 @@ void seq_init(seq_t *s, seq_io_t io)
         s->track[t].div = SEQ_DIV_DEFAULT;
         s->track[t].lfo_cc = -1;
         s->track[t].lock_cc = 74;
+        s->track[t].bank_msb = s->track[t].bank_lsb = s->track[t].program = SEQ_PC_OFF;
         s->track[t].lock_val = -1;
         static const uint8_t gm[SEQ_LANES] = {36, 38, 42, 46, 39, 41, 45, 49};   /* kick, snare, hats, clap, toms, crash */
         memcpy(s->track[t].lane_note, gm, SEQ_LANES);

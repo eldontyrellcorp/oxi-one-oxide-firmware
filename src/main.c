@@ -105,6 +105,13 @@ static void midi_send3(uint8_t status, uint8_t a, uint8_t b)
     midi_write(MIDI_USB, msg, 3);
 }
 
+static void midi_send2(uint8_t status, uint8_t a)
+{
+    const uint8_t msg[2] = {status, a};
+    midi_write(MIDI_TRS_OUT, msg, 2);
+    midi_write(MIDI_USB, msg, 2);
+}
+
 static void midi_send1(uint8_t status)
 {
     midi_write(MIDI_TRS_OUT, &status, 1);
@@ -327,11 +334,50 @@ static void ext_service(uint32_t now)
     }
 }
 
+/* Bank select (control changes 0 and 32) and program change for one channel; settings that are off are skipped. */
+static void send_program(uint8_t channel, const seq_track_t *tk)
+{
+    if (tk->bank_msb <= 127) {
+        midi_send3((uint8_t)(0xB0 | channel), 0, tk->bank_msb);
+    }
+    if (tk->bank_lsb <= 127) {
+        midi_send3((uint8_t)(0xB0 | channel), 32, tk->bank_lsb);
+    }
+    if (tk->program <= 127) {
+        midi_send2((uint8_t)(0xC0 | channel), tk->program);
+    }
+}
+
+/* Every track's bank and program, on its channel (a Multitrack also on each lane's own channel). Sent once when playing starts. */
+static void send_programs(void)
+{
+    for (int t = 0; t < SEQ_TRACKS; t++) {
+        const seq_track_t *tk = &seq.track[t];
+        if (tk->bank_msb > 127 && tk->bank_lsb > 127 && tk->program > 127) {
+            continue;
+        }
+        send_program(chan[t], tk);
+        if (tk->mode == SEQ_MODE_MULTI) {
+            for (int l = 0; l < SEQ_LANES; l++) {
+                uint8_t lc = tk->lane_chan[l];
+                bool seen = lc == 0 || lc - 1 == chan[t];
+                for (int k = 0; k < l && !seen; k++) {
+                    seen = tk->lane_chan[k] == lc;
+                }
+                if (!seen) {
+                    send_program((uint8_t)(lc - 1), tk);
+                }
+            }
+        }
+    }
+}
+
 static void transport_start(bool from_start)
 {
     if (running) {
         return;
     }
+    send_programs();                    /* before the first note, so the sounds are ready */
     if (from_start) {
         seq_reset(&seq);
     }
@@ -761,6 +807,7 @@ enum { MENU_CHAN0 = 0, MENU_GATEV = SEQ_TRACKS, MENU_CLOCK, MENU_CLKOUT, MENU_MC
        /* the selected track's own settings, listed first */
        MENU_MODE = MENU_COUNT, MENU_CTYPE, MENU_CVOICE, MENU_CSPREAD, MENU_CSTRUM, MENU_LFOCC, MENU_ARPLEN, MENU_ARPGATE,
        MENU_DIV, MENU_HUMT, MENU_HUMV, MENU_TSWING, MENU_CVMODE, MENU_LOCKCC,
+       MENU_BMSB, MENU_BLSB, MENU_PROG, MENU_SENDPC,
        MENU_LANE0,                                      /* ...a note per lane */
        MENU_LCHAN0 = MENU_LANE0 + SEQ_LANES,            /* ...and a MIDI channel per lane */
        MENU_STOCH0 = MENU_LCHAN0 + SEQ_LANES };         /* ...and the stochastic ones */
@@ -808,6 +855,10 @@ static int menu_ids(int ids[MENU_MAXROWS])
     if (seq.track[cur].mode != SEQ_MODE_MATRIX) {
         ids[n++] = MENU_LOCKCC;                 /* a matrix track has no steps to lock */
     }
+    ids[n++] = MENU_BMSB;
+    ids[n++] = MENU_BLSB;
+    ids[n++] = MENU_PROG;
+    ids[n++] = MENU_SENDPC;
     ids[n++] = MENU_LFOCC;
     for (int i = 0; i < MENU_COUNT; i++) {
         ids[n++] = i;
@@ -954,6 +1005,22 @@ static void menu_text(int i, char *name, char *value, char *section)
             snprintf(name, 12, "LOCK CC");
             snprintf(value, 9, "%d", tk->lock_cc);
             break;
+        case MENU_BMSB:
+            snprintf(name, 12, "BANK MSB");
+            snprintf(value, 9, tk->bank_msb <= 127 ? "%d" : "OFF", tk->bank_msb);
+            break;
+        case MENU_BLSB:
+            snprintf(name, 12, "BANK LSB");
+            snprintf(value, 9, tk->bank_lsb <= 127 ? "%d" : "OFF", tk->bank_lsb);
+            break;
+        case MENU_PROG:
+            snprintf(name, 12, "PROGRAM");
+            snprintf(value, 9, tk->program <= 127 ? "%d" : "OFF", tk->program + 1);      /* shown 1-128 like most synths */
+            break;
+        case MENU_SENDPC:
+            snprintf(name, 12, "SEND NOW");
+            snprintf(value, 9, "TURN");
+            break;
         case MENU_CTYPE:
             snprintf(name, 12, "CHORD TYPE");
             snprintf(value, 9, "%s", seq_chord_name(tk->chord.type));
@@ -1013,10 +1080,20 @@ static void menu_text(int i, char *name, char *value, char *section)
         break;
     default:
         snprintf(name, 12, "FIRMWARE");
-        snprintf(value, 9, "OXIDE1.2");
+        snprintf(value, 9, "OXIDE1.3");
         break;
     }
     snprintf(section, 12, "%s", sec);
+}
+
+/* A bank or program value: OFF (0xFF), then 0-127; turning down from 0 goes back to OFF. */
+static uint8_t pc_step(uint8_t v, int d)
+{
+    if (v > 127) {
+        return d > 0 ? 0 : SEQ_PC_OFF;
+    }
+    int n = v + d;
+    return n < 0 ? SEQ_PC_OFF : (uint8_t)(n > 127 ? 127 : n);
 }
 
 static void menu_change(int i, int d)
@@ -1102,6 +1179,19 @@ static void menu_change(int i, int d)
         break;
     case MENU_LOCKCC:
         tk->lock_cc = (uint8_t)clampi(tk->lock_cc + d, 0, 127);
+        break;
+    case MENU_BMSB:
+        tk->bank_msb = pc_step(tk->bank_msb, d);
+        break;
+    case MENU_BLSB:
+        tk->bank_lsb = pc_step(tk->bank_lsb, d);
+        break;
+    case MENU_PROG:
+        tk->program = pc_step(tk->program, d);
+        break;
+    case MENU_SENDPC:                           /* send this track's bank and program right now */
+        send_program(chan[cur], tk);
+        set_status(tk->bank_msb > 127 && tk->bank_lsb > 127 && tk->program > 127 ? "NOTHING SET" : "SENT");
         break;
     case MENU_CTYPE:
         seq_release_track(&seq, cur);

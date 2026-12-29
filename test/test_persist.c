@@ -493,6 +493,9 @@ int main(void)
             big.track[t].swing = t % 2 ? (uint8_t)(50 + t) : 0;
             big.track[t].cv_mode = (uint8_t)(t % SEQ_CV_MODES);
             big.track[t].lock_cc = (uint8_t)(20 + t);
+            big.track[t].bank_msb = (uint8_t)(t % 3 == 0 ? SEQ_PC_OFF : t);
+            big.track[t].bank_lsb = (uint8_t)(t % 2 ? SEQ_PC_OFF : 100 + t);
+            big.track[t].program = (uint8_t)(127 - t);
         }
         big.song.on = 1; big.song.len = 3; big.song.once = 1;
         big.song.e[0] = (seq_song_entry_t){1, 4, 0, -7, 0};
@@ -516,6 +519,8 @@ int main(void)
             assert(y.track[t].hum_time == big.track[t].hum_time && y.track[t].hum_vel == big.track[t].hum_vel);
             assert(y.track[t].swing == big.track[t].swing && y.track[t].cv_mode == big.track[t].cv_mode);
             assert(y.track[t].lock_cc == big.track[t].lock_cc && y.track[t].lock_val == -1);
+            assert(y.track[t].bank_msb == big.track[t].bank_msb && y.track[t].bank_lsb == big.track[t].bank_lsb &&
+                   y.track[t].program == big.track[t].program);
         }
         assert(y.song.once == 1 && y.song.len == 3 && y.song.e[0].transpose == -7 && y.song.e[1].transpose == 12 &&
                y.song.e[1].jump == 3 && y.song.e[2].jump == 1 && y.song.e[2].page == 2 && y.song.e[1].bars == 8);
@@ -592,7 +597,7 @@ int main(void)
             if (hh[0] != 0x5153584Fu) k = 1;
             storage_read(stub_sector(16, k), sec, sizeof(sec));
             memcpy(hh, sec, sizeof(hh));
-            assert(hh[1] == 12u);
+            assert(hh[1] == 13u);
             unsigned image_len = 0;
             for (unsigned n = 4095; n > 16; n--) if (sec[n] != 0xFF) { image_len = n + 1 - 16; break; }
             (void)image_len;
@@ -621,6 +626,14 @@ int main(void)
             memcpy(out, hh, sizeof(hh));
             memcpy(out + 16, full12, len11);
             stub_raw(stub_sector(17, 0), out, 16 + len11);
+            /* the same image as version 12: the version-12 block kept, only the bank and program bytes cut off */
+            unsigned len12v = len11 + x_len;
+            hh[1] = 12u;
+            hh[3] = persist_crc32(full12, len12v);
+            memset(out, 0xFF, sizeof(out));
+            memcpy(out, hh, sizeof(hh));
+            memcpy(out + 16, full12, len12v);
+            stub_raw(stub_sector(18, 0), out, 16 + len12v);
         }
         persist_list(info);
         assert(info[17].state == SLOT_USED && !strcmp(info[17].name, "V11"));
@@ -629,6 +642,10 @@ int main(void)
         assert(y.track[2].pat.steps[5].rat == 0 && y.track[2].pat.steps[5].lock == SEQ_LOCK_NONE);
         assert(y.track[2].hum_time == 0 && y.track[2].swing == 0 && y.track[2].cv_mode == SEQ_CV_PITCH && y.track[2].lock_cc == 74);
         assert(y.song.e[0].transpose == 0 && y.song.e[0].jump == 0 && y.song.once == 0);
+        assert(y.track[2].bank_msb == SEQ_PC_OFF && y.track[2].bank_lsb == SEQ_PC_OFF && y.track[2].program == SEQ_PC_OFF);
+        persist_list(info);
+        assert(info[18].state == SLOT_USED && !strcmp(info[18].name, "V11"));
+        assert(persist_load(18, &y, &got, name) == PERSIST_OK && y.track[2].div == 2 && y.track[2].program == SEQ_PC_OFF);
     }
 
     /* Everything stayed inside the project area: 160 KB at 0x4C0000 and the same again for spill sectors, nowhere else

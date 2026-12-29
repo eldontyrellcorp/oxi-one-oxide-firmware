@@ -14,7 +14,7 @@ an LFO, live recording, per-track clock division, a song arranger, 20 named proj
 | | |
 |---|---|
 | Hardware | OXI ONE **MK1** only (the MKII has different hardware) |
-| Version | OXIDE 1.2 (shown in the Config menu as `OXIDE1.2`) |
+| Version | OXIDE 1.3 (shown in the Config menu as `OXIDE1.3`) |
 | Size | about 75 KB of the unit's flash |
 | Language | C (GNU C11), no RTOS, no dynamic memory |
 | Tests | host-side unit tests for the engine, the saved-project format, undo and Euclid (see [Development](#development)) |
@@ -35,7 +35,7 @@ are not photos of the unit.)*
 5. [Controls reference](#controls-reference)
 6. [Editing steps](#editing-steps)
 7. [Track modes](#track-modes) (Chord, Multitrack, Stochastic, Matriceal)
-   - [Ratchets, locks, humanize, swing and CV modulation](#ratchets-locks-humanize-track-swing-and-cv-modulation)
+   - [Ratchets, locks, bank and program, humanize, swing and CV modulation](#ratchets-locks-bank-and-program-humanize-track-swing-and-cv-modulation)
 8. [Keyboard, Preview and Hold](#keyboard-preview-and-hold)
 9. [Arpeggiator](#arpeggiator)
 10. [LFO](#lfo)
@@ -70,6 +70,7 @@ are not photos of the unit.)*
 - **Arpeggiator** (6 patterns, 6 rates, 1-4 octaves, length in steps) and **LFO** (6 shapes; targets a MIDI CC, velocity,
   gate length, arp speed or chord strum), per track.
 - **Song arranger:** up to 32 sections with per-section bars, track mutes, pattern page, **transpose**, and **jump** (loop or reorder), and a song can **play once**.
+- **Bank select and program change** per track, sent once whenever the transport starts (so the right sound is called up when you play a pattern or a song).
 - **Per-step ratchets** (2-4 hits, flat, louder or softer) and **parameter locks** (a control change value per step), **humanize** (timing and velocity),
   **swing per track**, and CV outputs that can carry a track's **LFO or step locks** instead of its pitch.
 - **20 named projects** with an on-screen pad keyboard for naming, and **delete** (a project may use two flash sectors).
@@ -356,7 +357,7 @@ click). **Random** re-rolls the selected matrix, **Init** resets all five. Trans
 
 ---
 
-## Ratchets, locks, humanize, track swing and CV modulation
+## Ratchets, locks, bank and program, humanize, track swing and CV modulation
 
 **Ratchet (per step).** Hold a step that has notes and turn **Enc 2** (RATCH): OFF, then 2, 3 or 4 hits in the step, evenly spaced, each in three flavours:
 flat (`2X`), getting louder (`2X+`) or softer (`2X-`). A chord retriggers as a whole. Each hit is as long as the step's gate would be if the step were
@@ -367,6 +368,12 @@ nothing on a track with its Arp on (the arp already retriggers) or in Matrix mod
 when it plays, on the track's channel, with that value (OFF, 64 on the first click up, then 0-127 in twos; below 0 it goes back to OFF). The control change
 number is **LOCK CC** in Config (default 74, the filter on many synths) and is the same for the whole track, so one track carries one locked parameter.
 A lock is sent whether or not the step's notes pass their probability. Steps with a lock show a dot on the top line of the overview. Undo covers both.
+
+**Bank and program change (per track).** In Config, each track has **BANK MSB**, **BANK LSB** and **PROGRAM** (each OFF by default). Whenever the transport starts
+(Play, Shift + Play, or an incoming MIDI/jack start) OXIDE sends, before the first note and for every track that has something set, in this order: control change 0
+(bank MSB), control change 32 (bank LSB), program change, all on that track's MIDI channel (a Multitrack also sends on each lane's own channel). That covers playing a
+pattern or a song alike, because a song is just the transport running. PROGRAM is shown 1-128 like most synth displays (it is sent as 0-127). **SEND NOW** (turn
+the encoder) sends the selected track's settings straight away, without playing, to set a synth up. They are saved with the project. The same settings are sent again every time you press Play, not only the first time after loading.
 
 **Humanize (per track).** **HUMAN TIME** delays each step by a random 0 to 8 ticks (at 100 %), **HUMAN VEL** adds a random +/-30 to the velocity (at 100 %).
 Notes are only ever late, never early. Both are OFF by default, and then nothing random is drawn at all.
@@ -566,6 +573,9 @@ track** come first, then the global rows.
 | | TRK SWING | GLOBAL, or 50-75 % for this track |
 | | CV MODE | PITCH, LFO, LOCK |
 | | LOCK CC | 0-127 (not in Matrix mode) |
+| | BANK MSB / BANK LSB | OFF, 0-127: sent as control changes 0 and 32 when playing starts |
+| | PROGRAM | OFF, 1-128: a program change sent when playing starts |
+| | SEND NOW | turn the encoder to send this track's bank and program immediately |
 | | LFO CC | 0-127 |
 | MIDI | T1-T8 CHANNEL | 1-16 per track (default: track n on channel n) |
 | ANALOG | GATE V OUT | 5V / 10V (10 V asks for confirmation) |
@@ -574,7 +584,7 @@ track** come first, then the global rows.
 | | MIDI CLOCK | OFF, INT, ALWAYS |
 | | MIDI START | ON, OFF |
 | | PAD LEDS, BUTTON LED, SCREEN | Brightness |
-| | FIRMWARE | `OXIDE1.2` |
+| | FIRMWARE | `OXIDE1.3` |
 
 ---
 
@@ -633,6 +643,7 @@ The image is variable length so that a full 8-track project fits:
 | 10 | arpeggiator and LFO; steps of Mono, Chord, Stoch and Matrix tracks keep **one note** (Poly and Multi keep four) |
 | 11 | clock division, lane MIDI channels, stochastic ranges, the song, sync options |
 | 12 | ratchet and lock per step; humanize, track swing, CV mode and lock CC per track; song transpose, jump and once; the spill sector |
+| 13 | bank select (MSB, LSB) and program per track |
 
 **All older versions still load** (missing settings take their defaults). Lane notes and matrices are only kept for tracks that are in
 that mode when you save; the extra notes of a non-Poly track are not kept. The format code is `src/persist.c`.

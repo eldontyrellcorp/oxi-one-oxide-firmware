@@ -164,6 +164,7 @@ typedef struct {
     uint8_t lock;               /* parameter lock: a control change value 0-127 sent when the step plays, SEQ_LOCK_NONE = none */
 } seq_step_t;
 #define SEQ_LOCK_NONE       0xFF
+#define SEQ_PC_OFF          0xFF        /* a bank or program that is not sent */
 #define SEQ_RAT_HITS(st)    (1 + ((st)->rat & 3))
 #define SEQ_RAT_RAMP(st)    (((st)->rat >> 2) & 3)         /* 0 flat, 1 louder, 2 softer */
 #define SEQ_RAT_MAKE(hits, ramp)  ((uint8_t)((((hits) - 1) & 3) | (((ramp) & 3) << 2)))
@@ -210,6 +211,7 @@ typedef struct {
     uint8_t swing;                  /* this track's own swing 50-75, 0 = the global swing */
     uint8_t cv_mode;                /* CV output: SEQ_CV_PITCH, SEQ_CV_LFO or SEQ_CV_LOCK */
     uint8_t lock_cc;                /* the control change number the steps' locks send */
+    uint8_t bank_msb, bank_lsb, program;    /* sent once when the transport starts: SEQ_PC_OFF = not sent */
     int16_t lock_val;               /* the last lock value played, -1 = none yet */
     uint8_t rat_left, rat_cnt, rat_sub;     /* ratchet in progress: hits still to play, ticks to the next, ticks between hits */
     uint8_t rat_n, rat_k, rat_ramp, rat_vel, rat_gate;

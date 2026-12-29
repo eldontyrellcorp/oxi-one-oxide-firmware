@@ -15,8 +15,9 @@
 #define VERSION_OCT     9u              /* + an octave for each NOTE-matrix cell */
 #define VERSION_FX      10u             /* + arpeggiator and LFO; steps of Mono/Chord/Stoch/Matrix tracks keep one note */
 #define VERSION_DIV     11u             /* + clock division, lane channels, stochastic ranges, song, sync options */
-#define VERSION         12u             /* + ratchets, parameter locks, humanize, track swing, CV modes, song transpose/jump/once;
+#define VERSION_X       12u             /* + ratchets, parameter locks, humanize, track swing, CV modes, song transpose/jump/once;
                                            a project may now spill into a second sector */
+#define VERSION         13u             /* + bank select and program change per track */
 #define SECTOR          4096u
 #define SPILL_MAGIC     0x5053584Fu     /* "OXSP": the second sector of a version-12 project that outgrew the first */
 
@@ -58,6 +59,7 @@ typedef struct __attribute__((packed)) {
     seq_opts_t opts;
     uint8_t step_x[SEQ_TRACKS][SEQ_MAX_STEPS][2];   /* version 12 on: each step's ratchet and lock */
     uint8_t trk_x[SEQ_TRACKS][5];                   /* hum_time, hum_vel, swing, cv_mode, lock_cc */
+    uint8_t trk_y[SEQ_TRACKS][3];                   /* version 13 on: bank MSB, bank LSB, program (0xFF = off) */
 } modes_t;
 
 static void default_fx(modes_t *m)
@@ -78,6 +80,7 @@ static void default_fx(modes_t *m)
         }
         memset(m->trk_x[t], 0, sizeof(m->trk_x[t]));
         m->trk_x[t][4] = 74;
+        memset(m->trk_y[t], SEQ_PC_OFF, sizeof(m->trk_y[t]));
     }
 }
 
@@ -146,7 +149,8 @@ typedef struct __attribute__((packed)) {
 #define MAX_IMAGE11   (MAX_IMAGE10 + EXT_SIZE)
 /* Version 12 adds: per step ratchet and lock (2 bytes x 64 x 8), per track 5 bytes, per song section transpose and jump, song once. */
 #define X_SIZE        (SEQ_TRACKS * SEQ_MAX_STEPS * 2 + SEQ_TRACKS * 5 + SEQ_SONG_MAX * 2 + 1)
-#define MAX_IMAGE12   (MAX_IMAGE11 + X_SIZE)
+#define Y_SIZE        (SEQ_TRACKS * 3)
+#define MAX_IMAGE12   (MAX_IMAGE11 + X_SIZE + Y_SIZE)
 #define MAX_IMAGE     (MAX_IMAGE12 > MAX_IMAGE9 ? MAX_IMAGE12 : MAX_IMAGE9)
 #define PRIM_CAP      (SECTOR - (unsigned)sizeof(header_t))       /* image bytes that fit after the header */
 
@@ -254,6 +258,9 @@ static void normalise(blob_t *b)
         k[2] = (k[2] >= 50 && k[2] <= 75) ? k[2] : 0;
         k[3] = k[3] < SEQ_CV_MODES ? k[3] : 0;
         k[4] &= 0x7F;
+        for (int i = 0; i < 3; i++) {
+            b->m.trk_y[t][i] = b->m.trk_y[t][i] > 127 ? SEQ_PC_OFF : b->m.trk_y[t][i];
+        }
     }
     b->m.opts.clk_out = b->m.opts.clk_out < SEQ_CLK_OUTS ? b->m.opts.clk_out : 2;
     b->m.opts.midi_clock = b->m.opts.midi_clock > 2 ? 1 : b->m.opts.midi_clock;
@@ -373,6 +380,7 @@ static unsigned pack_image(const blob_t *b, uint8_t *out)
         out[n++] = b->m.song.e[i].jump;
     }
     out[n++] = b->m.song.once;
+    memcpy(out + n, b->m.trk_y, sizeof(b->m.trk_y)); n += sizeof(b->m.trk_y);       /* version 13 */
     return n;
 }
 
@@ -407,6 +415,11 @@ static void unpack_x(const uint8_t *in, blob_t *b)
         b->m.song.e[i].jump = in[n++];
     }
     b->m.song.once = in[n++];
+}
+
+static void unpack_y(const uint8_t *in, blob_t *b)
+{
+    memcpy(b->m.trk_y, in, sizeof(b->m.trk_y));
 }
 
 static unsigned image10_len(const uint8_t mode[SEQ_TRACKS])
@@ -555,7 +568,7 @@ static sec_kind_t classify(uint32_t addr, uint32_t spill, blob_t *b, bool full)
     default_fx(&b->m);
     storage_read(addr, &b->h, sizeof(b->h));
     if (b->h.magic == MAGIC) {
-        if (b->h.version == VERSION || b->h.version == VERSION_DIV || b->h.version == VERSION_FX) {
+        if (b->h.version == VERSION || b->h.version == VERSION_X || b->h.version == VERSION_DIV || b->h.version == VERSION_FX) {
             static uint8_t raw10[MAX_IMAGE];
             read_image(addr, spill, 0, raw10, FIXED10_SIZE);
             const uint8_t *modes = raw10 + HEAD10_SIZE;
@@ -565,8 +578,8 @@ static sec_kind_t classify(uint32_t addr, uint32_t spill, blob_t *b, bool full)
                 }
             }
             unsigned total = image10_len(modes) + (b->h.version >= VERSION_DIV ? EXT_SIZE : 0)
-                             + (b->h.version == VERSION ? X_SIZE : 0);
-            if (total > MAX_IMAGE || (b->h.version != VERSION && total > PRIM_CAP)) {
+                             + (b->h.version >= VERSION_X ? X_SIZE : 0) + (b->h.version == VERSION ? Y_SIZE : 0);
+            if (total > MAX_IMAGE || (b->h.version < VERSION_X && total > PRIM_CAP)) {
                 return SEC_STALE;
             }
             if (total > PRIM_CAP) {             /* the rest is in the spill sector, which must belong to this save */
@@ -584,8 +597,11 @@ static sec_kind_t classify(uint32_t addr, uint32_t spill, blob_t *b, bool full)
             if (b->h.version >= VERSION_DIV) {
                 unpack_ext(raw10 + image10_len(modes), b);
             }
-            if (b->h.version == VERSION) {
+            if (b->h.version >= VERSION_X) {
                 unpack_x(raw10 + image10_len(modes) + EXT_SIZE, b);
+            }
+            if (b->h.version == VERSION) {
+                unpack_y(raw10 + image10_len(modes) + EXT_SIZE + X_SIZE, b);
             }
             b->p.name[PROJECT_NAME_LEN] = 0;
             return SEC_VALID;
@@ -796,6 +812,9 @@ persist_result_t persist_save(int slot, const char *name, const seq_t *s, const 
         b.m.trk_x[t][2] = s->track[t].swing;
         b.m.trk_x[t][3] = s->track[t].cv_mode;
         b.m.trk_x[t][4] = s->track[t].lock_cc;
+        b.m.trk_y[t][0] = s->track[t].bank_msb;
+        b.m.trk_y[t][1] = s->track[t].bank_lsb;
+        b.m.trk_y[t][2] = s->track[t].program;
         b.p.base.muted[t] = s->track[t].muted;
         b.m.mode[t] = s->track[t].mode;
         b.m.chord[t] = s->track[t].chord;
@@ -973,6 +992,9 @@ persist_result_t persist_load(int slot, seq_t *s, persist_settings_t *set, char 
         s->track[t].swing = (best.m.trk_x[t][2] >= 50 && best.m.trk_x[t][2] <= 75) ? best.m.trk_x[t][2] : 0;
         s->track[t].cv_mode = best.m.trk_x[t][3] < SEQ_CV_MODES ? best.m.trk_x[t][3] : 0;
         s->track[t].lock_cc = best.m.trk_x[t][4] & 0x7F;
+        s->track[t].bank_msb = best.m.trk_y[t][0] > 127 ? SEQ_PC_OFF : best.m.trk_y[t][0];
+        s->track[t].bank_lsb = best.m.trk_y[t][1] > 127 ? SEQ_PC_OFF : best.m.trk_y[t][1];
+        s->track[t].program = best.m.trk_y[t][2] > 127 ? SEQ_PC_OFF : best.m.trk_y[t][2];
         s->track[t].lock_val = -1;
         s->track[t].rat_left = 0;
         s->track[t].restart = false;
