@@ -43,6 +43,16 @@ jobs:
       - name: Name the file
         shell: bash
         run: cp "installer/${{ matrix.dist }}" "${{ matrix.asset }}"
+      - name: Make the AppImage
+        if: runner.os == 'Linux'
+        run: installer/build_appimage.sh
+      - name: Attach the AppImage
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: gh release upload "$TAG" installer/OXIDE-Installer-x86_64.AppImage --clobber --repo "${{ github.repository }}"
       - name: Attach to the release
         shell: bash
         env:

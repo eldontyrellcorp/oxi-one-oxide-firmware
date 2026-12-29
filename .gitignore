@@ -9,3 +9,6 @@ __pycache__/
 /installer/bad*
 /installer/dist/
 /installer/*.spec
+/installer/AppDir/
+/installer/appimagetool
+/installer/*.AppImage

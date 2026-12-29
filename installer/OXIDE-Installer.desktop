@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=OXIDE Installer
+Comment=Install OXIDE firmware on an OXI ONE MK1
+Exec=OXIDE-Installer
+Icon=oxide-installer
+Categories=Utility;AudioVideo;
+Terminal=false

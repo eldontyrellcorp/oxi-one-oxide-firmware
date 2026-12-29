@@ -82,9 +82,9 @@ are not photos of the unit.)*
 
 ### The easy way: OXIDE Installer (Windows and Linux)
 
-Download **OXIDE-Installer-windows.exe** or **OXIDE-Installer-linux** from the
-[latest release](https://github.com/eldontyrellcorp/oxi-one-oxide-firmware/releases/latest) and run it (on Linux:
-`chmod +x OXIDE-Installer-linux` first). It finds the newest OXIDE release on GitHub (older ones are in the drop-down),
+Download **OXIDE-Installer-windows.exe** (Windows) or **OXIDE-Installer-x86_64.AppImage** (Linux) from the
+[latest release](https://github.com/eldontyrellcorp/oxi-one-oxide-firmware/releases/latest) and run it (on Linux, make it executable first:
+`chmod +x OXIDE-Installer-x86_64.AppImage`). It finds the newest OXIDE release on GitHub (older ones are in the drop-down),
 downloads it, checks its checksum, and uploads it to your OXI ONE:
 
 1. Switch the OXI ONE off, connect it by USB, hold **Mute** and switch it on (the screen stays blank).
@@ -94,6 +94,8 @@ downloads it, checks its checksum, and uploads it to your OXI ONE:
 It uses the same update channel as the official updates (the SDK's bootloader protocol) and nothing else: it never
 touches the bootloader or your projects. **Use a file...** installs a `.syx`/`.bin` you built yourself. Windows may show a
 SmartScreen warning because the program is not code-signed; the source is in `installer/`.
+The AppImage runs on any 64-bit Linux distribution with glibc 2.35 or newer (Ubuntu 22.04+, Debian 12+, Fedora, Arch, ...);
+there is also a plain binary, `OXIDE-Installer-linux`, and older systems can run it from source (below).
 Without the window: `python3 installer/oxide_installer.py --cli` (installs the latest) or `--list`, `--check FILE`.
 Run it from source with Python 3.9+, Tk, and `pip install -r installer/requirements.txt` (on Linux, `amidi` from
 alsa-utils is used when present). Tests: `python3 installer/test_core.py FIRMWARE.syx FIRMWARE.bin`.
