@@ -326,6 +326,9 @@ typedef struct {
     uint8_t retrig[SEQ_TRACKS];
     uint8_t fx, fx2;
     uint8_t cyc[SEQ_TRACKS];    /* play/stop cycle per track: 0 = off, else a ratio 1-5 (seq_cycle_ratio) */
+    uint8_t rnd[SEQ_TRACKS];    /* random play per track: 0 = off, else amount 1-4 = 25/50/75/100 % of the notes */
+    uint8_t rnd_w;              /* random play weights: seq_weights_t (FLAT, ROOT, WALK) */
+    uint8_t rnd_range;          /* random play range: 0 = the pattern's own, 1 = +/- an octave around it, 2 = the track's stochastic range */
     uint8_t cyc_unit;           /* length of one play/stop unit: 0-7: 1/2 step ... 4 bars (seq_cycle_unit_ticks) */
     uint32_t cyc_start[SEQ_TRACKS];     /* tick the cycle starts (the next unit boundary after it was switched on) */
     uint8_t latch;              /* 1 = the pads of this page stay on after release (only the page's UI reads it) */

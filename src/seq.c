@@ -483,6 +483,7 @@ void seq_perf_reset(seq_t *s)
     s->perf.m_gate = 100;
     s->perf.m_dens = 100;
     s->perf.cyc_unit = SEQ_CYC_UNIT_DEFAULT;
+    s->perf.rnd_range = 1;
     s->perf.queued = -1;
 }
 
@@ -490,7 +491,7 @@ bool seq_perf_neutral(const seq_t *s)
 {
     const seq_perf_t *p = &s->perf;
     for (int t = 0; t < SEQ_TRACKS; t++) {
-        if (p->retrig[t] || p->cyc[t]) {
+        if (p->retrig[t] || p->cyc[t] || p->rnd[t]) {
             return false;
         }
     }
@@ -1159,9 +1160,21 @@ static int next_pos(seq_t *s, seq_track_t *tr)
 }
 
 /* One note from low..high: only scale tones, shaped by the weights. -1 if the range holds none. */
+static int pick_note(seq_t *s, int lo, int hi, int weights, int last);
+
 static int stoch_pick(seq_t *s, seq_track_t *tr)
 {
-    int lo = tr->stoch.low, hi = tr->stoch.high;
+    return pick_note(s, tr->stoch.low, tr->stoch.high, tr->stoch.weights, tr->stoch_last);
+}
+
+static int pick_note(seq_t *s, int lo, int hi, int weights, int last)
+{
+    if (lo < 0) {
+        lo = 0;
+    }
+    if (hi > 127) {
+        hi = 127;
+    }
     if (lo > hi) {
         int x = lo; lo = hi; hi = x;
     }
@@ -1171,10 +1184,10 @@ static int stoch_pick(seq_t *s, seq_track_t *tr)
         uint32_t weight = 0;
         if (s->scale_mask & (1u << ((n % 12 + 12) % 12))) {
             weight = 1;
-            if (tr->stoch.weights == SEQ_W_ROOT) {          /* root and fifth, then thirds */
+            if (weights == SEQ_W_ROOT) {          /* root and fifth, then thirds */
                 weight = pc == 0 ? 8 : pc == 7 ? 5 : (pc == 3 || pc == 4) ? 3 : 1;
-            } else if (tr->stoch.weights == SEQ_W_WALK) {   /* near the last note */
-                int dist = n > tr->stoch_last ? n - tr->stoch_last : tr->stoch_last - n;
+            } else if (weights == SEQ_W_WALK) {   /* near the last note */
+                int dist = n > last ? n - last : last - n;
                 weight = dist >= 12 ? 1 : (uint32_t)(13 - dist);
             }
         }
@@ -1202,6 +1215,68 @@ static int rand_between(seq_t *s, int a, int b, int min, int max)
         int x = a; a = b; b = x;
     }
     return a + (int)(seq_random(s) % (uint32_t)(b - a + 1));
+}
+
+/*
+ * Perform "random play": a random scale tone for a note, drawn from the range around lo..hi (the pattern's
+ * lowest and highest note, or a matrix event's pitch). Returns the note to play instead, or `note` if the track has
+ * random play off, the dice say no, or the range holds no scale tone.
+ */
+static bool rnd_roll(seq_t *s, int t)
+{
+    static const uint8_t pct[5] = {0, 25, 50, 75, 100};
+    int a = s->perf.rnd[t];
+    return a >= 1 && a <= 4 && (a == 4 || (int)(seq_random(s) % 100) < pct[a]);
+}
+
+static int rnd_note(seq_t *s, int t, int note, int lo, int hi)
+{
+    seq_track_t *tr = &s->track[t];
+    if (!rnd_roll(s, t)) {
+        return note;
+    }
+    if (!tr->stoch_last) {
+        tr->stoch_last = (uint8_t)note;         /* WALK starts from the written note */
+    }
+    if (s->perf.rnd_range == 2) {
+        lo = tr->stoch.low;
+        hi = tr->stoch.high;
+    } else {
+        if (hi - lo < 7) {                      /* never narrower than a fifth or so */
+            int grow = 7 - (hi - lo);
+            lo -= grow / 2;
+            hi += grow - grow / 2;
+        }
+        if (s->perf.rnd_range == 1) {
+            lo -= 12;
+            hi += 12;
+        }
+    }
+    int n = pick_note(s, lo, hi, s->perf.rnd_w, tr->stoch_last);
+    if (n < 0) {
+        return note;
+    }
+    tr->stoch_last = (uint8_t)n;
+    return n;
+}
+
+/* The lowest and highest note in a track's pattern (both -1 when it holds none). */
+static void pattern_span(const seq_track_t *tr, int *lo, int *hi)
+{
+    *lo = 128;
+    *hi = -1;
+    for (int i = 0; i < tr->pat.length && i < SEQ_MAX_STEPS; i++) {
+        for (int k = 0; k < SEQ_POLY; k++) {
+            int n = tr->pat.steps[i].note[k];
+            if (n != SEQ_NOTE_NONE) {
+                *lo = n < *lo ? n : *lo;
+                *hi = n > *hi ? n : *hi;
+            }
+        }
+    }
+    if (*hi < 0) {
+        *lo = *hi = 60;
+    }
 }
 
 void seq_stoch_roll_step(seq_t *s, int t, int step)
@@ -1791,6 +1866,9 @@ static void matrix_service(seq_t *s, int t)
     }
     int oct = (m->cell[MX_NOTE][seq_mx_index(s, t, MX_NOTE)] >> 3) & 3;
     int pitch = mx_pitch(s, t, lvl[MX_NOTE] + (lvl[MX_INTERVAL] - 3), oct > 2 ? 2 : oct);
+    if (s->perf.rnd[t]) {
+        pitch = rnd_note(s, t, pitch, pitch, pitch);
+    }
     pitch += song_transpose(s) + perf_transpose(s) + perf_scatter(s) + mod_param(s, t, SEQ_MD_TRANSPOSE, 0, 24, -127, 127);
     if (pitch < 0 || pitch > 127) {
         return;
@@ -1960,6 +2038,32 @@ static void trigger(seq_t *s, int t)
     int count = seq_step_notes(st, tr->mode, notes);
     if (count == 0) {
         return;
+    }
+    if (s->perf.rnd[t]) {                           /* Perform random play: the rhythm stays, the notes are drawn fresh */
+        if (tr->mode == SEQ_MODE_MULTI) {
+            if (rnd_roll(s, t)) {
+                for (int i = 0; i < count; i++) {
+                    notes[i] = (uint8_t)(seq_random(s) % SEQ_LANES);
+                }
+            }
+        } else {
+            int lo, hi;
+            pattern_span(tr, &lo, &hi);
+            int nn = rnd_note(s, t, notes[0], lo, hi);
+            if (nn != notes[0]) {
+                int d = nn - notes[0], n = 0;
+                for (int i = 0; i < count; i++) {
+                    int v = notes[i] + d;
+                    if (v >= 0 && v <= 127) {
+                        notes[n++] = (uint8_t)v;
+                    }
+                }
+                count = n;
+                if (count == 0) {
+                    return;
+                }
+            }
+        }
     }
     if (tr->mode == SEQ_MODE_CHORD) {
         seq_chord_t ch = tr->chord;

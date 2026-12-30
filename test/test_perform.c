@@ -256,6 +256,44 @@ int main(void)
     for (int i = 0; i < nev; i++) if (ev[i].on) assert(ev[i].tick % 48 < 24);
     assert(count_on(0) >= 3);
 
+    /* Random play: the rhythm stays, notes come from the scale and the range */
+    fresh(&s); line(&s, 0); s.perf.rnd[0] = 4; s.perf.rnd_range = 0;
+    assert(!seq_perf_neutral(&s));
+    run(&s, 96 * 32);
+    int distinct[128] = {0}, nd = 0, total = count_on(0);
+    for (int i = 0; i < nev; i++) {
+        if (!ev[i].on) continue;
+        int n = ev[i].note;
+        assert(n >= 57 && n <= 70);            /* the pattern's 60..65, widened to at least a fifth */
+        assert(s.scale_mask == 0 || (s.scale_mask & (1u << (n % 12))));
+        if (!distinct[n]++) nd++;
+    }
+    assert(total >= 120 && nd >= 4);
+    fresh(&s); line(&s, 0); run(&s, 96 * 32);
+    assert(count_on(0) == total);               /* same number of notes: only the pitches change */
+    /* amount 25 %: most notes stay as written */
+    fresh(&s); line(&s, 0); s.perf.rnd[0] = 1;
+    run(&s, 96 * 64);
+    int same = 0, all = 0;
+    for (int i = 0; i < nev; i++) if (ev[i].on) { all++; same += ev[i].note == 60 || ev[i].note == 62 || ev[i].note == 64 || ev[i].note == 65; }
+    assert(same * 100 / all >= 60);
+    /* wide range uses the stochastic LOW..HIGH note range */
+    fresh(&s); line(&s, 0); s.perf.rnd[0] = 4; s.perf.rnd_range = 2; s.track[0].stoch.low = 30; s.track[0].stoch.high = 40;
+    run(&s, 96 * 8);
+    for (int i = 0; i < nev; i++) if (ev[i].on) assert(ev[i].note >= 30 && ev[i].note <= 40);
+    /* drum lanes: random lanes, same count */
+    fresh(&s); line(&s, 0); s.track[0].mode = SEQ_MODE_MULTI; s.perf.rnd[0] = 4;
+    run(&s, 96 * 8);
+    assert(count_on(0) > 0);
+    /* Matrix tracks draw random notes too */
+    fresh(&s); s.track[0].mode = SEQ_MODE_MATRIX; s.perf.rnd[0] = 4; s.perf.rnd_range = 2;
+    s.track[0].stoch.low = 80; s.track[0].stoch.high = 90;
+    run(&s, 96 * 4);
+    assert(count_on(0) > 0);
+    for (int i = 0; i < nev; i++) if (ev[i].on) assert(ev[i].note >= 80 && ev[i].note <= 90);
+    seq_perf_reset(&s);
+    assert(seq_perf_neutral(&s));
+
     /* Latch makes the page non-neutral so leaving it resets */
     fresh(&s); s.perf.latch = 1;
     assert(!seq_perf_neutral(&s));

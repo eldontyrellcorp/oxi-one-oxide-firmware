@@ -2204,6 +2204,47 @@ static void perf_jump(void)
     perf_launch(button_pressed(BTN_SHIFT) ? next : used[seq_random(&seq) % (uint32_t)n]);
 }
 
+/* Row 7: random play per track (tap = on/off, Shift + tap = amount 25/50/75/100 %). Row 8: weights (columns 1-3) and range (4-6). */
+static void perf_rows78(int y, int x)
+{
+    static uint8_t amount[SEQ_TRACKS];          /* the amount each track last used (0 = 50 %) */
+    static const char *const w_names[3] = {"FLAT", "ROOT", "WALK"};
+    static const char *const r_names[3] = {"PATTERN RANGE", "+/- OCTAVE", "WIDE"};
+    seq_perf_t *pf = &seq.perf;
+    char msg[28];
+    if (y == 7) {
+        if (x < 3) {
+            pf->rnd_w = (uint8_t)x;
+            snprintf(msg, sizeof(msg), "RANDOM %s", w_names[x]);
+        } else if (x < 6) {
+            pf->rnd_range = (uint8_t)(x - 3);
+            snprintf(msg, sizeof(msg), "RANDOM %s", r_names[x - 3]);
+        } else {
+            return;
+        }
+        set_status(msg);
+        return;
+    }
+    if (x >= SEQ_TRACKS) {
+        return;
+    }
+    if (amount[x] < 1 || amount[x] > 4) {
+        amount[x] = 2;
+    }
+    if (button_pressed(BTN_SHIFT)) {
+        amount[x] = (uint8_t)(pf->rnd[x] ? amount[x] % 4 + 1 : amount[x]);
+        pf->rnd[x] = amount[x];
+    } else {
+        pf->rnd[x] = pf->rnd[x] ? 0 : amount[x];
+    }
+    if (pf->rnd[x]) {
+        snprintf(msg, sizeof(msg), "T%d RANDOM %d%%", x + 1, pf->rnd[x] * 25);
+    } else {
+        snprintf(msg, sizeof(msg), "T%d RANDOM OFF", x + 1);
+    }
+    set_status(msg);
+}
+
 /* Row 6: columns 1-8 switch a track's play/stop cycle on and off; Shift + tap picks its ratio. Columns 9-12: the unit. */
 static void perf_row6(int x)
 {
@@ -2350,6 +2391,8 @@ static void perf_pad(const control_event_t *e)
         }
     } else if (y == 4 && x < 8) {               /* the effect pads of row 5 */
         perf_row5(e->pressed, x);
+    } else if (y >= 6 && e->pressed) {          /* rows 7-8: random play */
+        perf_rows78(y, x);
     } else if (y == 5 && e->pressed) {    /* row 6: the play/stop cycle of each track, and its unit */
         perf_row6(x);
     } else if (y == 3 && x < 3) {
@@ -2422,7 +2465,7 @@ static void perf_leds(int x, int y, int *r, int *g, int *b)
 {
     const seq_perf_t *pf = &seq.perf;
     *r = *g = *b = 0;
-    if (y >= 2 && x >= SEQ_TRACKS) {            /* activity, a column per track: the top pad flashes with each note (harder = brighter), the bottom one stays lit while it sounds */
+    if ((y == 2 || y == 3) && x >= SEQ_TRACKS) {   /* activity, a column per track: the top pad flashes with each note (harder = brighter), the bottom one stays lit while it sounds */
         int t = x - SEQ_TRACKS;
         if (y == 2) {
             uint32_t age = system_millis() - act_ms[t];
@@ -2482,6 +2525,13 @@ static void perf_leds(int x, int y, int *r, int *g, int *b)
             }
             d = on ? ((x == 2 && (pf->fx & SEQ_PF_FADE)) ? 3 : 1) : (x == 4 || x == 7 ? 4 : 7);
         }
+        *r = track_color[x][0] / d; *g = track_color[x][1] / d; *b = track_color[x][2] / d;
+    } else if (y == 6 && x < SEQ_TRACKS) {      /* row 7: random play, brighter for a larger amount */
+        int d = !pf->rnd[x] ? 10 : 5 - pf->rnd[x];
+        *r = track_color[x][0] / d; *g = track_color[x][1] / d; *b = track_color[x][2] / d;
+    } else if (y == 7 && x < 6) {               /* row 8: weights, range */
+        bool on = x < 3 ? pf->rnd_w == x : pf->rnd_range == x - 3;
+        int d = on ? 1 : 6;
         *r = track_color[x][0] / d; *g = track_color[x][1] / d; *b = track_color[x][2] / d;
     } else if (y == 5) {                        /* row 6: a track's cycle (bright while it plays, dim while stopped), then the unit */
         if (x < SEQ_TRACKS) {
