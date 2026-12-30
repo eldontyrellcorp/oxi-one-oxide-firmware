@@ -6,13 +6,13 @@
 
 #include "seq.h"
 
-typedef struct { int tick, track, note, on; } ev_t;
+typedef struct { int tick, track, note, on, vel; } ev_t;
 static ev_t ev[8192];
 static int nev, now;
 static seq_bank_t bank;
 
-static void on(void *c, int t, uint8_t n, uint8_t v) { (void)c; (void)v; ev[nev++] = (ev_t){now, t, n, 1}; }
-static void off(void *c, int t, uint8_t n) { (void)c; ev[nev++] = (ev_t){now, t, n, 0}; }
+static void on(void *c, int t, uint8_t n, uint8_t v) { (void)c; ev[nev++] = (ev_t){now, t, n, 1, v}; }
+static void off(void *c, int t, uint8_t n) { (void)c; ev[nev++] = (ev_t){now, t, n, 0, 0}; }
 static void run(seq_t *s, int ticks) { for (int i = 0; i < ticks; i++, now++) seq_tick(s); }
 static void fresh(seq_t *s)
 {
@@ -157,6 +157,76 @@ int main(void)
     int b4 = count_on(0);
     run(&s, 48);
     assert(count_on(0) >= b4 + 6);
+
+    /* Kill silences everything while on; the tracks play again after it */
+    fresh(&s); line(&s, 0); line(&s, 1);
+    s.perf.fx = SEQ_PF_KILL;
+    run(&s, 96);
+    assert(count_on(-1) == 0);
+    assert(seq_perf_muted(&s, 0) && seq_perf_muted(&s, 5));
+    s.perf.fx = 0;
+    run(&s, 96);
+    assert(count_on(0) > 0 && count_on(1) > 0);
+
+    /* Accent x1.5 (to 127), Fade x0.5 */
+    fresh(&s); line(&s, 0); s.track[0].pat.steps[0].vel = 60;
+    run(&s, 5);
+    assert(ev[nth_on(0, 0)].vel == 60);
+    fresh(&s); line(&s, 0); s.track[0].pat.steps[0].vel = 60; s.perf.fx = SEQ_PF_ACCENT;
+    run(&s, 5);
+    assert(ev[nth_on(0, 0)].vel == 90);
+    fresh(&s); line(&s, 0); s.track[0].pat.steps[0].vel = 100; s.perf.fx = SEQ_PF_ACCENT;
+    run(&s, 5);
+    assert(ev[nth_on(0, 0)].vel == 127);
+    fresh(&s); line(&s, 0); s.track[0].pat.steps[0].vel = 60; s.perf.fx = SEQ_PF_FADE;
+    run(&s, 5);
+    assert(ev[nth_on(0, 0)].vel == 30);
+
+    /* Matrix and ratchets follow accent too */
+    fresh(&s); s.track[0].mode = SEQ_MODE_MATRIX; run(&s, 96);
+    int vmax = 0;
+    for (int i = 0; i < nev; i++) if (ev[i].on && ev[i].vel > vmax) vmax = ev[i].vel;
+    fresh(&s); s.track[0].mode = SEQ_MODE_MATRIX; s.perf.fx = SEQ_PF_FADE; run(&s, 96);
+    int fmax = 0;
+    for (int i = 0; i < nev; i++) if (ev[i].on && ev[i].vel > fmax) fmax = ev[i].vel;
+    assert(vmax > 0 && fmax <= vmax / 2 + 1);
+
+    /* Scatter: notes land on the original pitch or an octave away, and some do move */
+    fresh(&s); line(&s, 0); s.perf.fx = SEQ_PF_SCATTER;
+    run(&s, 96 * 16);
+    int moved = 0, kept = 0;
+    static const int base[4] = {60, 62, 64, 65};
+    for (int i = 0; i < nev; i++) {
+        if (!ev[i].on) continue;
+        int d = ev[i].note - base[0];
+        int ok = 0;
+        for (int k = 0; k < 4; k++) {
+            int dd = ev[i].note - base[k];
+            if (dd == 0) { kept++; ok = 1; }
+            if (dd == 12 || dd == -12) { moved++; ok = 1; }
+        }
+        (void)d;
+        assert(ok);
+    }
+    assert(moved > 5 && kept > 5);
+    /* a drum lane keeps its note under Scatter */
+    fresh(&s); line(&s, 0); s.track[0].mode = SEQ_MODE_MULTI; s.perf.fx = SEQ_PF_SCATTER;
+    run(&s, 96 * 4);
+    for (int i = 0; i < nev; i++) if (ev[i].on) assert(ev[i].note == s.track[0].lane_note[0] || ev[i].note == s.track[0].lane_note[1] || ev[i].note == s.track[0].lane_note[2] || ev[i].note == s.track[0].lane_note[3]);
+
+    /* Swing pad: the odd steps land later (swing 50 -> 62: 12 % of 24 ticks = 6 ticks late at the default period) */
+    fresh(&s); line(&s, 0); run(&s, 60);
+    int plain2 = ev[nth_on(0, 1)].tick;
+    fresh(&s); line(&s, 0); s.perf.fx2 = SEQ_PF2_SWING; run(&s, 60);
+    int swung2 = ev[nth_on(0, 1)].tick;
+    assert(plain2 == 24 && swung2 > plain2 && swung2 <= 24 + 12);
+    assert(!seq_perf_neutral(&s));
+
+    /* Latch makes the page non-neutral so leaving it resets */
+    fresh(&s); s.perf.latch = 1;
+    assert(!seq_perf_neutral(&s));
+    seq_perf_reset(&s);
+    assert(seq_perf_neutral(&s) && !s.perf.latch);
 
     puts("test_perform: ok");
     return 0;

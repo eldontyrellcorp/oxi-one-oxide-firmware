@@ -493,13 +493,13 @@ bool seq_perf_neutral(const seq_t *s)
             return false;
         }
     }
-    return !p->mute && !p->solo && !p->fx && !p->transpose && !p->m_transpose && p->m_gate == 100 && p->m_dens == 100 &&
+    return !p->mute && !p->solo && !p->fx && !p->fx2 && !p->latch && !p->transpose && !p->m_transpose && p->m_gate == 100 && p->m_dens == 100 &&
            !p->m_hum && p->queued < 0;
 }
 
 bool seq_perf_muted(const seq_t *s, int t)
 {
-    return ((s->perf.mute >> t) & 1) || (s->perf.solo && !((s->perf.solo >> t) & 1));
+    return (s->perf.fx & SEQ_PF_KILL) || ((s->perf.mute >> t) & 1) || (s->perf.solo && !((s->perf.solo >> t) & 1));
 }
 
 static bool silent(const seq_t *s, const seq_track_t *tr, int t)
@@ -532,6 +532,26 @@ static int mxperiod(const seq_t *s, int speed)
 static int perf_transpose(const seq_t *s)
 {
     return s->perf.transpose + s->perf.m_transpose;
+}
+
+/* The Scatter pad: an octave down, none or an octave up for the note event about to play. */
+static int perf_scatter(seq_t *s)
+{
+    return (s->perf.fx & SEQ_PF_SCATTER) ? ((int)(seq_random(s) % 3) - 1) * 12 : 0;
+}
+
+/* The Accent / Fade pads: all velocities x1.5 (to 127) or x0.5. */
+static int perf_vel(const seq_t *s, int vel)
+{
+    if (s->perf.fx & SEQ_PF_ACCENT) {
+        vel = vel * 3 / 2;
+        return vel > 127 ? 127 : vel;
+    }
+    if (s->perf.fx & SEQ_PF_FADE) {
+        vel /= 2;
+        return vel < 1 ? 1 : vel;
+    }
+    return vel;
 }
 
 /* The steps a track plays right now: all of them, or the section's page of them. */
@@ -1731,7 +1751,7 @@ static void matrix_service(seq_t *s, int t)
     }
     int oct = (m->cell[MX_NOTE][seq_mx_index(s, t, MX_NOTE)] >> 3) & 3;
     int pitch = mx_pitch(s, t, lvl[MX_NOTE] + (lvl[MX_INTERVAL] - 3), oct > 2 ? 2 : oct);
-    pitch += song_transpose(s) + perf_transpose(s) + mod_param(s, t, SEQ_MD_TRANSPOSE, 0, 24, -127, 127);
+    pitch += song_transpose(s) + perf_transpose(s) + perf_scatter(s) + mod_param(s, t, SEQ_MD_TRANSPOSE, 0, 24, -127, 127);
     if (pitch < 0 || pitch > 127) {
         return;
     }
@@ -1779,6 +1799,7 @@ static void matrix_service(seq_t *s, int t)
 /* Humanize: a random velocity offset (up to +/-30 at 100 %) and a random delay (up to 8 ticks at 100 %). */
 static int hum_vel(seq_t *s, const seq_track_t *tr, int vel)
 {
+    vel = perf_vel(s, vel);
     int m = (tr->hum_vel > s->perf.m_hum ? tr->hum_vel : s->perf.m_hum) * 30 / 100;
     if (m <= 0) {
         return vel;
@@ -1840,7 +1861,7 @@ static void ratchet_service(seq_t *s, int t)
         return;
     }
     release_voices(s, t);
-    play_notes(s, t, tr->rat_note, tr->rat_n, rat_vel_at(tr->rat_vel, tr->rat_ramp, tr->rat_k, tr->rat_k + tr->rat_left),
+    play_notes(s, t, tr->rat_note, tr->rat_n, perf_vel(s, rat_vel_at(tr->rat_vel, tr->rat_ramp, tr->rat_k, tr->rat_k + tr->rat_left)),
                tr->rat_gate, 0, 0);
     tr->rat_k++;
     tr->rat_left--;
@@ -1919,7 +1940,7 @@ static void trigger(seq_t *s, int t)
             return;
         }
     }
-    int tp = tr->mode == SEQ_MODE_MULTI ? 0 : song_transpose(s) + perf_transpose(s) + mod_param(s, t, SEQ_MD_TRANSPOSE, 0, 24, -127, 127);    /* the song's and the lanes' transpose; drums keep their notes */
+    int tp = tr->mode == SEQ_MODE_MULTI ? 0 : song_transpose(s) + perf_transpose(s) + perf_scatter(s) + mod_param(s, t, SEQ_MD_TRANSPOSE, 0, 24, -127, 127);    /* the song's and the lanes' transpose; drums keep their notes */
     if (tp) {
         int n = 0;
         for (int i = 0; i < count; i++) {
@@ -2095,6 +2116,9 @@ void seq_tick(seq_t *s)
         int period = tperiod(s, tr);
         int ph = (int)(e % (uint32_t)period);
         int sw = tr->swing >= 50 && tr->swing <= 75 ? tr->swing : s->swing;     /* the track's own swing, or the global one */
+        if (s->perf.fx2 & SEQ_PF2_SWING) {                                      /* the swing pad: +12 points, up to 75 */
+            sw = sw + 12 > 75 ? 75 : sw + 12;
+        }
         int offset = ((e / (uint32_t)period) & 1) ? (sw - 50) * period / 50 : 0;
         if (ph == 0) {
             tr->pos = (int8_t)next_pos(s, tr);

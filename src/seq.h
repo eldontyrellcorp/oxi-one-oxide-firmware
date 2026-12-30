@@ -315,10 +315,17 @@ typedef struct {
 #define SEQ_PF_DOUBLE   2       /* all tracks at double speed */
 #define SEQ_PF_REVERSE  4       /* forward tracks play backwards and the other way round */
 #define SEQ_PF_ALL      8       /* ignore step probability: every step plays */
+#define SEQ_PF_ACCENT   16      /* louder: velocities x1.5 */
+#define SEQ_PF_FADE     32      /* softer: velocities x0.5 */
+#define SEQ_PF_SCATTER  64      /* each note event lands an octave up or down, or stays, at random */
+#define SEQ_PF_KILL     128     /* every track is silent */
+#define SEQ_PF2_SWING   1       /* fx2: extra shuffle on every track */
+#define SEQ_PF2_TAPE    2       /* fx2: tape stop (the tempo slows to a halt; the clock lives in main.c) */
 typedef struct {
     uint8_t mute, solo;
     uint8_t retrig[SEQ_TRACKS];
-    uint8_t fx;
+    uint8_t fx, fx2;
+    uint8_t latch;              /* 1 = the pads of this page stay on after release (only the page's UI reads it) */
     int8_t transpose;           /* semitones from the pads */
     int8_t m_transpose;         /* macro 1: -12..12 semitones */
     uint8_t m_gate;             /* macro 2: gate length 25-200 % */

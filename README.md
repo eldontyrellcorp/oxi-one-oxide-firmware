@@ -14,7 +14,7 @@ an LFO, live recording, per-track clock division, a song arranger, 20 named proj
 | | |
 |---|---|
 | Hardware | OXI ONE **MK1** only (the MKII has different hardware) |
-| Version | OXIDE 1.4 (shown in the Config menu as `OXIDE1.4`) |
+| Version | OXIDE 1.5 (shown in the Config menu as `OXIDE1.5`) |
 | Size | about 75 KB of the unit's flash |
 | Language | C (GNU C11), no RTOS, no dynamic memory |
 | Tests | host-side unit tests for the engine, the saved-project format, undo and Euclid (see [Development](#development)) |
@@ -75,7 +75,7 @@ are not photos of the unit.)*
 - **Per-step ratchets** (2-4 hits, flat, louder or softer) and **parameter locks** (a control change value per step), **humanize** (timing and velocity),
   **swing per track**, and CV outputs that can carry a track's **LFO or step locks** instead of its pitch.
 - **32 modulation lanes** (4 per track): independent looping rows of up to 128 values, each with its own length and speed, sent as CC, pitch bend, aftertouch or program change, to a CV output, and into up to two internal parameters (velocity, gate, probability, transpose, arp, LFO, chord type); stored per pattern, drawn on the pads or recorded from an encoder.
-- **Perform page** (Shift + Mod): per-track performance mutes and solo, pattern launch queued to the next bar, held note repeat, half/double speed, reverse, transpose pads and four macro encoders (transpose, gate, density, humanize); nothing is written to the steps or saved.
+- **Perform page** (Shift + Mod): per-track performance mutes and solo, pattern launch queued to the next bar, held note repeat, half/double speed, reverse, transpose pads, a row of eight effect pads (Kill, Latch, Accent/Fade, Scatter, Snapshot, Swing, Tape stop, Pattern jump) and four macro encoders (transpose, gate, density, humanize); nothing is written to the steps or saved.
 - **Harmonizer:** a track's notes snap to the chord another track played last (set per track in the Config menu).
 - **20 named projects** with an on-screen pad keyboard for naming, and **delete** (a project may use two flash sectors).
 - **10 levels of undo and redo.**
@@ -629,9 +629,10 @@ and none of it is saved.
 | Pads (top row to bottom) | Columns 1-8 | Columns 9-16 |
 |---|---|---|
 | **Row 1** | Tap = performance **mute** of that track, **Shift + tap** = **solo** (lit = plays, white = solo). Separate from the Mute buttons and the song's mutes | **Patterns 1-8**: tap to launch it at the **next bar** (blinks until then); tap again to cancel. With the transport stopped it switches at once |
-| **Row 2** | **Repeat**: while held, the track plays its last notes again at the repeat rate (not on Matrix tracks) | **Patterns 9-16** |
+| **Row 2** | **Repeat**: while held, the track plays its last notes again at the repeat rate | **Patterns 9-16** |
 | **Row 3** | **HALF** speed, **DOUBLE** speed, **REVERSE** (forward tracks go backwards and the other way round), **ALL** (every step plays, ignoring probability): each only while held. Columns 5-8: transpose **-12, -5, +5, +12** while held (not Multi drums) | |
 | **Row 4** | Repeat rate: **1/8, 1/16, 1/32** (columns 1-3). Column 8: back to neutral | |
+| **Row 5** | The **effect pads** (columns 1-8), described below | |
 
 | Encoder | Macro | Neutral (push the encoder) |
 |---|---|---|
@@ -639,6 +640,19 @@ and none of it is saved.
 | **Enc 2** | **GATE**: 25-200 % of every note's length | 100 % |
 | **Enc 3** | **DENS**: the share of notes that play, 0-100 % (on top of each step's probability) | 100 % |
 | **Enc 4** | **HUMAN**: extra humanize (timing and velocity), 0-100 %; the larger of this and the track's own setting applies | 0 % |
+
+**Row 5 effect pads**, columns 1 to 8. Each works while held, or as a toggle when LATCH is on:
+
+| Column | Pad | Effect |
+|---|---|---|
+| 1 | **KILL** | Every track is silent and sounding notes are cut. It beats mutes and solo; the tracks come back at their next step |
+| 2 | **LATCH** | A tap switches latching on: afterwards a tap on repeat, half/double, reverse, ALL, transpose or any effect pad switches it on, a second tap off, so your hands are free for the encoders. Switching LATCH off lets every latched pad go |
+| 3 | **ACCENT** | Velocities x1.5 (up to 127). **Shift + tap = FADE**: x0.5. The two exclude each other |
+| 4 | **SCATTER** | Each note event lands an octave up, an octave down or on its own pitch, at random (a chord moves as one; drum lanes keep their notes) |
+| 5 | **SNAPSHOT** | **Shift + tap** stores the performance mutes, solos and the four macros; a **tap** recalls them (the pad glows once a snapshot exists). Kept in RAM until power-off, never saved |
+| 6 | **SWING** | Extra shuffle on every track: +12 points on the swing, up to 75 % |
+| 7 | **TAPE** | Tape stop: the internal tempo slows to a near halt in about 0.8 s and returns in 0.2 s after release. It follows the MIDI clock output; with an external clock it has no effect |
+| 8 | **JUMP** | Launches (at the next bar) a **random** other pattern that holds notes; **Shift + tap** = the next such pattern |
 
 **Activity pads** (rows 3-4, columns 9-16): one column per track. The upper pad flashes with every note the track starts (harder = brighter) and the lower pad stays lit while a note sounds, so you see each track's rhythm, mutes, repeats and speed changes.
 
@@ -714,7 +728,7 @@ track** come first, then the global rows.
 | | MIDI CLOCK | OFF, INT, ALWAYS |
 | | MIDI START | ON, OFF |
 | | PAD LEDS, BUTTON LED, SCREEN | Brightness (pads 10-100 %, buttons 0-7, screen 1-16), saved with the project |
-| | FIRMWARE | `OXIDE1.4` |
+| | FIRMWARE | `OXIDE1.5` |
 
 ---
 
@@ -818,6 +832,7 @@ gcc $S test/test_ext.c   src/seq.c             -o test/test_ext   && test/test_e
 gcc $S test/test_perf.c  src/seq.c             -o test/test_perf  && test/test_perf     # ratchets, locks, humanize, swing, CV, song extras
 gcc $S test/test_mod.c   src/seq.c             -o test/test_mod   && test/test_mod       # modulation lanes
 gcc $S test/test_undo.c  src/undo.c src/seq.c  -o test/test_undo  && test/test_undo
+gcc $S test/test_perform.c src/seq.c           -o test/test_perform && test/test_perform  # the Perform layer
 gcc $S test/test_euclid.c src/euclid.c         -o test/test_euclid && test/test_euclid
 gcc $S test/test_persist.c test/stub_storage.c src/persist.c src/seq.c -o test/test_persist && test/test_persist
 ```

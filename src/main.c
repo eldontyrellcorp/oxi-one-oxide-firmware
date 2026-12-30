@@ -338,11 +338,29 @@ static void run_tick(void)
 /* Internal clock. */
 static uint32_t next_tick_us, tick_rem;
 
+/* The Perform page's tape stop: the internal tempo slows to 3 % in about 0.8 s and comes back in 0.2 s (tape_q: 100000 = full speed). */
+static uint32_t tape_q = 100000, tape_ms;
+
+static void tape_update(void)
+{
+    uint32_t ms = system_millis();
+    uint32_t dt = ms - tape_ms;
+    tape_ms = ms;
+    dt = dt > 100 ? 100 : dt;
+    if (seq.perf.fx2 & SEQ_PF2_TAPE) {
+        uint32_t d = dt * 125u;
+        tape_q = tape_q - 3000u > d ? tape_q - d : 3000u;
+    } else if (tape_q < 100000u) {
+        tape_q = tape_q + dt * 500u > 100000u ? 100000u : tape_q + dt * 500u;
+    }
+}
+
 static void int_clock_service(uint32_t now)
 {
+    tape_update();
     for (int guard = 0; guard < 8 && (int32_t)(now - next_tick_us) >= 0; guard++) {
         run_tick();
-        uint32_t den = (uint32_t)bpm * SEQ_PPQN;
+        uint32_t den = (uint32_t)((uint64_t)bpm * SEQ_PPQN * tape_q / 100000u);
         uint32_t num = 60000000u + tick_rem;
         next_tick_us += num / den;
         tick_rem = num % den;
@@ -1157,7 +1175,7 @@ static void menu_text(int i, char *name, char *value, char *section)
         break;
     default:
         snprintf(name, 12, "FIRMWARE");
-        snprintf(value, 9, "OXIDE1.4");
+        snprintf(value, 9, "OXIDE1.5");
         break;
     }
     snprintf(section, 12, "%s", sec);
@@ -2128,6 +2146,117 @@ static void perf_exit(void)
     set_status("PERFORM OFF");
 }
 
+/* A momentary effect pad: on while held, or toggled by a tap when Latch is on. Accent and Fade exclude each other. */
+static void perf_fx_pad(bool pressed, uint8_t *field, uint8_t bit)
+{
+    seq_perf_t *pf = &seq.perf;
+    if (pressed) {
+        bool on = !(pf->latch && (*field & bit));
+        if (on) {
+            if (bit == SEQ_PF_ACCENT && field == &pf->fx) *field &= (uint8_t)~SEQ_PF_FADE;
+            if (bit == SEQ_PF_FADE && field == &pf->fx) *field &= (uint8_t)~SEQ_PF_ACCENT;
+            *field |= bit;
+        } else {
+            *field &= (uint8_t)~bit;
+        }
+    } else if (!pf->latch) {
+        *field &= (uint8_t)~((bit == SEQ_PF_ACCENT || bit == SEQ_PF_FADE) && field == &pf->fx ? (SEQ_PF_ACCENT | SEQ_PF_FADE) : bit);
+    }
+}
+
+/* One performance snapshot (kept in RAM until power-off, never saved): the mutes, solo and the four macros. */
+static struct { bool valid; uint8_t mute, solo, m_gate, m_dens, m_hum; int8_t m_transpose; } perf_snap;
+
+/* Queue pattern n for the next bar (at once when stopped), the same as a pattern pad. */
+static void perf_launch(int n)
+{
+    seq_perf_t *pf = &seq.perf;
+    char msg[24];
+    if (!running) {
+        if (n != seq.pattern && seq_pattern_select(&seq, n)) {
+            pat_changed();
+        }
+        snprintf(msg, sizeof(msg), "PATTERN %d", n + 1);
+    } else {
+        pf->queued = (int8_t)(n == seq.pattern ? -1 : n);
+        snprintf(msg, sizeof(msg), n == seq.pattern ? "LAUNCH CANCELLED" : "NEXT BAR: PATTERN %d", n + 1);
+    }
+    set_status(msg);
+}
+
+/* Pattern jump: a random other used pattern, or with Shift the next used one. */
+static void perf_jump(void)
+{
+    int used[16], n = 0, next = -1;
+    for (int i = 1; i <= 16; i++) {
+        int p = (seq.pattern + i) % 16;
+        if (p != seq.pattern && seq_pattern_used(&seq, p)) {
+            used[n++] = p;
+            if (next < 0) {
+                next = p;
+            }
+        }
+    }
+    if (n == 0) {
+        set_status("NO OTHER PATTERN");
+        return;
+    }
+    perf_launch(button_pressed(BTN_SHIFT) ? next : used[seq_random(&seq) % (uint32_t)n]);
+}
+
+/* Row 5, columns 1-8: Kill, Latch, Accent (Shift: Fade), Scatter, Snapshot (Shift: store), Swing, Tape stop, Pattern jump. */
+static void perf_row5(bool pressed, int x)
+{
+    seq_perf_t *pf = &seq.perf;
+    switch (x) {
+    case 0:
+        perf_fx_pad(pressed, &pf->fx, SEQ_PF_KILL);
+        perf_silence_muted();
+        break;
+    case 1:
+        if (pressed) {
+            pf->latch ^= 1;
+            if (!pf->latch) {                   /* nothing is held any more */
+                pf->fx = 0;
+                pf->fx2 = 0;
+                pf->transpose = 0;
+                for (int t = 0; t < SEQ_TRACKS; t++) {
+                    pf->retrig[t] = 0;
+                }
+            }
+            set_status(pf->latch ? "LATCH ON" : "LATCH OFF");
+        }
+        break;
+    case 2: perf_fx_pad(pressed, &pf->fx, button_pressed(BTN_SHIFT) ? SEQ_PF_FADE : SEQ_PF_ACCENT); break;
+    case 3: perf_fx_pad(pressed, &pf->fx, SEQ_PF_SCATTER); break;
+    case 4:
+        if (!pressed) {
+            break;
+        }
+        if (button_pressed(BTN_SHIFT)) {
+            perf_snap.valid = true;
+            perf_snap.mute = pf->mute; perf_snap.solo = pf->solo; perf_snap.m_transpose = pf->m_transpose;
+            perf_snap.m_gate = pf->m_gate; perf_snap.m_dens = pf->m_dens; perf_snap.m_hum = pf->m_hum;
+            set_status("SNAPSHOT STORED");
+        } else if (perf_snap.valid) {
+            pf->mute = perf_snap.mute; pf->solo = perf_snap.solo; pf->m_transpose = perf_snap.m_transpose;
+            pf->m_gate = perf_snap.m_gate; pf->m_dens = perf_snap.m_dens; pf->m_hum = perf_snap.m_hum;
+            perf_silence_muted();
+            set_status("SNAPSHOT RECALLED");
+        } else {
+            set_status("SHIFT+TAP STORES");
+        }
+        break;
+    case 5: perf_fx_pad(pressed, &pf->fx2, SEQ_PF2_SWING); break;
+    case 6: perf_fx_pad(pressed, &pf->fx2, SEQ_PF2_TAPE); break;
+    case 7:
+        if (pressed) {
+            perf_jump();
+        }
+        break;
+    }
+}
+
 static void perf_pad(const control_event_t *e)
 {
     seq_perf_t *pf = &seq.perf;
@@ -2166,20 +2295,22 @@ static void perf_pad(const control_event_t *e)
         }
         set_status(msg);
     } else if (y == 1 && x < SEQ_TRACKS) {
-        pf->retrig[x] = e->pressed ? perf_rates[perf_rate] : 0;
+        if (e->pressed) {
+            pf->retrig[x] = (pf->latch && pf->retrig[x]) ? 0 : perf_rates[perf_rate];
+        } else if (!pf->latch) {
+            pf->retrig[x] = 0;
+        }
     } else if (y == 2 && x < 4) {
         static const uint8_t bit[4] = {SEQ_PF_HALF, SEQ_PF_DOUBLE, SEQ_PF_REVERSE, SEQ_PF_ALL};
-        if (e->pressed) {
-            pf->fx |= bit[x];
-        } else {
-            pf->fx &= (uint8_t)~bit[x];
-        }
+        perf_fx_pad(e->pressed, &pf->fx, bit[x]);
     } else if (y == 2 && x < 8) {
         if (e->pressed) {
-            pf->transpose = perf_trans[x - 4];
-        } else if (pf->transpose == perf_trans[x - 4]) {
+            pf->transpose = (pf->latch && pf->transpose == perf_trans[x - 4]) ? 0 : perf_trans[x - 4];
+        } else if (!pf->latch && pf->transpose == perf_trans[x - 4]) {
             pf->transpose = 0;
         }
+    } else if (y == 4 && x < 8) {               /* the effect pads of row 5 */
+        perf_row5(e->pressed, x);
     } else if (y == 3 && x < 3) {
         if (e->pressed) {
             perf_rate = (uint8_t)x;
@@ -2235,6 +2366,13 @@ static void perf_info(char *out, size_t n)
     if ((pf->fx & SEQ_PF_DOUBLE) && k < (int)n) k += snprintf(out + k, n - (size_t)k, " X2");
     if ((pf->fx & SEQ_PF_REVERSE) && k < (int)n) k += snprintf(out + k, n - (size_t)k, " REV");
     if ((pf->fx & SEQ_PF_ALL) && k < (int)n) k += snprintf(out + k, n - (size_t)k, " ALL");
+    if ((pf->fx & SEQ_PF_KILL) && k < (int)n) k += snprintf(out + k, n - (size_t)k, " KILL");
+    if ((pf->fx & SEQ_PF_ACCENT) && k < (int)n) k += snprintf(out + k, n - (size_t)k, " ACC");
+    if ((pf->fx & SEQ_PF_FADE) && k < (int)n) k += snprintf(out + k, n - (size_t)k, " FADE");
+    if ((pf->fx & SEQ_PF_SCATTER) && k < (int)n) k += snprintf(out + k, n - (size_t)k, " SCAT");
+    if ((pf->fx2 & SEQ_PF2_SWING) && k < (int)n) k += snprintf(out + k, n - (size_t)k, " SWING");
+    if ((pf->fx2 & SEQ_PF2_TAPE) && k < (int)n) k += snprintf(out + k, n - (size_t)k, " TAPE");
+    if (pf->latch && k < (int)n) k += snprintf(out + k, n - (size_t)k, " LATCH");
     if (pf->transpose && k < (int)n) k += snprintf(out + k, n - (size_t)k, " %+d", pf->transpose);
     if (k < (int)n) snprintf(out + k, n - (size_t)k, " R%s", perf_rate_names[perf_rate]);
 }
@@ -2290,6 +2428,22 @@ static void perf_leds(int x, int y, int *r, int *g, int *b)
         *r = 130 / d; *g = 70 / d; *b = 5 / d;
     } else if (y == 3 && x < 3) {
         *r = *g = *b = x == perf_rate ? 60 : 4;
+    } else if (y == 4 && x < 8) {               /* row 5: Kill red, Latch white, Accent yellow (Fade dimmer), Scatter violet, Snapshot blue, Swing green, Tape orange, Jump cyan */
+        static const uint8_t col[8][3] = {{130, 5, 5}, {110, 110, 110}, {130, 100, 0}, {100, 20, 130},
+                                          {20, 50, 130}, {20, 120, 40}, {130, 60, 5}, {10, 110, 120}};
+        bool on = false;
+        switch (x) {
+        case 0: on = pf->fx & SEQ_PF_KILL; break;
+        case 1: on = pf->latch; break;
+        case 2: on = pf->fx & (SEQ_PF_ACCENT | SEQ_PF_FADE); break;
+        case 3: on = pf->fx & SEQ_PF_SCATTER; break;
+        case 4: on = perf_snap.valid; break;
+        case 5: on = pf->fx2 & SEQ_PF2_SWING; break;
+        case 6: on = pf->fx2 & SEQ_PF2_TAPE; break;
+        default: break;
+        }
+        int d = on ? ((x == 2 && (pf->fx & SEQ_PF_FADE)) ? 3 : 1) : (x == 4 || x == 7 ? 4 : 7);
+        *r = col[x][0] / d; *g = col[x][1] / d; *b = col[x][2] / d;
     } else if (y == 3 && x == 7) {
         *r = 40; *g = 2; *b = 2;
     }
