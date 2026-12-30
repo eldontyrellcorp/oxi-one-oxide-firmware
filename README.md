@@ -75,7 +75,7 @@ are not photos of the unit.)*
 - **Per-step ratchets** (2-4 hits, flat, louder or softer) and **parameter locks** (a control change value per step), **humanize** (timing and velocity),
   **swing per track**, and CV outputs that can carry a track's **LFO or step locks** instead of its pitch.
 - **32 modulation lanes** (4 per track): independent looping rows of up to 128 values, each with its own length and speed, sent as CC, pitch bend, aftertouch or program change, to a CV output, and into up to two internal parameters (velocity, gate, probability, transpose, arp, LFO, chord type); stored per pattern, drawn on the pads or recorded from an encoder.
-- **Perform page** (Shift + Mod): per-track performance mutes and solo, pattern launch queued to the next bar, held note repeat, half/double speed, reverse, transpose pads, a row of eight effect pads (Kill, Latch, Accent/Fade, Scatter, Snapshot, Swing, Tape stop, Pattern jump) and four macro encoders (transpose, gate, density, humanize); nothing is written to the steps or saved.
+- **Perform page** (Shift + Mod): per-track performance mutes and solo, pattern launch queued to the next bar, held note repeat, half/double speed, reverse, transpose pads, a row of eight effect pads (Kill, Latch, Accent/Fade, Scatter, Snapshot, Swing, Tape stop, Pattern jump), a per-track play/stop cycle row and four macro encoders (transpose, gate, density, humanize); nothing is written to the steps or saved.
 - **Harmonizer:** a track's notes snap to the chord another track played last (set per track in the Config menu).
 - **20 named projects** with an on-screen pad keyboard for naming, and **delete** (a project may use two flash sectors).
 - **10 levels of undo and redo.**
@@ -633,6 +633,7 @@ and none of it is saved.
 | **Row 3** | **HALF** speed, **DOUBLE** speed, **REVERSE** (forward tracks go backwards and the other way round), **ALL** (every step plays, ignoring probability): each only while held. Columns 5-8: transpose **-12, -5, +5, +12** while held (not Multi drums) | |
 | **Row 4** | Repeat rate: **1/8, 1/16, 1/32** (columns 1-3). Column 8: back to neutral | |
 | **Row 5** | The **effect pads** (columns 1-8), described below | |
+| **Row 6** | **Play/stop cycle**: columns 1-8 = tracks 1-8, columns 9-16 = the unit (from half a step to 4 bars), described below | |
 
 | Encoder | Macro | Neutral (push the encoder) |
 |---|---|---|
@@ -653,6 +654,8 @@ and none of it is saved.
 | 6 | **SWING** | Extra shuffle on every track: +12 points on the swing, up to 75 % |
 | 7 | **TAPE** | Tape stop: the internal tempo slows to a near halt in about 0.8 s and returns in 0.2 s after release. It follows the MIDI clock output; with an external clock it has no effect |
 | 8 | **JUMP** | Launches (at the next bar) a **random** other pattern that holds notes; **Shift + tap** = the next such pattern |
+
+**Row 6, play/stop cycle.** A tap on a track's pad (columns 1-8) makes that track **play for a while, then stop for a while, and repeat**, which brings variation to a performance without touching the mutes. A second tap switches it off. It starts at the **next unit boundary** and begins with the play part. **Shift + tap** on a pad that is on steps through the **ratio** (play : stop): **1:1, 2:1, 3:1, 1:2, 1:3** (the status line shows it); on a pad that is off it just starts with the track's last ratio. Columns 9-16 set the **unit** that the ratio counts in: **1/2 step, 1 step, 2 steps, 1 beat, 2 beats, 1 bar (default), 2 bars, 4 bars** (the left ones make fast stutters and gates, the right ones slow variations); changing it restarts the running cycles at the next boundary. A pad is bright while its track plays and dim while it is stopped; the notes still sounding are cut when a stop part begins. It works together with the other pads (Kill, mutes, Latch...), is never saved, and is cleared by Reset and when the page is left.
 
 **Activity pads** (rows 3-4, columns 9-16): one column per track. The upper pad flashes with every note the track starts (harder = brighter) and the lower pad stays lit while a note sounds, so you see each track's rhythm, mutes, repeats and speed changes.
 

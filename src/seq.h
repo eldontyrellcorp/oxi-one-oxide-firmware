@@ -325,6 +325,9 @@ typedef struct {
     uint8_t mute, solo;
     uint8_t retrig[SEQ_TRACKS];
     uint8_t fx, fx2;
+    uint8_t cyc[SEQ_TRACKS];    /* play/stop cycle per track: 0 = off, else a ratio 1-5 (seq_cycle_ratio) */
+    uint8_t cyc_unit;           /* length of one play/stop unit: 0-7: 1/2 step ... 4 bars (seq_cycle_unit_ticks) */
+    uint32_t cyc_start[SEQ_TRACKS];     /* tick the cycle starts (the next unit boundary after it was switched on) */
     uint8_t latch;              /* 1 = the pads of this page stay on after release (only the page's UI reads it) */
     int8_t transpose;           /* semitones from the pads */
     int8_t m_transpose;         /* macro 1: -12..12 semitones */
@@ -357,6 +360,12 @@ typedef struct {
 void seq_perf_reset(seq_t *s);                      /* neutral: nothing muted, no fx, macros centred, nothing queued */
 bool seq_perf_muted(const seq_t *s, int t);         /* silent because of the performance mutes or solo */
 bool seq_perf_neutral(const seq_t *s);
+#define SEQ_CYC_RATIOS 5
+#define SEQ_CYC_UNITS  8                            /* 1/2 step, 1 step, 2 steps, 1 beat, 2 beats, 1 bar, 2 bars, 4 bars */
+#define SEQ_CYC_UNIT_DEFAULT 5                      /* 1 bar */
+void seq_cycle_ratio(int r, int *play, int *stop);  /* ratio 1-5: 1:1, 2:1, 3:1, 1:2, 1:3 */
+int seq_cycle_unit_ticks(int unit);                 /* 12 ... 1536 */
+void seq_cycle_set(seq_t *s, int t, int ratio);     /* ratio 0 = off; else it plays first, from the next unit boundary */
 
 void seq_mod_data_default(seq_mdata_t *d);
 void seq_mod_route_default(seq_mroute_t *r, int lane);

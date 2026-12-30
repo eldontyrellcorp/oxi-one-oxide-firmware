@@ -482,6 +482,7 @@ void seq_perf_reset(seq_t *s)
     memset(&s->perf, 0, sizeof(s->perf));
     s->perf.m_gate = 100;
     s->perf.m_dens = 100;
+    s->perf.cyc_unit = SEQ_CYC_UNIT_DEFAULT;
     s->perf.queued = -1;
 }
 
@@ -489,7 +490,7 @@ bool seq_perf_neutral(const seq_t *s)
 {
     const seq_perf_t *p = &s->perf;
     for (int t = 0; t < SEQ_TRACKS; t++) {
-        if (p->retrig[t]) {
+        if (p->retrig[t] || p->cyc[t]) {
             return false;
         }
     }
@@ -497,9 +498,48 @@ bool seq_perf_neutral(const seq_t *s)
            !p->m_hum && p->queued < 0;
 }
 
+void seq_cycle_ratio(int r, int *play, int *stop)
+{
+    static const uint8_t pl[SEQ_CYC_RATIOS + 1] = {1, 1, 2, 3, 1, 1}, st[SEQ_CYC_RATIOS + 1] = {1, 1, 1, 1, 2, 3};
+    r = r < 1 || r > SEQ_CYC_RATIOS ? 1 : r;
+    *play = pl[r];
+    *stop = st[r];
+}
+
+int seq_cycle_unit_ticks(int unit)
+{
+    static const uint16_t ticks[SEQ_CYC_UNITS] = {12, 24, 48, 96, 192, 384, 768, 1536};
+    return ticks[unit < 0 || unit >= SEQ_CYC_UNITS ? SEQ_CYC_UNIT_DEFAULT : unit];
+}
+
+void seq_cycle_set(seq_t *s, int t, int ratio)
+{
+    s->perf.cyc[t] = (uint8_t)(ratio < 0 || ratio > SEQ_CYC_RATIOS ? 0 : ratio);
+    uint32_t u = (uint32_t)seq_cycle_unit_ticks(s->perf.cyc_unit);
+    uint32_t e = s->slot * SEQ_STEP_TICKS + s->phase;
+    s->perf.cyc_start[t] = (e + u - 1) / u * u;
+}
+
+/* True while track t's play/stop cycle is in its stop part. */
+static bool cycle_stopped(const seq_t *s, int t)
+{
+    int ratio = s->perf.cyc[t];
+    if (!ratio) {
+        return false;
+    }
+    uint32_t e = s->slot * SEQ_STEP_TICKS + s->phase;
+    if (e < s->perf.cyc_start[t]) {
+        return false;
+    }
+    int p, q;
+    seq_cycle_ratio(ratio, &p, &q);
+    uint32_t u = (uint32_t)seq_cycle_unit_ticks(s->perf.cyc_unit);
+    return (e - s->perf.cyc_start[t]) % ((uint32_t)(p + q) * u) >= (uint32_t)p * u;
+}
+
 bool seq_perf_muted(const seq_t *s, int t)
 {
-    return (s->perf.fx & SEQ_PF_KILL) || ((s->perf.mute >> t) & 1) || (s->perf.solo && !((s->perf.solo >> t) & 1));
+    return cycle_stopped(s, t) || (s->perf.fx & SEQ_PF_KILL) || ((s->perf.mute >> t) & 1) || (s->perf.solo && !((s->perf.solo >> t) & 1));
 }
 
 static bool silent(const seq_t *s, const seq_track_t *tr, int t)
@@ -2091,6 +2131,9 @@ void seq_tick(seq_t *s)
 
     for (int t = 0; t < SEQ_TRACKS; t++) {
         seq_track_t *tr = &s->track[t];
+        if (s->perf.cyc[t] && e % (uint32_t)seq_cycle_unit_ticks(s->perf.cyc_unit) == 0 && cycle_stopped(s, t)) {   /* a stop part begins on a unit boundary: cut what still sounds */
+            seq_release_track(s, t);
+        }
         for (int v = 0; v < SEQ_POLY; v++) {
             seq_voice_t *vo = &tr->voice[v];
             if (vo->delay) {

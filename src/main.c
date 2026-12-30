@@ -2204,6 +2204,45 @@ static void perf_jump(void)
     perf_launch(button_pressed(BTN_SHIFT) ? next : used[seq_random(&seq) % (uint32_t)n]);
 }
 
+/* Row 6: columns 1-8 switch a track's play/stop cycle on and off; Shift + tap picks its ratio. Columns 9-12: the unit. */
+static void perf_row6(int x)
+{
+    static uint8_t ratio[SEQ_TRACKS];           /* the ratio each track last used (0 = 1:1) */
+    static const char *const unit_names[SEQ_CYC_UNITS] = {"1/2 STEP", "1 STEP", "2 STEPS", "1 BEAT", "2 BEATS", "1 BAR", "2 BARS", "4 BARS"};
+    seq_perf_t *pf = &seq.perf;
+    char msg[28];
+    if (x >= SEQ_TRACKS) {
+        pf->cyc_unit = (uint8_t)(x - SEQ_TRACKS);
+        for (int t = 0; t < SEQ_TRACKS; t++) {
+            if (pf->cyc[t]) {
+                seq_cycle_set(&seq, t, pf->cyc[t]);     /* start over from the next boundary of the new unit */
+            }
+        }
+        snprintf(msg, sizeof(msg), "CYCLE UNIT %s", unit_names[pf->cyc_unit]);
+        set_status(msg);
+        return;
+    }
+    if (ratio[x] < 1 || ratio[x] > SEQ_CYC_RATIOS) {
+        ratio[x] = 1;
+    }
+    if (button_pressed(BTN_SHIFT)) {
+        ratio[x] = (uint8_t)(pf->cyc[x] ? ratio[x] % SEQ_CYC_RATIOS + 1 : ratio[x]);
+        seq_cycle_set(&seq, x, ratio[x]);
+    } else {
+        seq_cycle_set(&seq, x, pf->cyc[x] ? 0 : ratio[x]);
+    }
+    if (pf->cyc[x]) {
+        int p, q;
+        seq_cycle_ratio(pf->cyc[x], &p, &q);
+        snprintf(msg, sizeof(msg), "T%d PLAY %d STOP %d", x + 1, p, q);
+    } else {
+        snprintf(msg, sizeof(msg), "T%d CYCLE OFF", x + 1);
+        seq_release_track(&seq, x);
+        perf_silence_muted();
+    }
+    set_status(msg);
+}
+
 /* Row 5, columns 1-8: Kill, Latch, Accent (Shift: Fade), Scatter, Snapshot (Shift: store), Swing, Tape stop, Pattern jump. */
 static void perf_row5(bool pressed, int x)
 {
@@ -2311,6 +2350,8 @@ static void perf_pad(const control_event_t *e)
         }
     } else if (y == 4 && x < 8) {               /* the effect pads of row 5 */
         perf_row5(e->pressed, x);
+    } else if (y == 5 && e->pressed) {    /* row 6: the play/stop cycle of each track, and its unit */
+        perf_row6(x);
     } else if (y == 3 && x < 3) {
         if (e->pressed) {
             perf_rate = (uint8_t)x;
@@ -2428,6 +2469,13 @@ static void perf_leds(int x, int y, int *r, int *g, int *b)
         *r = 130 / d; *g = 70 / d; *b = 5 / d;
     } else if (y == 3 && x < 3) {
         *r = *g = *b = x == perf_rate ? 60 : 4;
+    } else if (y == 5) {                        /* row 6: a track's cycle (bright while it plays, dim while stopped), then the unit */
+        if (x < SEQ_TRACKS) {
+            int d = !pf->cyc[x] ? 10 : seq_perf_muted(&seq, x) ? 4 : 1;
+            *r = track_color[x][0] / d; *g = track_color[x][1] / d; *b = track_color[x][2] / d;
+        } else {
+            *r = *g = *b = pf->cyc_unit == x - SEQ_TRACKS ? 60 : 4;
+        }
     } else if (y == 4 && x < 8) {               /* row 5: Kill red, Latch white, Accent yellow (Fade dimmer), Scatter violet, Snapshot blue, Swing green, Tape orange, Jump cyan */
         static const uint8_t col[8][3] = {{130, 5, 5}, {110, 110, 110}, {130, 100, 0}, {100, 20, 130},
                                           {20, 50, 130}, {20, 120, 40}, {130, 60, 5}, {10, 110, 120}};

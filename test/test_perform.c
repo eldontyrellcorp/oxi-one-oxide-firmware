@@ -222,6 +222,40 @@ int main(void)
     assert(plain2 == 24 && swung2 > plain2 && swung2 <= 24 + 12);
     assert(!seq_perf_neutral(&s));
 
+    /* Play/stop cycle: 2 beats play, 1 beat stop (unit = 1 beat) */
+    fresh(&s); line(&s, 0); line(&s, 1);
+    s.perf.cyc_unit = 3;
+    seq_cycle_set(&s, 0, 2);
+    assert(!seq_perf_neutral(&s));
+    run(&s, 480);
+    int in_stop = 0, in_play = 0, other = 0;
+    for (int i = 0; i < nev; i++) {
+        if (!ev[i].on) continue;
+        if (ev[i].track == 1) { other++; continue; }
+        int ph = ev[i].tick % 288;
+        if (ph >= 192) in_stop++; else in_play++;
+    }
+    assert(in_stop == 0 && in_play >= 14 && other >= 18);
+    /* switched on mid-way it starts at the next unit boundary and plays first */
+    fresh(&s); line(&s, 0); s.perf.cyc_unit = 3;
+    run(&s, 50);
+    seq_cycle_set(&s, 0, 4);                    /* 1 play, 2 stop: starts at tick 96 */
+    assert(s.perf.cyc_start[0] == 96 && !seq_perf_muted(&s, 0));
+    run(&s, 46 + 90);                           /* tick 186: still in the play unit (96-191) */
+    assert(!seq_perf_muted(&s, 0));
+    run(&s, 10);
+    assert(seq_perf_muted(&s, 0));
+    seq_cycle_set(&s, 0, 0);
+    assert(!seq_perf_muted(&s, 0) && seq_perf_neutral(&s));
+    { int p, q; seq_cycle_ratio(3, &p, &q); assert(p == 3 && q == 1); seq_cycle_ratio(5, &p, &q); assert(p == 1 && q == 3); }
+    assert(seq_cycle_unit_ticks(5) == 384 && seq_cycle_unit_ticks(3) == 96 && seq_cycle_unit_ticks(0) == 12 && seq_cycle_unit_ticks(7) == 1536);
+    /* the fastest cycle: 1 step plays, 1 step stops (unit = 24 ticks): notes only in the even steps */
+    fresh(&s); line(&s, 0); s.perf.cyc_unit = 1;
+    seq_cycle_set(&s, 0, 1);
+    run(&s, 192);
+    for (int i = 0; i < nev; i++) if (ev[i].on) assert(ev[i].tick % 48 < 24);
+    assert(count_on(0) >= 3);
+
     /* Latch makes the page non-neutral so leaving it resets */
     fresh(&s); s.perf.latch = 1;
     assert(!seq_perf_neutral(&s));
