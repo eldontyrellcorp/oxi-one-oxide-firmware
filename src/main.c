@@ -2459,16 +2459,30 @@ static void perf_leds(int x, int y, int *r, int *g, int *b)
         int d = pf->retrig[x] ? 1 : 5;
         *r = track_color[x][0] / d; *g = track_color[x][1] / d; *b = track_color[x][2] / d;
         if (!pf->retrig[x]) { *r /= 2; *g /= 2; *b /= 2; }
-    } else if (y == 2 && x < 4) {
-        static const uint8_t col[4][3] = {{20, 40, 120}, {20, 110, 120}, {110, 30, 120}, {30, 120, 40}};
-        static const uint8_t bit[4] = {SEQ_PF_HALF, SEQ_PF_DOUBLE, SEQ_PF_REVERSE, SEQ_PF_ALL};
-        int d = (pf->fx & bit[x]) ? 1 : 6;
-        *r = col[x][0] / d; *g = col[x][1] / d; *b = col[x][2] / d;
-    } else if (y == 2 && x < 8) {
-        int d = pf->transpose == perf_trans[x - 4] ? 1 : 6;
-        *r = 130 / d; *g = 70 / d; *b = 5 / d;
-    } else if (y == 3 && x < 3) {
-        *r = *g = *b = x == perf_rate ? 60 : 4;
+    } else if (y >= 2 && y <= 4 && x < 8) {     /* rows 3-5: each pad in the colour of its track, bright when on */
+        bool on = false;
+        int d;
+        if (y == 2) {                           /* HALF, DOUBLE, REVERSE, ALL; transpose -12, -5, +5, +12 */
+            static const uint8_t bit[4] = {SEQ_PF_HALF, SEQ_PF_DOUBLE, SEQ_PF_REVERSE, SEQ_PF_ALL};
+            on = x < 4 ? (pf->fx & bit[x]) != 0 : pf->transpose == perf_trans[x - 4];
+            d = on ? 1 : 6;
+        } else if (y == 3) {                    /* repeat rates 1/8, 1/16, 1/32; column 8 = reset */
+            on = x == perf_rate && x < 3;
+            d = x < 3 ? (on ? 1 : 8) : x == 7 ? 3 : 255;           /* columns 4-7 are unused: dark */
+        } else {                                /* row 5: Kill, Latch, Accent (Fade dimmer), Scatter, Snapshot, Swing, Tape, Jump */
+            switch (x) {
+            case 0: on = pf->fx & SEQ_PF_KILL; break;
+            case 1: on = pf->latch; break;
+            case 2: on = pf->fx & (SEQ_PF_ACCENT | SEQ_PF_FADE); break;
+            case 3: on = pf->fx & SEQ_PF_SCATTER; break;
+            case 4: on = perf_snap.valid; break;
+            case 5: on = pf->fx2 & SEQ_PF2_SWING; break;
+            case 6: on = pf->fx2 & SEQ_PF2_TAPE; break;
+            default: break;
+            }
+            d = on ? ((x == 2 && (pf->fx & SEQ_PF_FADE)) ? 3 : 1) : (x == 4 || x == 7 ? 4 : 7);
+        }
+        *r = track_color[x][0] / d; *g = track_color[x][1] / d; *b = track_color[x][2] / d;
     } else if (y == 5) {                        /* row 6: a track's cycle (bright while it plays, dim while stopped), then the unit */
         if (x < SEQ_TRACKS) {
             int d = !pf->cyc[x] ? 10 : seq_perf_muted(&seq, x) ? 4 : 1;
@@ -2476,24 +2490,6 @@ static void perf_leds(int x, int y, int *r, int *g, int *b)
         } else {
             *r = *g = *b = pf->cyc_unit == x - SEQ_TRACKS ? 60 : 4;
         }
-    } else if (y == 4 && x < 8) {               /* row 5: Kill red, Latch white, Accent yellow (Fade dimmer), Scatter violet, Snapshot blue, Swing green, Tape orange, Jump cyan */
-        static const uint8_t col[8][3] = {{130, 5, 5}, {110, 110, 110}, {130, 100, 0}, {100, 20, 130},
-                                          {20, 50, 130}, {20, 120, 40}, {130, 60, 5}, {10, 110, 120}};
-        bool on = false;
-        switch (x) {
-        case 0: on = pf->fx & SEQ_PF_KILL; break;
-        case 1: on = pf->latch; break;
-        case 2: on = pf->fx & (SEQ_PF_ACCENT | SEQ_PF_FADE); break;
-        case 3: on = pf->fx & SEQ_PF_SCATTER; break;
-        case 4: on = perf_snap.valid; break;
-        case 5: on = pf->fx2 & SEQ_PF2_SWING; break;
-        case 6: on = pf->fx2 & SEQ_PF2_TAPE; break;
-        default: break;
-        }
-        int d = on ? ((x == 2 && (pf->fx & SEQ_PF_FADE)) ? 3 : 1) : (x == 4 || x == 7 ? 4 : 7);
-        *r = col[x][0] / d; *g = col[x][1] / d; *b = col[x][2] / d;
-    } else if (y == 3 && x == 7) {
-        *r = 40; *g = 2; *b = 2;
     }
 }
 

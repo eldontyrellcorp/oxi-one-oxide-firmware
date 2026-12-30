@@ -657,6 +657,8 @@ and none of it is saved.
 
 **Row 6, play/stop cycle.** A tap on a track's pad (columns 1-8) makes that track **play for a while, then stop for a while, and repeat**, which brings variation to a performance without touching the mutes. A second tap switches it off. It starts at the **next unit boundary** and begins with the play part. **Shift + tap** on a pad that is on steps through the **ratio** (play : stop): **1:1, 2:1, 3:1, 1:2, 1:3** (the status line shows it); on a pad that is off it just starts with the track's last ratio. Columns 9-16 set the **unit** that the ratio counts in: **1/2 step, 1 step, 2 steps, 1 beat, 2 beats, 1 bar (default), 2 bars, 4 bars** (the left ones make fast stutters and gates, the right ones slow variations); changing it restarts the running cycles at the next boundary. A pad is bright while its track plays and dim while it is stopped; the notes still sounding are cut when a stop part begins. It works together with the other pads (Kill, mutes, Latch...), is never saved, and is cleared by Reset and when the page is left.
 
+On the page, the pads of rows 2 to 6 (columns 1 to 8) are lit in the **colour of their track** (column 1 = track 1 ...), bright when active and dim otherwise, so your per-track colours carry over; the function of a pad is given by its position.
+
 **Activity pads** (rows 3-4, columns 9-16): one column per track. The upper pad flashes with every note the track starts (harder = brighter) and the lower pad stays lit while a note sounds, so you see each track's rhythm, mutes, repeats and speed changes.
 
 Half and double speed change every track's step length; a pattern switch restarts the tracks from their first step. The Perform state costs about 20 bytes of RAM
