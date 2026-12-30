@@ -244,7 +244,7 @@ Your official projects are not touched by either firmware switch (see the flash 
 | **Arp** | Tap: arp on/off for the track. Hold + encoders: edit it |
 | **Shift + Arp** | Hold (latch) on/off |
 | **LFO** | Tap: LFO on/off for the track. Hold + encoders: edit it |
-| **Rec** | Arm/disarm live recording |
+| **Rec** | Arm/disarm live recording (with a count-in if REC COUNT is set, see [Record](#record)) |
 | **Division** | Hold + Enc 1: the track's clock division |
 | **Shift + Division** | Hold + encoders: clock source and sync options |
 | **Arranger** | Open/close the song editor |
@@ -469,6 +469,8 @@ Velocity and gate also work on Matrix tracks. The LFO does not modulate CV: all 
 - press Rec again to stop. Not available in Matrix mode.
 
 Switching track while armed records onto the new track.
+
+**Count-in.** Set **REC COUNT** in Config to **1, 2 or 4 bars** (OFF by default) to get time to prepare. With Rec armed, **Play** then counts in first: the sequencer waits, the screen counts the beats down (`COUNT-IN 8`... `1`) and the Rec LED blinks fast; when it ends, the sequencer starts (from the top with **Shift + Play**, otherwise where it stopped) and recording is live. The MIDI start signal and the start/stop jack go out only at that moment, so external gear starts with the sequencer, while the MIDI clock keeps running during the count-in. If the transport already runs when you arm Rec, the recording starts after the count-in's bars counted from the next bar, and the sequence keeps playing meanwhile. Turn **COUNT CLICK** on to also send a metronome on **MIDI channel 10** (General MIDI metronome bell on the bar's first beat, click on the others) to a drum machine or synth. Pressing Rec again during a count-in cancels the recording and starts the sequencer at once, and Stop cancels everything. The count-in works with the internal clock only (with an external clock the sequencer must follow its master). Both settings are saved with the project.
 
 ---
 
@@ -736,6 +738,7 @@ track** come first, then the global rows.
 | | CLK OUT PPQ | 1, 2, 4, 8, 24 |
 | | MIDI CLOCK | OFF, INT, ALWAYS |
 | | MIDI START | ON, OFF |
+| | REC COUNT, COUNT CLICK | Count-in before recording: OFF, 1, 2 or 4 bars; and a MIDI metronome on channel 10 (OFF / MIDI CH10). Saved with the project |
 | | PAD LEDS, BUTTON LED, SCREEN | Brightness (pads 10-100 %, buttons 0-7, screen 1-16), saved with the project |
 | | FIRMWARE | `OXIDE1.6` |
 
@@ -873,7 +876,7 @@ unit's state and the last crash. Build with `-DOXIDE_DEBUG=OFF` to leave it out.
 - **"SAVE WAIT, RETRY" / "DELETE WAIT, RETRY":** the SDK limits how fast flash sectors may be erased. Wait a moment and try again.
 - **Arp plays one note or stops early:** the arp runs for its **LEN** (default 4 steps). Hold Arp and turn Enc 4 to lengthen it.
 - **Notes hang or the wrong channel is used in Multi mode:** lanes that share a note number share one channel (the first).
-- **Rec records nothing:** it needs the transport running, a non-Matrix track, and for MIDI keys the same channel as the selected track.
+- **Rec records nothing:** it needs the transport running and any count-in over, a non-Matrix track, and for MIDI keys the same channel as the selected track.
 - **A track is silent after switching the song off:** the song's mutes stay; unmute the track with Mute + SEQ.
 
 ---

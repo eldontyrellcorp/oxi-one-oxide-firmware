@@ -115,6 +115,15 @@ static bool div_down, div_turned, clk_down, clk_turned;
 
 /* Record (the Rec button): notes played on the pads in Keyboard view, or on a MIDI keyboard, go into the steps. */
 static bool rec_armed;
+/* Count-in for recording: with Rec armed, Play first counts `countin_bars` bars (a click on the screen and, if CLICK is on, on MIDI
+ * channel 10) before the sequencer starts; arming Rec while it runs holds the recording back the same way. Packed into the
+ * spare bits of the saved button-LED setting (bits 3-4 = count-in, bit 5 = click). */
+static const uint8_t countin_bars[4] = {0, 1, 2, 4};
+static uint8_t countin_set;                     /* 0 OFF, 1 = 1 bar, 2 = 2 bars, 3 = 4 bars */
+static bool click_on;
+static uint32_t countin_left, countin_len;      /* ticks of the count-in still to run, and its whole length */
+static uint32_t rec_hold_until, rec_hold_from;  /* armed while running: no recording before this tick (0 = none); the bar the clicks count from */
+static bool countin_from_start;
 static void kbd_release_all(void);
 static void rec_midi(const uint8_t *d);
 
@@ -312,16 +321,42 @@ static bool midi_clock_on(void)
     return seq.opts.midi_clock == 2 || (seq.opts.midi_clock == 1 && src == CLK_INT);
 }
 
+static void set_status(const char *msg);
+static void countin_finish(void);
+
+/* One click of the count-in, on every beat: a MIDI metronome note (accent on the bar) and the beats left on the screen. */
+static void click_beat(uint32_t pos, uint32_t left_ticks)
+{
+    char msg[24];
+    if (pos % SEQ_PPQN == 0) {
+        if (click_on) {
+            midi_send3(0x99, (pos / SEQ_PPQN) % 4 == 0 ? 34 : 33, 100);      /* GM metronome bell / click on channel 10 */
+        }
+        snprintf(msg, sizeof(msg), "COUNT-IN %u", (unsigned)((left_ticks + SEQ_PPQN - 1) / SEQ_PPQN));
+        set_status(msg);
+    } else if (click_on && pos % SEQ_PPQN == 12) {
+        midi_send3(0x89, (pos / SEQ_PPQN) % 4 == 0 ? 34 : 33, 0);
+    }
+}
+
 static void run_tick(void)
 {
-    uint32_t elapsed = seq.slot * SEQ_STEP_TICKS + seq.phase;
+    uint32_t counting = countin_left;
+    uint32_t elapsed = counting ? countin_len - countin_left : seq.slot * SEQ_STEP_TICKS + seq.phase;
     if (elapsed % (uint32_t)(SEQ_PPQN / clk_ppqn[seq.opts.clk_out % SEQ_CLK_OUTS]) == 0) {
         clock_out(true);            /* pulses per quarter note: 4 unless set otherwise */
         clock_pulse = true;
         clock_pulse_off_us = system_micros() + 5000;
     }
-    if (midi_clock_on() && seq.phase % (SEQ_PPQN / 24) == 0) {     /* 24 PPQN MIDI clock */
+    if (midi_clock_on() && elapsed % (SEQ_PPQN / 24) == 0) {       /* 24 PPQN MIDI clock */
         midi_send1(0xF8);
+    }
+    if (counting) {                                                 /* the sequencer waits; the clock above keeps running */
+        click_beat(elapsed, countin_left);
+        if (--countin_left == 0) {
+            countin_finish();
+        }
+        return;
     }
     {                           /* the scale for stochastic tracks: the pitch classes it contains */
         const scale_t *sc = &scales[scale_i];
@@ -333,6 +368,15 @@ static void run_tick(void)
         seq.scale_root = (uint8_t)root;
     }
     seq_tick(&seq);
+    if (rec_hold_until) {                                           /* armed while running: clicks until the recording may start */
+        uint32_t nt = seq.slot * SEQ_STEP_TICKS + seq.phase;
+        if (nt >= rec_hold_until) {
+            rec_hold_until = 0;
+            set_status("RECORDING");
+        } else {
+            click_beat(nt - rec_hold_from, rec_hold_until - nt);
+        }
+    }
 }
 
 /* Internal clock. */
@@ -458,19 +502,37 @@ static void transport_start(bool from_start)
     if (from_start) {
         seq_reset(&seq);
     }
+    rec_hold_until = 0;
     running = true;
     ext_left = 0;
     ext_last_us = 0;
     next_tick_us = system_micros();
     tick_rem = 0;
+    if (rec_armed && countin_set && src == CLK_INT) {   /* count in first; the start signals go out when it ends */
+        countin_len = countin_left = (uint32_t)countin_bars[countin_set] * SEQ_BAR_TICKS;
+        countin_from_start = from_start;
+        return;
+    }
     start_stop_out(true);
     if (midi_clock_on() && seq.opts.start_stop) {
         midi_send1(from_start ? 0xFA : 0xFB);
     }
 }
 
+/* The count-in is over: now the sequencer starts, and so does whatever follows its start signal. */
+static void countin_finish(void)
+{
+    start_stop_out(true);
+    if (midi_clock_on() && seq.opts.start_stop) {
+        midi_send1(countin_from_start ? 0xFA : 0xFB);
+    }
+    set_status("RECORDING");
+}
+
 static void transport_stop(void)
 {
+    countin_left = 0;
+    rec_hold_until = 0;
     if (running) {
         running = false;
         ext_left = 0;
@@ -726,7 +788,9 @@ static void apply_settings(const persist_settings_t *set)
     /* The gate level is NOT taken from a project: loading must never switch the gates to
      * 10 V by itself. Choose it in the Config menu, which asks first. */
     pad_led_pct = (uint8_t)clampi(set->pad_led_pct, 10, 100);
-    btn_led = (uint8_t)clampi(set->button_led, 0, 7);
+    btn_led = (uint8_t)clampi(set->button_led & 7, 0, 7);        /* bits 3-5 hold the count-in and click (0 in older projects) */
+    countin_set = (uint8_t)((set->button_led >> 3) & 3);
+    click_on = (set->button_led >> 5) & 1;
     screen_level = (uint8_t)clampi(set->screen_level, 1, 16);
     if (set->clock_src < CLK_COUNT && set->clock_src != src) {
         set_clock_source((clock_src_t)set->clock_src);
@@ -808,7 +872,7 @@ static void project_save_now(void)
 {
     persist_settings_t set = {(uint16_t)bpm, seq.swing, (uint8_t)scale_i, (uint8_t)root,
                               (uint8_t)(base_deg / scales[scale_i].count),
-                              (uint8_t)src, gate10, pad_led_pct, btn_led, screen_level, {0}};
+                              (uint8_t)src, gate10, pad_led_pct, (uint8_t)(btn_led | (countin_set << 3) | (click_on ? 32 : 0)), screen_level, {0}};
     for (int t = 0; t < SEQ_TRACKS; t++) {
         set.channel[t] = (uint8_t)(chan[t] | (tcol[t] << 4));
     }
@@ -886,7 +950,7 @@ static void proj_type(char c)
 
 /* Sections follow the official firmware's Config menu: MIDI, ANALOG, SYSTEM. */
 enum { MENU_CHAN0 = 0, MENU_GATEV = SEQ_TRACKS, MENU_CLOCK, MENU_CLKOUT, MENU_MCLK, MENU_MSS,
-       MENU_PADLED, MENU_BTNLED, MENU_SCREEN, MENU_VERSION, MENU_COUNT,
+       MENU_COUNTIN, MENU_CLICK, MENU_PADLED, MENU_BTNLED, MENU_SCREEN, MENU_VERSION, MENU_COUNT,
        /* the selected track's own settings, listed first */
        MENU_MODE = MENU_COUNT, MENU_CTYPE, MENU_CVOICE, MENU_CSPREAD, MENU_CSTRUM, MENU_LFOCC, MENU_ARPLEN, MENU_ARPGATE,
        MENU_DIV, MENU_HUMT, MENU_HUMV, MENU_TSWING, MENU_CVMODE, MENU_LOCKCC,
@@ -1161,6 +1225,16 @@ static void menu_text(int i, char *name, char *value, char *section)
         snprintf(name, 12, "MIDI START");
         snprintf(value, 9, "%s", seq.opts.start_stop ? "ON" : "OFF");
         break;
+    case MENU_COUNTIN: {
+        static const char *const ci_names[4] = {"OFF", "1 BAR", "2 BARS", "4 BARS"};
+        snprintf(name, 12, "REC COUNT");
+        snprintf(value, 9, "%s", ci_names[countin_set & 3]);
+        break;
+    }
+    case MENU_CLICK:
+        snprintf(name, 12, "COUNT CLICK");
+        snprintf(value, 9, "%s", click_on ? "MIDI CH10" : "OFF");
+        break;
     case MENU_PADLED:
         snprintf(name, 12, "PAD LEDS");
         snprintf(value, 9, "%d%%", pad_led_pct);
@@ -1323,6 +1397,12 @@ static void menu_change(int i, int d)
         break;
     case MENU_CLOCK:
         set_clock_source((clock_src_t)clampi((int)src + d, 0, CLK_COUNT - 1));
+        break;
+    case MENU_COUNTIN:
+        countin_set = (uint8_t)clampi(countin_set + d, 0, 3);
+        break;
+    case MENU_CLICK:
+        click_on = d > 0;
         break;
     case MENU_PADLED:
         pad_led_pct = (uint8_t)clampi(pad_led_pct + d * 10, 10, 100);
@@ -1535,6 +1615,12 @@ static rec_hold_t rec_pad[PADS_ROWS][PADS_COLUMNS], rec_key[128];
 
 static uint32_t now_ticks(void) { return seq.slot * SEQ_STEP_TICKS + seq.phase; }
 
+/* Recording is live: armed, the transport runs and the count-in (if any) is over. */
+static bool rec_live(void)
+{
+    return rec_armed && running && countin_left == 0 && (rec_hold_until == 0 || now_ticks() >= rec_hold_until);
+}
+
 /* The step a note played now belongs to: the one that is playing, or the next if the note is in its second half. */
 static int rec_target_step(void)
 {
@@ -1554,7 +1640,7 @@ static int rec_target_step(void)
 
 static void rec_begin(rec_hold_t *h, int value)
 {
-    if (!rec_armed || !running || matrix_track() || value < 0 || value > 127) {
+    if (!rec_live() || matrix_track() || value < 0 || value > 127) {
         return;
     }
     int mode = seq.track[cur].mode;
@@ -2058,11 +2144,11 @@ static void mod_encoders(void)
         int now = tk->mlive[mod_lane] >= 0 && tk->mlive_step[mod_lane] == pos ? tk->mlive[mod_lane] : tk->mdata[mod_lane].val[pos];
         now = clampi(now + d * (button_pressed(BTN_SHIFT) ? 8 : 2), 0, 127);
         seq_mod_live(&seq, cur, mod_lane, now);
-        if (rec_armed && running) {
+        if (rec_live()) {
             tk->mdata[mod_lane].val[pos] = (uint8_t)now;
         }
         char msg[24];
-        snprintf(msg, sizeof(msg), "L%d %d%s", mod_lane + 1, now, rec_armed && running ? " REC" : "");
+        snprintf(msg, sizeof(msg), "L%d %d%s", mod_lane + 1, now, rec_live() ? " REC" : "");
         set_status(msg);
     }
 }
@@ -2903,6 +2989,10 @@ static void on_button(button_t b)
     case BTN_REC:
         if (rec_armed) {
             rec_armed = false;
+            rec_hold_until = 0;
+            if (countin_left > 1) {
+                countin_left = 1;               /* no recording to prepare: the count-in ends now */
+            }
             set_status("REC OFF");
         } else if (matrix_track()) {
             set_status("NO REC IN MATRIX");
@@ -2913,7 +3003,14 @@ static void on_button(button_t b)
                 kbd_release_all();
                 held.valid = false;
             }
-            set_status(running ? "RECORDING" : "REC ARMED - PLAY");
+            if (running && countin_set && src == CLK_INT && countin_left == 0) {   /* from the next bar, after the count-in's bars */
+                uint32_t bar = SEQ_BAR_TICKS, nt = now_ticks();
+                rec_hold_from = nt / bar * bar;
+                rec_hold_until = (nt / bar + 1) * bar + (uint32_t)(countin_bars[countin_set] - 1) * bar;
+                set_status("COUNT-IN");
+            } else {
+                set_status(running ? "RECORDING" : "REC ARMED - PLAY");
+            }
         }
         break;
     case BTN_MOD:                               /* Shift + Mod: the Perform page */
@@ -4003,7 +4100,7 @@ static void draw_leds(void)
     leds_button(LED_MOD, perf_open);
     leds_button(LED_ARRANGER_STATE, seq.song.on != 0);
     leds_button(LED_DIVISION, seq.track[cur].div != SEQ_DIV_DEFAULT || div_down);
-    leds_button(LED_REC, rec_armed && (!running || blink_on));
+    leds_button(LED_REC, rec_armed && (countin_left || (rec_hold_until && !rec_live()) ? (system_millis() / 120) % 2 == 0 : (!running || blink_on)));
     leds_button(LED_KEYBOARD, kbd_view);
     leds_button(LED_PREVIEW, preview);
     leds_button(LED_ARP_HOLD, hold_on);
