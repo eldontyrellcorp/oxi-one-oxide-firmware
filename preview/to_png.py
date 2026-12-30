@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """preview/out/*.fb -> PNG (OLED look, 5x zoom). Usage: to_png.py out_dir"""
 import sys, glob, os
 from PIL import Image

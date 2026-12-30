@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Euclidean rhythms: k hits spread as evenly as possible over n steps. */
 #ifndef EUCLID_H
 #define EUCLID_H

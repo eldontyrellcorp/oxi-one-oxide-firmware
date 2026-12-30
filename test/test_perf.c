@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Host test of ratchets, parameter locks, humanize, per-track swing, CV modulation and the song's transpose, jump and once. */
 #include <assert.h>
 #include <stdio.h>

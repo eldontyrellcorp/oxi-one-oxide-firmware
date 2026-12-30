@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* gcc -Wall -Isrc -I../sdk/bsp/include test/test_persist.c test/stub_storage.c src/persist.c src/seq.c */
 #include <assert.h>
 #include <stdio.h>

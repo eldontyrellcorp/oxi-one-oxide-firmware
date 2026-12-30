@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for oxide_core that need no hardware and no network:
    python3 test_core.py FIRMWARE.syx FIRMWARE.bin"""
 import sys, threading

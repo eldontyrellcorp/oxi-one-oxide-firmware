@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * The screen. ui_draw() turns a snapshot of the sequencer's state into one
  * frame in the gfx frame buffer. Pure drawing, so preview/ renders the same

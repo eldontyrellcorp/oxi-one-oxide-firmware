@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Renders the screens on a PC: preview/preview.c + src/ui.c + src/gfx.c, writes preview/out/NAME.fb
  * (128x64 as 8 pages, 1024 bytes) which preview/to_png.py turns into images. */
 #include <stdio.h>

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """OXIDE installer: the parts that do not need a screen.
 
 Finds releases of the OXIDE firmware on GitHub, downloads and checks one, and

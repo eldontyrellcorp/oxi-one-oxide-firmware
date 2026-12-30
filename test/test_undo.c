@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* gcc -Wall -Isrc test/test_undo.c src/undo.c src/seq.c */
 #include <assert.h>
 #include <stdio.h>

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* gcc -Wall -Isrc test/test_euclid.c src/euclid.c && ./a.out */
 #include <assert.h>
 #include <stdio.h>

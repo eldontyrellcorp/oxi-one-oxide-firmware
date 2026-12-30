@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Host test of the Perform layer (seq_perf_t): gcc -Wall -Isrc test/test_perform.c src/seq.c -o test/test_perform */
 #include <assert.h>
 #include <stdio.h>

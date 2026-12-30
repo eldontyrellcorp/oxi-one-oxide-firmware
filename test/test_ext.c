@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Host test of clock division, the song, stochastic ranges, record helpers and the new LFO targets. */
 #include <assert.h>
 #include <stdio.h>

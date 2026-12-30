@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * OXIDE sequencer engine. Pure logic, no hardware: the firmware feeds it
  * ticks and it reports notes through callbacks, so it also builds and is

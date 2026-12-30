@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* A 128x64 monochrome frame buffer with lines, boxes and 5x7 text. No hardware here. */
 #ifndef GFX_HEADER_H
 #define GFX_HEADER_H

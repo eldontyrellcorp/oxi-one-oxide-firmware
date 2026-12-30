@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Upload a .bin/.syx to the OXI ONE bootloader through ALSA's raw MIDI device.
 
 The SDK's oxi_one_upload.py goes through the ALSA sequencer, where a 4 KB

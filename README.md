@@ -873,4 +873,9 @@ unit's state and the last crash. Build with `-DOXIDE_DEBUG=OFF` to leave it out.
 OXIDE is built on the OXI ONE MK1 SDK by OXI Instruments (MIT licence), which is not included here: it is expected next to this repository as `sdk/`.
 "OXI ONE" and "OXI Instruments" belong to their owners; this project is independent of them.
 
-No licence has been chosen for OXIDE's own code yet. Until one is added, all rights are reserved by the author.
+OXIDE is free software: you can redistribute it and/or modify it under the terms of the **GNU General Public License, version 3 or (at your option) any later
+version**. See [`LICENSE`](LICENSE). It is distributed in the hope that it will be useful, but **without any warranty**; use it at your own risk (see the safety section).
+If you distribute a modified OXIDE (the source or a firmware image built from it), the GPL requires you to give the recipients the corresponding source under the same licence.
+
+Copyright (C) 2026 eldontyrellcorp and contributors. The SDK and the libraries it brings are under their own permissive licences, listed in
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).

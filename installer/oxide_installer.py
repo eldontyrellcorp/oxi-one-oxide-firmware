@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """OXIDE Installer: installs OXIDE firmware releases on an OXI ONE (MK1).
 
 Run with no arguments for the window. Command line (for scripts and tests):

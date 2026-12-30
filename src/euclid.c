@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "euclid.h"
 
 void euclid_pattern(bool *out, int n, int k, int rotation)

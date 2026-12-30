@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * OXIDE: a 8-track polyphonic step sequencer for the OXI ONE (MK1).
  * See README.md for the controls. Nothing is saved: patterns live in RAM

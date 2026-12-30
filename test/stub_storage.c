@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* RAM stand-in for the SDK's storage.h, with the same protection and erase rules. */
 #include <stdlib.h>
 #include <string.h>

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * Undo / redo history for the track editing: up to UNDO_LEVELS steps each way.
  *

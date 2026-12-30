@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Host test of the arpeggiator and the LFO: gcc -Wall -Isrc test/test_fx.c src/seq.c -o test/test_fx */
 #include <assert.h>
 #include <stdio.h>

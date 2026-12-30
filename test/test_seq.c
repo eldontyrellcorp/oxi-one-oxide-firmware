@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Host test of the sequencer engine: gcc -Wall -Isrc test/test_seq.c src/seq.c && ./a.out */
 #include <assert.h>
 #include <stdio.h>

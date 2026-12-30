@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Host test of the modulation lanes: outputs, scaling, polymetry, internal targets, CV and per-pattern data. */
 #include <assert.h>
 #include <stdio.h>
