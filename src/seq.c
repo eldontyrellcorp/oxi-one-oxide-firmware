@@ -125,6 +125,10 @@ void seq_reset(seq_t *s)
         s->track[t].restart = false;
         s->track[t].lock_val = -1;
         s->track[t].lfo_cc = -1;
+        s->track[t].cycle = 0;                      /* the trig conditions count from the start */
+        s->track[t].cstep = 0;
+        s->track[t].looped = false;
+        s->track[t].cond_ok = false;
         s->track[t].hn = 0;                         /* the harmonizer waits for the chord to play again */
         for (int l = 0; l < SEQ_MODL; l++) {
             s->track[t].mlast[l] = -1;              /* the lanes send their first value again */
@@ -879,7 +883,7 @@ bool seq_pattern_unpack(seq_t *s, const uint8_t *in, unsigned len)
             }
             st->vel = in[n] < 1 ? 1 : in[n] > 127 ? 127 : in[n]; n++;
             st->gate = in[n] < 1 ? 1 : in[n] > SEQ_GATE_MAX ? SEQ_GATE_MAX : in[n]; n++;
-            st->prob = in[n] > 100 ? 100 : in[n]; n++;
+            st->prob = in[n] > SEQ_COND_MAX ? 100 : in[n]; n++;
             st->rat = in[n++] & 0x0F;
             st->lock = in[n] > 127 ? SEQ_LOCK_NONE : in[n]; n++;
         }
@@ -2021,6 +2025,114 @@ static void harm_record(seq_track_t *tr, const uint8_t *notes, int count)
     memcpy(tr->hnotes, notes, tr->hn);
 }
 
+/* ---------------------------------------------------------------- trig conditions */
+
+static const uint8_t cond_pct[22] = {1, 2, 4, 6, 9, 13, 19, 25, 33, 41, 50, 59, 67, 75, 81, 87, 91, 94, 96, 98, 99, 100};
+
+int seq_cond_count(void) { return 22 + SEQ_COND_RATIOS + (SEQ_COND_MAX - SEQ_COND_1ST + 1); }
+
+uint8_t seq_cond_value(int i)
+{
+    i = i < 0 ? 0 : i >= seq_cond_count() ? seq_cond_count() - 1 : i;
+    return i < 22 ? cond_pct[i] : (uint8_t)(SEQ_COND_BASE + i - 22);
+}
+
+int seq_cond_index(uint8_t prob)
+{
+    if (prob >= SEQ_COND_BASE) {
+        return prob > SEQ_COND_MAX ? 21 : 22 + prob - SEQ_COND_BASE;
+    }
+    int best = 0, bd = 1000;
+    for (int i = 0; i < 22; i++) {
+        int d = prob > cond_pct[i] ? prob - cond_pct[i] : cond_pct[i] - prob;
+        if (d < bd) {
+            bd = d;
+            best = i;
+        }
+    }
+    return best;
+}
+
+/* The ratio of condition code `prob` (101..135): A:B. */
+static void cond_ratio(int prob, int *a, int *b)
+{
+    int k = prob - SEQ_COND_BASE;
+    for (int bb = 2; bb <= 8; bb++) {
+        if (k < bb) {
+            *a = k + 1;
+            *b = bb;
+            return;
+        }
+        k -= bb;
+    }
+    *a = 1;
+    *b = 2;
+}
+
+void seq_cond_name(uint8_t prob, char out[9])
+{
+    static const char *const names[10] = {"1ST", "!1ST", "LST", "!LST", "PRE", "!PRE", "NEI", "!NEI", "FILL", "!FILL"};
+    if (prob < SEQ_COND_BASE) {
+        snprintf(out, 9, "%d%%", prob);
+    } else if (prob < SEQ_COND_1ST) {
+        int a, b;
+        cond_ratio(prob, &a, &b);
+        snprintf(out, 9, "%d:%d", a, b);
+    } else {
+        snprintf(out, 9, "%s", names[(prob > SEQ_COND_MAX ? SEQ_COND_MAX : prob) - SEQ_COND_1ST]);
+    }
+}
+
+/* Whether the pass of track t that is playing is its last one before the song section or the queued pattern ends. */
+static bool cond_last_pass(const seq_t *s, int t)
+{
+    const seq_track_t *tr = &s->track[t];
+    uint32_t e = elapsed_ticks(s);
+    uint32_t remaining;
+    if (s->song.on && s->song.len) {
+        remaining = (uint32_t)(s->song_left + 1) * SEQ_BAR_TICKS - e % SEQ_BAR_TICKS;
+    } else if (s->perf.queued >= 0) {
+        remaining = SEQ_BAR_TICKS - e % SEQ_BAR_TICKS;
+    } else {
+        return false;                               /* nothing is going to change: no last pass */
+    }
+    int lo, hi;
+    play_window(s, tr, &lo, &hi);
+    int n = hi - lo + 1;
+    int steps = tr->pat.dir == SEQ_PINGPONG && n > 1 ? 2 * n - 2 : n;
+    uint32_t period = (uint32_t)tperiod(s, tr);
+    uint32_t loop_ticks = (uint32_t)steps * period;
+    uint32_t into = (uint32_t)tr->cstep * period + e % period;
+    uint32_t loop_rem = into < loop_ticks ? loop_ticks - into : 0;
+    return remaining < loop_rem + loop_ticks;
+}
+
+/* Evaluates a step's condition (prob >= SEQ_COND_BASE) and remembers the result for PRE and NEI. */
+static bool cond_eval(seq_t *s, int t, int prob)
+{
+    seq_track_t *tr = &s->track[t];
+    bool ok;
+    if (prob < SEQ_COND_1ST) {
+        int a, b;
+        cond_ratio(prob, &a, &b);
+        ok = tr->cycle % b == a - 1;
+    } else {
+        int k = prob - SEQ_COND_1ST;
+        switch (k / 2) {
+        case 0:  ok = !tr->looped; break;
+        case 1:  ok = cond_last_pass(s, t); break;
+        case 2:  ok = tr->cond_ok; break;
+        case 3:  ok = t > 0 && s->track[t - 1].cond_ok; break;
+        default: ok = (s->perf.fx2 & SEQ_PF2_FILL) != 0; break;
+        }
+        if (k & 1) {
+            ok = !ok;
+        }
+    }
+    tr->cond_ok = ok;
+    return ok;
+}
+
 static void trigger(seq_t *s, int t)
 {
     seq_track_t *tr = &s->track[t];
@@ -2101,10 +2213,22 @@ static void trigger(seq_t *s, int t)
             return;
         }
     }
-    int prob = mod_param(s, t, SEQ_MD_PROB, st->prob, 100, 0, 100);
-    prob = (s->perf.fx & SEQ_PF_ALL) ? 100 : prob * s->perf.m_dens / 100;
-    if (prob < 100 && (int)(seq_random(s) % 100) >= prob) {
-        return;
+    int prob;
+    if (st->prob >= SEQ_COND_BASE) {                /* a trig condition: deterministic, the DENS macro still thins the notes */
+        bool ok = cond_eval(s, t, st->prob);
+        prob = (s->perf.fx & SEQ_PF_ALL) ? 100 : ok ? s->perf.m_dens : 0;
+    } else {
+        prob = mod_param(s, t, SEQ_MD_PROB, st->prob, 100, 0, 100);
+        prob = (s->perf.fx & SEQ_PF_ALL) ? 100 : prob * s->perf.m_dens / 100;
+    }
+    if (prob < 100) {
+        bool pass = (int)(seq_random(s) % 100) < prob;
+        if (st->prob < 100) {
+            s->track[t].cond_ok = pass;             /* a rolled percentage counts as an evaluated condition */
+        }
+        if (!pass) {
+            return;
+        }
     }
     if (harm_on(s, t)) {
         int n = 0;
@@ -2271,6 +2395,21 @@ void seq_tick(seq_t *s)
         }
         int offset = ((e / (uint32_t)period) & 1) ? (sw - 50) * period / 50 : 0;
         if (ph == 0) {
+            if (tr->restart || tr->pos < 0) {           /* a pass starts over with the transport and with a new pattern */
+                tr->cycle = 0;
+                tr->cstep = 0;
+                tr->looped = false;
+            } else {
+                int lo, hi;
+                play_window(s, tr, &lo, &hi);
+                int n = hi - lo + 1;
+                int steps = tr->pat.dir == SEQ_PINGPONG && n > 1 ? 2 * n - 2 : n;
+                if (++tr->cstep >= steps) {
+                    tr->cstep = 0;
+                    tr->cycle = (uint16_t)((tr->cycle + 1) % 840);
+                    tr->looped = true;
+                }
+            }
             tr->pos = (int8_t)next_pos(s, tr);
             tr->pending = true;
         }

@@ -1259,7 +1259,7 @@ static void menu_text(int i, char *name, char *value, char *section)
         break;
     default:
         snprintf(name, 12, "FIRMWARE");
-        snprintf(value, 9, "OXIDE1.6");
+        snprintf(value, 9, "OXIDE1.7");
         break;
     }
     snprintf(section, 12, "%s", sec);
@@ -2501,6 +2501,8 @@ static void perf_pad(const control_event_t *e)
         perf_rows78(y, x);
     } else if (y == 5 && e->pressed) {    /* row 6: the play/stop cycle of each track, and its unit */
         perf_row6(x);
+    } else if (y == 3 && x == 3) {              /* FILL: the FILL / !FILL trig conditions */
+        perf_fx_pad(e->pressed, &pf->fx2, SEQ_PF2_FILL);
     } else if (y == 3 && x < 3) {
         if (e->pressed) {
             perf_rate = (uint8_t)x;
@@ -2562,6 +2564,7 @@ static void perf_info(char *out, size_t n)
     if ((pf->fx & SEQ_PF_SCATTER) && k < (int)n) k += snprintf(out + k, n - (size_t)k, " SCAT");
     if ((pf->fx2 & SEQ_PF2_SWING) && k < (int)n) k += snprintf(out + k, n - (size_t)k, " SWING");
     if ((pf->fx2 & SEQ_PF2_TAPE) && k < (int)n) k += snprintf(out + k, n - (size_t)k, " TAPE");
+    if ((pf->fx2 & SEQ_PF2_FILL) && k < (int)n) k += snprintf(out + k, n - (size_t)k, " FILL");
     if (pf->latch && k < (int)n) k += snprintf(out + k, n - (size_t)k, " LATCH");
     if (pf->transpose && k < (int)n) k += snprintf(out + k, n - (size_t)k, " %+d", pf->transpose);
     if (k < (int)n) snprintf(out + k, n - (size_t)k, " R%s", perf_rate_names[perf_rate]);
@@ -2616,8 +2619,8 @@ static void perf_leds(int x, int y, int *r, int *g, int *b)
             on = x < 4 ? (pf->fx & bit[x]) != 0 : pf->transpose == perf_trans[x - 4];
             d = on ? 1 : 6;
         } else if (y == 3) {                    /* repeat rates 1/8, 1/16, 1/32; column 8 = reset */
-            on = x == perf_rate && x < 3;
-            d = x < 3 ? (on ? 1 : 8) : x == 7 ? 3 : 255;           /* columns 4-7 are unused: dark */
+            on = x == 3 ? (pf->fx2 & SEQ_PF2_FILL) != 0 : x == perf_rate && x < 3;
+            d = x < 3 ? (on ? 1 : 8) : x == 3 ? (on ? 1 : 6) : x == 7 ? 3 : 255;           /* column 4: Fill; columns 5-7 are unused: dark */
         } else {                                /* row 5: Kill, Latch, Accent (Fade dimmer), Scatter, Snapshot, Swing, Tape, Jump */
             switch (x) {
             case 0: on = pf->fx & SEQ_PF_KILL; break;
@@ -3473,7 +3476,7 @@ static void on_encoders(void)
             if (!held.edited) {
                 snapshot();             /* one undo level for the whole gesture */
             }
-            st->prob = (uint8_t)clampi(st->prob + d * 5, 0, 100);
+            st->prob = seq_cond_value(clampi(seq_cond_index(st->prob) + d, 0, seq_cond_count() - 1));     /* the Elektron-style list: percentages, then trig conditions */
             held.edited = true;
         } else if (kbd_view && !multi_track()) {
             kbd_release_all();                  /* the pads change meaning */
@@ -3576,7 +3579,7 @@ static void fill_cells(ui_model_t *m, bool shift)
         }
         seq_gate_text(st ? st->gate : p->def_gate, m->value[2]);
         if (st) {
-            snprintf(m->value[3], 9, "%d%%", st->prob);
+            seq_cond_name(st->prob, m->value[3]);
         } else if (kbd_view && !multi_track()) {
             m->label[3] = "KEYS";
             static const char *const short_names[KL_COUNT] = {"SCALE", "CHROM", "PIANO", "SC OCT"};

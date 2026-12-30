@@ -166,11 +166,30 @@ typedef struct {
     uint8_t note[SEQ_POLY];     /* MIDI notes, SEQ_NOTE_NONE = free slot */
     uint8_t vel;                /* 1-127 */
     uint8_t gate;               /* length in ticks, 1-SEQ_GATE_MAX */
-    uint8_t prob;               /* chance to play, 0-100 % */
+    uint8_t prob;               /* chance to play, 0-100 %; above 100 a trig condition (SEQ_COND_*) */
     uint8_t rat;                /* ratchet: bits 0-1 = hits - 1 (1-4 hits in the step), bits 2-3 = velocity ramp */
     uint8_t lock;               /* parameter lock: a control change value 0-127 sent when the step plays, SEQ_LOCK_NONE = none */
 } seq_step_t;
 #define SEQ_LOCK_NONE       0xFF
+
+/*
+ * Trig conditions, as on the Elektron boxes: a step's `prob` byte holds a percentage (0-100) or, above 100, a condition.
+ *   101..135  A:B   plays on the A-th pass of every B passes through the pattern (B = 2..8, A = 1..B)
+ *   136 1ST   137 !1ST   the first pass since the transport (or the pattern) started / every other pass
+ *   138 LST   139 !LST   the last pass before the song section or the queued pattern ends / every other pass
+ *   140 PRE   141 !PRE   the last condition evaluated on this track was true / false
+ *   142 NEI   143 !NEI   the last condition evaluated on the track before this one was true / false
+ *   144 FILL  145 !FILL  the Perform page's Fill pad is held / not held
+ * A percentage that is rolled and a condition both count as an evaluated condition for PRE and NEI.
+ */
+#define SEQ_COND_BASE       101
+#define SEQ_COND_RATIOS     35
+#define SEQ_COND_1ST        136
+#define SEQ_COND_MAX        145
+int seq_cond_count(void);                       /* the choices of the PROB encoder: 22 percentages, then the conditions */
+uint8_t seq_cond_value(int index);
+int seq_cond_index(uint8_t prob);               /* the choice nearest to a stored value */
+void seq_cond_name(uint8_t prob, char out[9]);  /* "50%", "3:4", "!PRE" ... */
 #define SEQ_PC_OFF          0xFF        /* a bank or program that is not sent */
 #define SEQ_RAT_HITS(st)    (1 + ((st)->rat & 3))
 #define SEQ_RAT_RAMP(st)    (((st)->rat >> 2) & 3)         /* 0 flat, 1 louder, 2 softer */
@@ -278,6 +297,10 @@ typedef struct {
     bool pending;               /* the step at pos still has to be triggered (swing) */
     uint8_t rp_note[SEQ_POLY], rp_n, rp_vel;    /* the notes of the last step that played: what a Perform repeat plays again */
     bool rp_fresh;                  /* a step sounded in this tick (a repeat would double it) */
+    uint16_t cycle;                 /* completed passes through the pattern (mod 840), for the A:B trig conditions */
+    uint8_t cstep;                  /* steps played in the current pass */
+    bool looped;                    /* a pass has been completed since the start (1ST) */
+    bool cond_ok;                   /* the last evaluated condition passed (PRE, NEI) */
     seq_voice_t voice[SEQ_POLY];
 } seq_track_t;
 
@@ -320,6 +343,7 @@ typedef struct {
 #define SEQ_PF_SCATTER  64      /* each note event lands an octave up or down, or stays, at random */
 #define SEQ_PF_KILL     128     /* every track is silent */
 #define SEQ_PF2_SWING   1       /* fx2: extra shuffle on every track */
+#define SEQ_PF2_FILL    4       /* fx2: the Fill pad is held (the FILL trig conditions) */
 #define SEQ_PF2_TAPE    2       /* fx2: tape stop (the tempo slows to a halt; the clock lives in main.c) */
 typedef struct {
     uint8_t mute, solo;

@@ -14,7 +14,7 @@ an LFO, live recording, per-track clock division, a song arranger, 20 named proj
 | | |
 |---|---|
 | Hardware | OXI ONE **MK1** only (the MKII has different hardware) |
-| Version | OXIDE 1.6 (shown in the Config menu as `OXIDE1.6`) |
+| Version | OXIDE 1.7 (shown in the Config menu as `OXIDE1.7`) |
 | Size | about 75 KB of the unit's flash |
 | Language | C (GNU C11), no RTOS, no dynamic memory |
 | Tests | host-side unit tests for the engine, the saved-project format, undo and Euclid (see [Development](#development)) |
@@ -62,7 +62,7 @@ are not photos of the unit.)*
 - **8 tracks**, each up to **64 steps** (4 pages of 16) with its own length, direction (forward, reverse,
   ping-pong, random), MIDI channel, mode, arpeggiator, LFO and clock division. Tracks of different lengths or
   divisions drift against each other.
-- A step holds up to **4 notes**, a velocity, a gate length (up to 4 steps, so notes can be tied) and a probability.
+- A step holds up to **4 notes**, a velocity, a gate length (up to 4 steps, so notes can be tied) and a probability or **trig condition** (1:2, 1ST, PRE, NEI, FILL...).
 - **Six track modes**, chosen per track like on the official firmware: **Mono** (default), **Poly**, **Chord**,
   **Multitrack** (a drum machine with 8 lanes), **Stochastic** (evolving, probabilistic melodies) and **Matriceal**
   (five 4x4 matrices of different lengths and speeds).
@@ -221,7 +221,7 @@ Your official projects are not touched by either firmware switch (see the flash 
 |---|---|
 | Pad tap | Add or remove that note on that step (the note is previewed, see [Preview](#keyboard-preview-and-hold)) |
 | Hold a pad, tap another pad **in the same row** | Range fill: every step between the two gets that note (on the page you are viewing). If the note is already on both ends, the whole run is cleared. Existing steps keep their settings |
-| Hold a pad, turn **Enc 1 / 2 / 3 / 4** | That step's velocity / **ratchet** / gate length / probability (Enc 2 scrolls the rows only when no step is held) |
+| Hold a pad, turn **Enc 1 / 2 / 3 / 4** | That step's velocity / **ratchet** / gate length / probability or **trig condition** (Enc 2 scrolls the rows only when no step is held) |
 | Hold a pad, **Shift** + **Enc 1** | That step's **lock**: a control change value sent when the step plays (OFF, then 64, up and down in twos). Works on empty steps too |
 | **Enc 1 / 3 / 4** | New-note velocity / gate length / track direction (FWD, REV, PING, RAND) |
 | **Enc 2** (push = reset) | Scroll the pad rows one scale degree per click; hold **Mod** to jump an octave. The cell shows the note of the bottom pad |
@@ -269,7 +269,18 @@ faint marker, beat columns have a dim marker, and the playhead column lights whi
   Past 96 ticks each click adds a step (hold **Mod** to move 8 at a time). A step is the track's own step, so a track on 1/8 counts 48 ticks per step.
   So a gate of 16 steps on a 16-step track holds the note until the pattern loops. A new note on the same track cuts the previous one, and the loop restarts
   the step, so a note longer than its track is cut and retriggered at the loop. The Stochastic gate range stays in ticks (1-96).
-- **Probability** is the chance a step plays, 0-100 % in 5 % clicks.
+- **Probability and trig conditions** (hold a step, **Enc 4**, shown as `PROB`): one list, as on the Elektron boxes. It starts with 22 stepped percentages (**1, 2, 4, 6, 9, 13, 19, 25, 33, 41, 50, 59, 67, 75, 81, 87, 91, 94, 96, 98, 99, 100 %**, symmetrical around 50), then the conditions:
+
+  | Condition | The step plays... |
+  |---|---|
+  | **A:B** (1:2, 2:2, 1:3 ... 8:8) | on the A-th of every B passes through the track's pattern |
+  | **1ST** / **!1ST** | only on the first pass since Play (or since the pattern started) / on every pass but the first |
+  | **LST** / **!LST** | only on the last pass before the song section ends or the queued pattern starts / on every other pass. With neither coming, LST never plays and !LST always does |
+  | **PRE** / **!PRE** | if the last condition evaluated on this track passed / failed |
+  | **NEI** / **!NEI** | if the last condition evaluated on the track before this one (the one with the next lower number) passed / failed. Track 1 has no neighbour: NEI never plays, !NEI always does |
+  | **FILL** / **!FILL** | while the Perform page's **Fill** pad (row 4, column 4) is held / is not held |
+
+  A pass is one trip through the track's steps (a ping-pong pass is there and back); passes are counted per track, restart with Play and with a new pattern, and follow the track's own length and division. A percentage that is rolled counts as an evaluated condition for PRE and NEI; a plain 100 % step does not. The conditions are deterministic, so the same pattern plays the same way every time. On the Perform page, **ALL** makes every step play whatever its condition, and the **DENS** macro still thins out the steps whose condition passed. Probability values from older projects (5 %, 10 %...) still play as they were; turning the encoder moves to the nearest value of the list. Projects that use conditions keep them in the same byte as before, so older firmware reads them as 100 %.
 - **Direction** is per track: forward, reverse, ping-pong or random.
 - **Tracks have independent lengths** (16/32/48/64) so they drift against each other.
 - Notes outside the current scale (after a transpose, say) show dim on the pad just below them.
@@ -633,7 +644,7 @@ and none of it is saved.
 | **Row 1** | Tap = performance **mute** of that track, **Shift + tap** = **solo** (lit = plays, white = solo). Separate from the Mute buttons and the song's mutes | **Patterns 1-8**: tap to launch it at the **next bar** (blinks until then); tap again to cancel. With the transport stopped it switches at once |
 | **Row 2** | **Repeat**: while held, the track plays its last notes again at the repeat rate | **Patterns 9-16** |
 | **Row 3** | **HALF** speed, **DOUBLE** speed, **REVERSE** (forward tracks go backwards and the other way round), **ALL** (every step plays, ignoring probability): each only while held. Columns 5-8: transpose **-12, -5, +5, +12** while held (not Multi drums) | |
-| **Row 4** | Repeat rate: **1/8, 1/16, 1/32** (columns 1-3). Column 8: back to neutral | |
+| **Row 4** | Repeat rate: **1/8, 1/16, 1/32** (columns 1-3). Column 4: **FILL** (held, or latched): the FILL / !FILL trig conditions. Column 8: back to neutral | |
 | **Row 5** | The **effect pads** (columns 1-8), described below | |
 | **Row 6** | **Play/stop cycle**: columns 1-8 = tracks 1-8, columns 9-16 = the unit (from half a step to 4 bars), described below | |
 | **Row 7** | **Random play**: columns 1-8 = tracks 1-8, described below | |
@@ -740,7 +751,7 @@ track** come first, then the global rows.
 | | MIDI START | ON, OFF |
 | | REC COUNT, COUNT CLICK, CLICK NOTE | Count-in before recording: OFF, 1, 2 or 4 bars; a MIDI metronome on channel 10 (OFF / MIDI 10); and its note (0-127, default 37, sounds when you change it). Saved with the project |
 | | PAD LEDS, BUTTON LED, SCREEN | Brightness (pads 10-100 %, buttons 0-7, screen 1-16), saved with the project |
-| | FIRMWARE | `OXIDE1.6` |
+| | FIRMWARE | `OXIDE1.7` |
 
 ---
 
@@ -845,6 +856,7 @@ gcc $S test/test_perf.c  src/seq.c             -o test/test_perf  && test/test_p
 gcc $S test/test_mod.c   src/seq.c             -o test/test_mod   && test/test_mod       # modulation lanes
 gcc $S test/test_undo.c  src/undo.c src/seq.c  -o test/test_undo  && test/test_undo
 gcc $S test/test_perform.c src/seq.c           -o test/test_perform && test/test_perform  # the Perform layer
+gcc $S test/test_cond.c  src/seq.c             -o test/test_cond   && test/test_cond      # trig conditions
 gcc $S test/test_euclid.c src/euclid.c         -o test/test_euclid && test/test_euclid
 gcc $S test/test_persist.c test/stub_storage.c src/persist.c src/seq.c -o test/test_persist && test/test_persist
 ```

@@ -797,6 +797,20 @@ int main(void)
         assert(persist_delete(3) == PERSIST_OK);
     }
 
+    /* Trig conditions live in the step's probability byte (above 100) and survive a save and a load; a percentage still does too */
+    {
+        seq_t ca, cb;
+        seq_init(&ca, (seq_io_t){on, off, 0, 0});
+        seq_init(&cb, (seq_io_t){on, off, 0, 0});
+        seq_step_toggle(&ca.track[1].pat, 2, 60); ca.track[1].pat.steps[2].prob = 107;
+        seq_step_toggle(&ca.track[1].pat, 3, 62); ca.track[1].pat.steps[3].prob = SEQ_COND_MAX;
+        seq_step_toggle(&ca.track[1].pat, 4, 64); ca.track[1].pat.steps[4].prob = 33;
+        assert(persist_save(18, "COND", &ca, &set) == PERSIST_OK);
+        assert(persist_load(18, &cb, &got, name) == PERSIST_OK);
+        assert(cb.track[1].pat.steps[2].prob == 107 && cb.track[1].pat.steps[3].prob == SEQ_COND_MAX && cb.track[1].pat.steps[4].prob == 33);
+        assert(persist_delete(18) == PERSIST_OK);
+    }
+
     /* Everything stayed inside the project area: 160 KB at 0x4C0000 and the same again for spill sectors, nowhere else
      * (the official firmware's data is below 0x240000 and in a few sectors near the end of the 8 MB). */
     assert(stub_lowest_touched >= 0x4C0000u && stub_highest_touched <= 0x4C0000u + 80 * 4096 + PROJECT_EXT_SIZE);

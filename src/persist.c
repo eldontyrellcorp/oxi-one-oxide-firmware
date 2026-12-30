@@ -1208,7 +1208,7 @@ static void sanitize(seq_pattern_t *p)
         }
         st->vel = clamp8(st->vel, 1, 127);
         st->gate = clamp8(st->gate, 1, SEQ_GATE_MAX);
-        st->prob = clamp8(st->prob, 0, 100);
+        st->prob = clamp8(st->prob, 0, SEQ_COND_MAX);      /* above 100: a trig condition */
     }
 }
 
