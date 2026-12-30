@@ -121,6 +121,8 @@ static bool rec_armed;
 static const uint8_t countin_bars[4] = {0, 1, 2, 4};
 static uint8_t countin_set;                     /* 0 OFF, 1 = 1 bar, 2 = 2 bars, 3 = 4 bars */
 static bool click_on;
+static uint8_t click_note = 37;                 /* the metronome note on channel 10 (saved in the spare bits of the gate-level byte); the bar's first beat is louder */
+static uint32_t click_audition_off_ms;          /* when the note played by changing CLICK NOTE ends (0 = none) */
 static uint32_t countin_left, countin_len;      /* ticks of the count-in still to run, and its whole length */
 static uint32_t rec_hold_until, rec_hold_from;  /* armed while running: no recording before this tick (0 = none); the bar the clicks count from */
 static bool countin_from_start;
@@ -330,12 +332,12 @@ static void click_beat(uint32_t pos, uint32_t left_ticks)
     char msg[24];
     if (pos % SEQ_PPQN == 0) {
         if (click_on) {
-            midi_send3(0x99, (pos / SEQ_PPQN) % 4 == 0 ? 34 : 33, 100);      /* GM metronome bell / click on channel 10 */
+            midi_send3(0x99, click_note, (pos / SEQ_PPQN) % 4 == 0 ? 127 : 80);     /* the bar's first beat louder */
         }
         snprintf(msg, sizeof(msg), "COUNT-IN %u", (unsigned)((left_ticks + SEQ_PPQN - 1) / SEQ_PPQN));
         set_status(msg);
     } else if (click_on && pos % SEQ_PPQN == 12) {
-        midi_send3(0x89, (pos / SEQ_PPQN) % 4 == 0 ? 34 : 33, 0);
+        midi_send3(0x89, click_note, 0);
     }
 }
 
@@ -790,6 +792,7 @@ static void apply_settings(const persist_settings_t *set)
     pad_led_pct = (uint8_t)clampi(set->pad_led_pct, 10, 100);
     btn_led = (uint8_t)clampi(set->button_led & 7, 0, 7);        /* bits 3-5 hold the count-in and click (0 in older projects) */
     countin_set = (uint8_t)((set->button_led >> 3) & 3);
+    click_note = set->gate_10v & 0x80 ? (uint8_t)(set->gate_10v & 0x7F) : 37;     /* older projects keep 0 or 1 here: the default note */
     click_on = (set->button_led >> 5) & 1;
     screen_level = (uint8_t)clampi(set->screen_level, 1, 16);
     if (set->clock_src < CLK_COUNT && set->clock_src != src) {
@@ -872,7 +875,7 @@ static void project_save_now(void)
 {
     persist_settings_t set = {(uint16_t)bpm, seq.swing, (uint8_t)scale_i, (uint8_t)root,
                               (uint8_t)(base_deg / scales[scale_i].count),
-                              (uint8_t)src, gate10, pad_led_pct, (uint8_t)(btn_led | (countin_set << 3) | (click_on ? 32 : 0)), screen_level, {0}};
+                              (uint8_t)src, (uint8_t)(0x80 | click_note), pad_led_pct, (uint8_t)(btn_led | (countin_set << 3) | (click_on ? 32 : 0)), screen_level, {0}};
     for (int t = 0; t < SEQ_TRACKS; t++) {
         set.channel[t] = (uint8_t)(chan[t] | (tcol[t] << 4));
     }
@@ -950,7 +953,7 @@ static void proj_type(char c)
 
 /* Sections follow the official firmware's Config menu: MIDI, ANALOG, SYSTEM. */
 enum { MENU_CHAN0 = 0, MENU_GATEV = SEQ_TRACKS, MENU_CLOCK, MENU_CLKOUT, MENU_MCLK, MENU_MSS,
-       MENU_COUNTIN, MENU_CLICK, MENU_PADLED, MENU_BTNLED, MENU_SCREEN, MENU_VERSION, MENU_COUNT,
+       MENU_COUNTIN, MENU_CLICK, MENU_CLICKNOTE, MENU_PADLED, MENU_BTNLED, MENU_SCREEN, MENU_VERSION, MENU_COUNT,
        /* the selected track's own settings, listed first */
        MENU_MODE = MENU_COUNT, MENU_CTYPE, MENU_CVOICE, MENU_CSPREAD, MENU_CSTRUM, MENU_LFOCC, MENU_ARPLEN, MENU_ARPGATE,
        MENU_DIV, MENU_HUMT, MENU_HUMV, MENU_TSWING, MENU_CVMODE, MENU_LOCKCC,
@@ -1233,8 +1236,15 @@ static void menu_text(int i, char *name, char *value, char *section)
     }
     case MENU_CLICK:
         snprintf(name, 12, "COUNT CLICK");
-        snprintf(value, 9, "%s", click_on ? "MIDI CH10" : "OFF");
+        snprintf(value, 9, "%s", click_on ? "MIDI 10" : "OFF");
         break;
+    case MENU_CLICKNOTE: {
+        char nn[8];
+        note_str(nn, click_note);
+        snprintf(name, 12, "CLICK NOTE");
+        snprintf(value, 9, "%d %s", click_note, nn);
+        break;
+    }
     case MENU_PADLED:
         snprintf(name, 12, "PAD LEDS");
         snprintf(value, 9, "%d%%", pad_led_pct);
@@ -1404,6 +1414,16 @@ static void menu_change(int i, int d)
     case MENU_CLICK:
         click_on = d > 0;
         break;
+    case MENU_CLICKNOTE: {
+        uint8_t nn = (uint8_t)clampi(click_note + d, 0, 127);
+        if (click_audition_off_ms) {            /* cut the one still sounding */
+            midi_send3(0x89, click_note, 0);
+        }
+        click_note = nn;
+        midi_send3(0x99, click_note, 110);      /* hear it now, to pick the instrument */
+        click_audition_off_ms = system_millis() + 120;
+        break;
+    }
     case MENU_PADLED:
         pad_led_pct = (uint8_t)clampi(pad_led_pct + d * 10, 10, 100);
         break;
@@ -4214,6 +4234,10 @@ int main(void)
             } else {
                 ext_service(now);
             }
+        }
+        if (click_audition_off_ms && (int32_t)(system_millis() - click_audition_off_ms) >= 0) {
+            click_audition_off_ms = 0;
+            midi_send3(0x89, click_note, 0);
         }
         midi_in_service();
 #ifdef OXIDE_DEBUG
