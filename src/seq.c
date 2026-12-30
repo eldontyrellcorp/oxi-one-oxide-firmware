@@ -59,6 +59,7 @@ void seq_init(seq_t *s, seq_io_t io)
     s->rng = 0x2545F491u;
     s->scale_mask = 0xAB5;         /* C major until told otherwise */
     s->scale_root = 0;
+    seq_perf_reset(s);
     for (int t = 0; t < SEQ_TRACKS; t++) {
         seq_pattern_t *p = &s->track[t].pat;
         seq_pattern_clear(p);
@@ -470,6 +471,66 @@ static int song_transpose(const seq_t *s)
         return v < -12 ? -12 : v > 12 ? 12 : v;
     }
     return 0;
+}
+
+
+/* ---------------------------------------------------------------- the performance layer */
+
+void seq_perf_reset(seq_t *s)
+{
+    memset(&s->perf, 0, sizeof(s->perf));
+    s->perf.m_gate = 100;
+    s->perf.m_dens = 100;
+    s->perf.queued = -1;
+}
+
+bool seq_perf_neutral(const seq_t *s)
+{
+    const seq_perf_t *p = &s->perf;
+    for (int t = 0; t < SEQ_TRACKS; t++) {
+        if (p->retrig[t]) {
+            return false;
+        }
+    }
+    return !p->mute && !p->solo && !p->fx && !p->transpose && !p->m_transpose && p->m_gate == 100 && p->m_dens == 100 &&
+           !p->m_hum && p->queued < 0;
+}
+
+bool seq_perf_muted(const seq_t *s, int t)
+{
+    return ((s->perf.mute >> t) & 1) || (s->perf.solo && !((s->perf.solo >> t) & 1));
+}
+
+static bool silent(const seq_t *s, const seq_track_t *tr, int t)
+{
+    return tr->muted || seq_perf_muted(s, t);
+}
+
+/* A track's step length now, with the half / double speed pads. */
+static int tperiod(const seq_t *s, const seq_track_t *tr)
+{
+    int p = seq_div_period(tr->div);
+    int fx = s->perf.fx & (SEQ_PF_HALF | SEQ_PF_DOUBLE);
+    if (fx == SEQ_PF_HALF) {
+        return p * 2 > 384 ? 384 : p * 2;
+    }
+    if (fx == SEQ_PF_DOUBLE) {
+        return p / 2 < 3 ? 3 : p / 2;
+    }
+    return p;
+}
+
+/* A matrix's cell length now, with the half / double speed pads. */
+static int mxperiod(const seq_t *s, int speed)
+{
+    int p = seq_mx_period(speed);
+    int fx = s->perf.fx & (SEQ_PF_HALF | SEQ_PF_DOUBLE);
+    return fx == SEQ_PF_HALF ? p * 2 : fx == SEQ_PF_DOUBLE ? (p / 2 < 2 ? 2 : p / 2) : p;
+}
+
+static int perf_transpose(const seq_t *s)
+{
+    return s->perf.transpose + s->perf.m_transpose;
 }
 
 /* The steps a track plays right now: all of them, or the section's page of them. */
@@ -1004,7 +1065,11 @@ static int next_pos(seq_t *s, seq_track_t *tr)
     bool fresh = tr->restart || pos < lo || pos > hi;      /* before the first step, or outside the page */
     tr->restart = false;
     int n = hi - lo + 1;
-    switch (tr->pat.dir) {
+    int dir = tr->pat.dir;
+    if ((s->perf.fx & SEQ_PF_REVERSE) && dir <= SEQ_REV) {
+        dir = dir == SEQ_FWD ? SEQ_REV : SEQ_FWD;
+    }
+    switch (dir) {
     case SEQ_REV:
         return fresh || pos <= lo ? hi : pos - 1;
     case SEQ_PINGPONG:
@@ -1291,7 +1356,7 @@ int seq_mx_index(const seq_t *s, int t, int which)
 {
     const seq_matrix_t *m = &s->track[t].mx;
     int len = m->len[which] < 1 ? 1 : m->len[which] > SEQ_MX_CELLS ? SEQ_MX_CELLS : m->len[which];
-    return (int)((elapsed_ticks(s) / (uint32_t)seq_mx_period(m->speed[which])) % (uint32_t)len);
+    return (int)((elapsed_ticks(s) / (uint32_t)mxperiod(s, m->speed[which])) % (uint32_t)len);
 }
 
 /* The scale as an ascending list of semitone offsets from the root. */
@@ -1580,7 +1645,7 @@ static void arp_service(seq_t *s, int t)
         if (tr->arp_cnt) {
             tr->arp_cnt--;
         }
-        if (tr->arp_cnt == 0 && !tr->muted) {
+        if (tr->arp_cnt == 0 && !silent(s, tr, t)) {
             bool free_run = tr->lfo.on && tr->lfo.dest == SEQ_LFO_ARP;
             if (free_run || elapsed_ticks(s) % (uint32_t)arp_period_eff(s, t) == 0) {
                 arp_emit(s, t, tr->live, tr->live_n, tr->live_vel);
@@ -1651,7 +1716,7 @@ static void matrix_service(seq_t *s, int t)
 {
     seq_track_t *tr = &s->track[t];
     const seq_matrix_t *m = &tr->mx;
-    if (elapsed_ticks(s) % (uint32_t)seq_mx_period(m->speed[MX_NOTE]) != 0 || tr->muted) {
+    if (elapsed_ticks(s) % (uint32_t)mxperiod(s, m->speed[MX_NOTE]) != 0 || silent(s, tr, t)) {
         return;
     }
     uint8_t lvl[SEQ_MX];
@@ -1659,12 +1724,13 @@ static void matrix_service(seq_t *s, int t)
         lvl[k] = m->cell[k][seq_mx_index(s, t, k)] & 7;
     }
     int pct = mx_prob[lvl[MX_PROB]];
+    pct = (s->perf.fx & SEQ_PF_ALL) ? 100 : pct * s->perf.m_dens / 100;
     if (pct < 100 && (int)(seq_random(s) % 100) >= pct) {
         return;                                     /* this event is a rest */
     }
     int oct = (m->cell[MX_NOTE][seq_mx_index(s, t, MX_NOTE)] >> 3) & 3;
     int pitch = mx_pitch(s, t, lvl[MX_NOTE] + (lvl[MX_INTERVAL] - 3), oct > 2 ? 2 : oct);
-    pitch += song_transpose(s) + mod_param(s, t, SEQ_MD_TRANSPOSE, 0, 24, -127, 127);
+    pitch += song_transpose(s) + perf_transpose(s) + mod_param(s, t, SEQ_MD_TRANSPOSE, 0, 24, -127, 127);
     if (pitch < 0 || pitch > 127) {
         return;
     }
@@ -1676,6 +1742,10 @@ static void matrix_service(seq_t *s, int t)
         harm_record(tr, &hp, 1);
     }
     seq_release_track(s, t);
+    tr->rp_note[0] = (uint8_t)pitch;
+    tr->rp_n = 1;
+    tr->rp_vel = (uint8_t)(16 + lvl[MX_VELOCITY] * 15);
+    tr->rp_fresh = true;
     seq_voice_t *v = &tr->voice[0];
     v->note = (uint8_t)pitch;
     v->vel = (uint8_t)hum_vel(s, tr, lfo_apply(s, t, SEQ_LFO_VEL, 16 + lvl[MX_VELOCITY] * 15, 1, 127));
@@ -1684,7 +1754,7 @@ static void matrix_service(seq_t *s, int t)
     v->remaining = v->gate;
     int code = SEQ_MX_RAT(m->cell[MX_NOTE][seq_mx_index(s, t, MX_NOTE)]);
     int hits = mx_rat[code].hits;
-    int period = seq_mx_period(m->speed[MX_NOTE]);
+    int period = mxperiod(s, m->speed[MX_NOTE]);
     int sub = period / hits;
     if (hits > 1 && sub >= 2) {                     /* a ratcheted cell: the first hit now, the rest at equal spacing */
         int hit_gate = v->gate * sub / period;
@@ -1708,7 +1778,7 @@ static void matrix_service(seq_t *s, int t)
 /* Humanize: a random velocity offset (up to +/-30 at 100 %) and a random delay (up to 8 ticks at 100 %). */
 static int hum_vel(seq_t *s, const seq_track_t *tr, int vel)
 {
-    int m = tr->hum_vel * 30 / 100;
+    int m = (tr->hum_vel > s->perf.m_hum ? tr->hum_vel : s->perf.m_hum) * 30 / 100;
     if (m <= 0) {
         return vel;
     }
@@ -1718,7 +1788,7 @@ static int hum_vel(seq_t *s, const seq_track_t *tr, int vel)
 
 static int hum_delay(seq_t *s, const seq_track_t *tr)
 {
-    int m = tr->hum_time * 8 / 100;
+    int m = (tr->hum_time > s->perf.m_hum ? tr->hum_time : s->perf.m_hum) * 8 / 100;
     return m > 0 ? (int)(seq_random(s) % (uint32_t)(m + 1)) : 0;
 }
 
@@ -1761,7 +1831,7 @@ static void ratchet_service(seq_t *s, int t)
     if (!tr->rat_left) {
         return;
     }
-    if (tr->muted) {
+    if (silent(s, tr, t)) {
         tr->rat_left = 0;
         return;
     }
@@ -1811,7 +1881,7 @@ static void harm_record(seq_track_t *tr, const uint8_t *notes, int count)
 static void trigger(seq_t *s, int t)
 {
     seq_track_t *tr = &s->track[t];
-    if (tr->muted || (tr->live_n && seq_arp_applies(tr))) {     /* the keyboard has the track */
+    if (silent(s, tr, t) || (tr->live_n && seq_arp_applies(tr))) {     /* the keyboard has the track */
         return;
     }
     if (tr->mode == SEQ_MODE_STOCH && (int)(seq_random(s) % 100) < tr->stoch.mutate) {
@@ -1848,7 +1918,7 @@ static void trigger(seq_t *s, int t)
             return;
         }
     }
-    int tp = tr->mode == SEQ_MODE_MULTI ? 0 : song_transpose(s) + mod_param(s, t, SEQ_MD_TRANSPOSE, 0, 24, -127, 127);    /* the song's and the lanes' transpose; drums keep their notes */
+    int tp = tr->mode == SEQ_MODE_MULTI ? 0 : song_transpose(s) + perf_transpose(s) + mod_param(s, t, SEQ_MD_TRANSPOSE, 0, 24, -127, 127);    /* the song's and the lanes' transpose; drums keep their notes */
     if (tp) {
         int n = 0;
         for (int i = 0; i < count; i++) {
@@ -1863,6 +1933,7 @@ static void trigger(seq_t *s, int t)
         }
     }
     int prob = mod_param(s, t, SEQ_MD_PROB, st->prob, 100, 0, 100);
+    prob = (s->perf.fx & SEQ_PF_ALL) ? 100 : prob * s->perf.m_dens / 100;
     if (prob < 100 && (int)(seq_random(s) % 100) >= prob) {
         return;
     }
@@ -1884,7 +1955,15 @@ static void trigger(seq_t *s, int t)
         harm_record(tr, notes, count);
     }
     seq_release_track(s, t);    /* a new step cuts the previous one */
-    int gate = seq_gate_ticks(st->gate, seq_div_period(tr->div));
+    memcpy(tr->rp_note, notes, (size_t)count);
+    tr->rp_n = (uint8_t)count;
+    tr->rp_vel = st->vel;
+    tr->rp_fresh = true;
+    int gate = seq_gate_ticks(st->gate, tperiod(s, tr));
+    if (s->perf.m_gate != 100) {
+        gate = gate * s->perf.m_gate / 100;
+        gate = gate < 1 ? 1 : gate;
+    }
     if (seq_arp_applies(tr)) {          /* the notes become an arpeggio for as long as the gate lasts */
         memcpy(tr->arp_src, notes, (size_t)count);
         tr->arp_n = (uint8_t)count;
@@ -1896,7 +1975,7 @@ static void trigger(seq_t *s, int t)
         } else if (tr->arp.len >= SEQ_ARP_LEN_NEXT) {
             tr->arp_run = 0xFFFF;               /* until the next step that plays cuts it */
         } else {
-            tr->arp_run = (uint16_t)(tr->arp.len * seq_div_period(tr->div));
+            tr->arp_run = (uint16_t)(tr->arp.len * tperiod(s, tr));
         }
         return;
     }
@@ -1908,7 +1987,7 @@ static void trigger(seq_t *s, int t)
     }
     int vel = lfo_apply(s, t, SEQ_LFO_VEL, st->vel, 1, 127);
     int hits = SEQ_RAT_HITS(st);
-    int sub = seq_div_period(tr->div) / hits;
+    int sub = tperiod(s, tr) / hits;
     if (sub < 2) {
         hits = 1;                               /* too fast to ratchet */
     }
@@ -1963,10 +2042,30 @@ const char *seq_ratchet_name(const seq_step_t *st, char out[8])
     return out;
 }
 
+/* A held Perform repeat pad: the track's last notes again, unless a step has just sounded or the keyboard has the track. */
+static void perf_repeat(seq_t *s, int t, uint32_t e)
+{
+    seq_track_t *tr = &s->track[t];
+    int rr = s->perf.retrig[t];
+    if (rr && !tr->rp_fresh && tr->rp_n && e % (uint32_t)rr == 0 && !silent(s, tr, t) && !(tr->live_n && seq_arp_applies(tr))) {
+        seq_release_track(s, t);
+        play_notes(s, t, tr->rp_note, tr->rp_n, hum_vel(s, tr, tr->rp_vel), rr * 3 / 4 > 0 ? rr * 3 / 4 : 1, 0, hum_delay(s, tr));
+    }
+}
+
 void seq_tick(seq_t *s)
 {
     uint32_t e = elapsed_ticks(s);
     song_service(s, e);
+    if (s->perf.queued >= 0 && e % SEQ_BAR_TICKS == 0) {        /* a pattern launched from the Perform page starts on the bar */
+        int q = s->perf.queued;
+        s->perf.queued = -1;
+        if (q != s->pattern && seq_pattern_select(s, q)) {
+            for (int t = 0; t < SEQ_TRACKS; t++) {
+                s->track[t].restart = true;
+            }
+        }
+    }
 
     for (int t = 0; t < SEQ_TRACKS; t++) {
         seq_track_t *tr = &s->track[t];
@@ -1985,12 +2084,14 @@ void seq_tick(seq_t *s)
         lfo_service(s, t);
         ratchet_service(s, t);
         if (tr->mode == SEQ_MODE_MATRIX) {
+            tr->rp_fresh = false;
             matrix_service(s, t);
             tr->pending = false;
+            perf_repeat(s, t, e);
             continue;
         }
         /* Each track counts its own steps: a step is `period` ticks, every odd one swung. */
-        int period = seq_div_period(tr->div);
+        int period = tperiod(s, tr);
         int ph = (int)(e % (uint32_t)period);
         int sw = tr->swing >= 50 && tr->swing <= 75 ? tr->swing : s->swing;     /* the track's own swing, or the global one */
         int offset = ((e / (uint32_t)period) & 1) ? (sw - 50) * period / 50 : 0;
@@ -1998,10 +2099,12 @@ void seq_tick(seq_t *s)
             tr->pos = (int8_t)next_pos(s, tr);
             tr->pending = true;
         }
+        tr->rp_fresh = false;
         if (tr->pending && ph >= offset) {
             tr->pending = false;
             trigger(s, t);
         }
+        perf_repeat(s, t, e);
         arp_service(s, t);
     }
 

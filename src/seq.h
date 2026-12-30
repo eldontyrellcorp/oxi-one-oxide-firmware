@@ -275,6 +275,8 @@ typedef struct {
     int8_t pos;                 /* step played last, -1 before the first */
     bool back;                  /* ping-pong is going backwards */
     bool pending;               /* the step at pos still has to be triggered (swing) */
+    uint8_t rp_note[SEQ_POLY], rp_n, rp_vel;    /* the notes of the last step that played: what a Perform repeat plays again */
+    bool rp_fresh;                  /* a step sounded in this tick (a repeat would double it) */
     seq_voice_t voice[SEQ_POLY];
 } seq_track_t;
 
@@ -302,6 +304,28 @@ typedef struct {
     uint8_t data[SEQ_BANK_POOL];
 } seq_bank_t;
 
+/*
+ * Performance layer (the Perform page): playback offsets that never touch the steps and are not saved.
+ * mute/solo: bit n = track n, apart from the Mute buttons and the song. retrig: ticks between repeats of the
+ * track's last notes while a pad is held, 0 = off. fx: SEQ_PF_* bits. The m_* values are the four macro
+ * knobs (neutral: 0, 100, 100, 0). queued: a pattern that starts at the next bar, -1 = none.
+ */
+#define SEQ_PF_HALF     1       /* all tracks at half speed */
+#define SEQ_PF_DOUBLE   2       /* all tracks at double speed */
+#define SEQ_PF_REVERSE  4       /* forward tracks play backwards and the other way round */
+#define SEQ_PF_ALL      8       /* ignore step probability: every step plays */
+typedef struct {
+    uint8_t mute, solo;
+    uint8_t retrig[SEQ_TRACKS];
+    uint8_t fx;
+    int8_t transpose;           /* semitones from the pads */
+    int8_t m_transpose;         /* macro 1: -12..12 semitones */
+    uint8_t m_gate;             /* macro 2: gate length 25-200 % */
+    uint8_t m_dens;             /* macro 3: share of the notes that play, 0-100 % */
+    uint8_t m_hum;              /* macro 4: extra humanize 0-100 % */
+    int8_t queued;
+} seq_perf_t;
+
 typedef struct {
     seq_track_t track[SEQ_TRACKS];
     seq_io_t io;
@@ -319,7 +343,12 @@ typedef struct {
     uint8_t song_left;          /* bars of it still to come */
     bool song_end;              /* a song set to play once has reached its end: the caller stops the transport */
     seq_opts_t opts;
+    seq_perf_t perf;
 } seq_t;
+
+void seq_perf_reset(seq_t *s);                      /* neutral: nothing muted, no fx, macros centred, nothing queued */
+bool seq_perf_muted(const seq_t *s, int t);         /* silent because of the performance mutes or solo */
+bool seq_perf_neutral(const seq_t *s);
 
 void seq_mod_data_default(seq_mdata_t *d);
 void seq_mod_route_default(seq_mroute_t *r, int lane);

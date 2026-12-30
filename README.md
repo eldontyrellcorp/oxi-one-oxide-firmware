@@ -14,7 +14,7 @@ an LFO, live recording, per-track clock division, a song arranger, 20 named proj
 | | |
 |---|---|
 | Hardware | OXI ONE **MK1** only (the MKII has different hardware) |
-| Version | OXIDE 1.3 (shown in the Config menu as `OXIDE1.3`) |
+| Version | OXIDE 1.4 (shown in the Config menu as `OXIDE1.4`) |
 | Size | about 75 KB of the unit's flash |
 | Language | C (GNU C11), no RTOS, no dynamic memory |
 | Tests | host-side unit tests for the engine, the saved-project format, undo and Euclid (see [Development](#development)) |
@@ -43,16 +43,17 @@ are not photos of the unit.)*
 12. [Clock division](#clock-division)
 13. [Clock and sync](#clock-and-sync)
 14. [Arranger (song mode)](#arranger-song-mode), [Patterns](#patterns), [Modulation lanes](#modulation-lanes) and [Harmonizer](#harmonizer)
-15. [Undo and redo](#undo-and-redo)
-16. [Projects: save, load, delete](#projects-save-load-delete)
-17. [Config menu](#config-menu)
-18. [Outputs: MIDI, CV, gates, clock](#outputs-midi-cv-gates-clock)
-19. [Safety, and what OXIDE writes to flash](#safety-and-what-oxide-writes-to-flash)
-20. [Saved project format](#saved-project-format)
-21. [Development](#development)
-22. [Troubleshooting](#troubleshooting)
-23. [Limits and not done yet](#limits-and-not-done-yet)
-24. [Credits and licence](#credits-and-licence)
+15. [Perform page](#perform-page)
+16. [Undo and redo](#undo-and-redo)
+17. [Projects: save, load, delete](#projects-save-load-delete)
+18. [Config menu](#config-menu)
+19. [Outputs: MIDI, CV, gates, clock](#outputs-midi-cv-gates-clock)
+20. [Safety, and what OXIDE writes to flash](#safety-and-what-oxide-writes-to-flash)
+21. [Saved project format](#saved-project-format)
+22. [Development](#development)
+23. [Troubleshooting](#troubleshooting)
+24. [Limits and not done yet](#limits-and-not-done-yet)
+25. [Credits and licence](#credits-and-licence)
 
 ---
 
@@ -74,6 +75,7 @@ are not photos of the unit.)*
 - **Per-step ratchets** (2-4 hits, flat, louder or softer) and **parameter locks** (a control change value per step), **humanize** (timing and velocity),
   **swing per track**, and CV outputs that can carry a track's **LFO or step locks** instead of its pitch.
 - **32 modulation lanes** (4 per track): independent looping rows of up to 128 values, each with its own length and speed, sent as CC, pitch bend, aftertouch or program change, to a CV output, and into up to two internal parameters (velocity, gate, probability, transpose, arp, LFO, chord type); stored per pattern, drawn on the pads or recorded from an encoder.
+- **Perform page** (Shift + Mod): per-track performance mutes and solo, pattern launch queued to the next bar, held note repeat, half/double speed, reverse, transpose pads and four macro encoders (transpose, gate, density, humanize); nothing is written to the steps or saved.
 - **Harmonizer:** a track's notes snap to the chord another track played last (set per track in the Config menu).
 - **20 named projects** with an on-screen pad keyboard for naming, and **delete** (a project may use two flash sectors).
 - **10 levels of undo and redo.**
@@ -618,6 +620,33 @@ Set it in the **Config menu** (Shift + Back) for the selected track: **HARMONIZE
 
 ---
 
+## Perform page
+
+**Shift + Mod** opens it (the Mod LED lights); **Back** or **Shift + Mod** leaves it and puts everything back to neutral. The transport keeps running and the
+screen keeps showing the selected track (SEQ 1-4, with Shift 5-8, change which). It changes how the project *plays*, never what it contains: no step is edited
+and none of it is saved.
+
+| Pads (top row to bottom) | Columns 1-8 | Columns 9-16 |
+|---|---|---|
+| **Row 1** | Tap = performance **mute** of that track, **Shift + tap** = **solo** (lit = plays, white = solo). Separate from the Mute buttons and the song's mutes | **Patterns 1-8**: tap to launch it at the **next bar** (blinks until then); tap again to cancel. With the transport stopped it switches at once |
+| **Row 2** | **Repeat**: while held, the track plays its last notes again at the repeat rate (not on Matrix tracks) | **Patterns 9-16** |
+| **Row 3** | **HALF** speed, **DOUBLE** speed, **REVERSE** (forward tracks go backwards and the other way round), **ALL** (every step plays, ignoring probability): each only while held. Columns 5-8: transpose **-12, -5, +5, +12** while held (not Multi drums) | |
+| **Row 4** | Repeat rate: **1/8, 1/16, 1/32** (columns 1-3). Column 8: back to neutral | |
+
+| Encoder | Macro | Neutral (push the encoder) |
+|---|---|---|
+| **Enc 1** | **TRANS**: -12..+12 semitones | 0 |
+| **Enc 2** | **GATE**: 25-200 % of every note's length | 100 % |
+| **Enc 3** | **DENS**: the share of notes that play, 0-100 % (on top of each step's probability) | 100 % |
+| **Enc 4** | **HUMAN**: extra humanize (timing and velocity), 0-100 %; the larger of this and the track's own setting applies | 0 % |
+
+**Activity pads** (rows 3-4, columns 9-16): one column per track. The upper pad flashes with every note the track starts (harder = brighter) and the lower pad stays lit while a note sounds, so you see each track's rhythm, mutes, repeats and speed changes.
+
+Half and double speed change every track's step length; a pattern switch restarts the tracks from their first step. The Perform state costs about 20 bytes of RAM
+and is reset when a project loads.
+
+---
+
 ## Undo and redo
 
 **Undo** steps back one change, up to **10 levels**; **Shift + Undo** redoes, up to 10 levels (any new edit clears what could be redone). Undo
@@ -685,7 +714,7 @@ track** come first, then the global rows.
 | | MIDI CLOCK | OFF, INT, ALWAYS |
 | | MIDI START | ON, OFF |
 | | PAD LEDS, BUTTON LED, SCREEN | Brightness (pads 10-100 %, buttons 0-7, screen 1-16), saved with the project |
-| | FIRMWARE | `OXIDE1.3` |
+| | FIRMWARE | `OXIDE1.4` |
 
 ---
 

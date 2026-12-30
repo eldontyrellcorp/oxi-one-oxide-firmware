@@ -92,6 +92,8 @@ static kbd_pad_t kbd[PADS_ROWS][PADS_COLUMNS];
 static bool kbd_view, preview = true, hold_on;
 static bool pat_open;                           /* the pattern page: the bottom pad row is the 16 patterns */
 static bool mod_open;                           /* the modulation page (Step/Chord button): 4 lanes of the selected track */
+static bool perf_open;                          /* the Perform page (Shift + Mod): mutes, pattern launch, repeats, fx, macros */
+static uint8_t perf_rate = 1;                   /* the repeat pads' rate: 0 = 1/8, 1 = 1/16, 2 = 1/32 */
 static int mod_lane, mod_sel, mod_page;         /* the lane being edited, its parameter row, the 16 steps on the pads */
 static int pat_clip = -1;                       /* the pattern Copy picked, for Paste */
 static int pat_arm_n = -1, pat_arm_act;         /* a copy or empty waiting for its second tap */
@@ -214,9 +216,14 @@ static uint8_t note_chan(int t, uint8_t note)
     return chan[t];
 }
 
+static uint32_t act_ms[SEQ_TRACKS];             /* when each track last started a note, and how hard: the Perform page's activity pads */
+static uint8_t act_vel[SEQ_TRACKS];
+
 static void out_note_on(void *ctx, int t, uint8_t note, uint8_t vel)
 {
     (void)ctx;
+    act_ms[t] = system_millis();
+    act_vel[t] = vel;
     midi_send3((uint8_t)(0x90 | note_chan(t, note)), note, vel);
     voice_out_t *v = &vout[t];
     if (v->count < sizeof(v->notes)) {
@@ -721,6 +728,7 @@ static bool load_slot(int slot, bool quiet)
         undo_clear(&history);               /* the history belongs to the project that was replaced */
         pat_gen_seen = seq.pattern_gen;
         euclid_mode = false;
+        seq_perf_reset(&seq);
     }
     if (!quiet || r == PERSIST_OK) {
         char msg[24];
@@ -1148,7 +1156,7 @@ static void menu_text(int i, char *name, char *value, char *section)
         break;
     default:
         snprintf(name, 12, "FIRMWARE");
-        snprintf(value, 9, "OXIDE1.3");
+        snprintf(value, 9, "OXIDE1.4");
         break;
     }
     snprintf(section, 12, "%s", sec);
@@ -2083,6 +2091,209 @@ static void mod_button(button_t b, bool shift)
     }
 }
 
+/* ------------------------------------------------------------ Perform page
+ * Rows of pads (top to bottom):  0: tracks 1-8 mute (Shift = solo) | patterns 1-8, queued to the next bar
+ *                                1: tracks 1-8 repeat while held  | patterns 9-16
+ *                                2: half, double, reverse, all-steps-play | transpose -12 -5 +5 +12 (held)
+ *                                3: repeat rate 1/8 1/16 1/32     | (7) back to neutral
+ * The encoders are four macros (push = neutral): transpose, gate, density, humanize. Nothing here touches the
+ * steps or is saved; leaving the page puts everything back.
+ */
+static const uint8_t perf_rates[3] = {48, 24, 12};
+static const char *const perf_rate_names[3] = {"1/8", "1/16", "1/32"};
+static const int8_t perf_trans[4] = {-12, -5, 5, 12};
+
+static void perf_silence_muted(void)
+{
+    for (int t = 0; t < SEQ_TRACKS; t++) {
+        if (seq_perf_muted(&seq, t)) {
+            seq_release_track(&seq, t);
+        }
+    }
+}
+
+static void perf_enter(void)
+{
+    kbd_release_all();
+    held.valid = false;
+    perf_open = true;
+    set_status("PERFORM");
+}
+
+static void perf_exit(void)
+{
+    perf_open = false;
+    seq_perf_reset(&seq);
+    set_status("PERFORM OFF");
+}
+
+static void perf_pad(const control_event_t *e)
+{
+    seq_perf_t *pf = &seq.perf;
+    int x = e->x, y = e->y;
+    char msg[24];
+    if (y == 0 && x < SEQ_TRACKS) {
+        if (e->pressed) {
+            if (button_pressed(BTN_SHIFT)) {
+                pf->solo ^= (uint8_t)(1u << x);
+                snprintf(msg, sizeof(msg), "T%d SOLO %s", x + 1, (pf->solo >> x) & 1 ? "ON" : "OFF");
+            } else {
+                pf->mute ^= (uint8_t)(1u << x);
+                snprintf(msg, sizeof(msg), "T%d %s", x + 1, (pf->mute >> x) & 1 ? "MUTE" : "ON");
+            }
+            perf_silence_muted();
+            set_status(msg);
+        }
+    } else if (y <= 1 && x >= SEQ_TRACKS) {
+        if (!e->pressed) {
+            return;
+        }
+        int n = y * 8 + (x - 8);
+        if (!running) {                         /* nothing to wait for */
+            if (n != seq.pattern && seq_pattern_select(&seq, n)) {
+                pat_changed();
+            }
+            snprintf(msg, sizeof(msg), "PATTERN %d", n + 1);
+        } else if (pf->queued == n) {
+            pf->queued = -1;
+            snprintf(msg, sizeof(msg), "LAUNCH CANCELLED");
+        } else if (n == seq.pattern && pf->queued < 0) {
+            snprintf(msg, sizeof(msg), "PATTERN %d PLAYS", n + 1);
+        } else {
+            pf->queued = (int8_t)(n == seq.pattern ? -1 : n);
+            snprintf(msg, sizeof(msg), n == seq.pattern ? "LAUNCH CANCELLED" : "NEXT BAR: PATTERN %d", n + 1);
+        }
+        set_status(msg);
+    } else if (y == 1 && x < SEQ_TRACKS) {
+        pf->retrig[x] = e->pressed ? perf_rates[perf_rate] : 0;
+    } else if (y == 2 && x < 4) {
+        static const uint8_t bit[4] = {SEQ_PF_HALF, SEQ_PF_DOUBLE, SEQ_PF_REVERSE, SEQ_PF_ALL};
+        if (e->pressed) {
+            pf->fx |= bit[x];
+        } else {
+            pf->fx &= (uint8_t)~bit[x];
+        }
+    } else if (y == 2 && x < 8) {
+        if (e->pressed) {
+            pf->transpose = perf_trans[x - 4];
+        } else if (pf->transpose == perf_trans[x - 4]) {
+            pf->transpose = 0;
+        }
+    } else if (y == 3 && x < 3) {
+        if (e->pressed) {
+            perf_rate = (uint8_t)x;
+            snprintf(msg, sizeof(msg), "REPEAT %s", perf_rate_names[x]);
+            set_status(msg);
+        }
+    } else if (y == 3 && x == 7 && e->pressed) {
+        seq_perf_reset(&seq);
+        set_status("PERFORM RESET");
+    }
+}
+
+static void perf_button(button_t b, bool shift)
+{
+    switch (b) {
+    case BTN_PLAY:  transport_start(shift); break;
+    case BTN_STOP:  transport_stop(); break;
+    case BTN_BACK:  perf_exit(); break;
+    case BTN_MOD:
+        if (shift) {
+            perf_exit();
+        }
+        break;
+    case BTN_ENC1: seq.perf.m_transpose = 0; break;
+    case BTN_ENC2: seq.perf.m_gate = 100; break;
+    case BTN_ENC3: seq.perf.m_dens = 100; break;
+    case BTN_ENC4: seq.perf.m_hum = 0; break;
+    case BTN_SEQ1: case BTN_SEQ2: case BTN_SEQ3: case BTN_SEQ4:
+        cur = (b == BTN_SEQ1 ? 0 : b == BTN_SEQ2 ? 1 : b == BTN_SEQ3 ? 2 : 3) + (shift ? 4 : 0);
+        break;
+    default:
+        break;
+    }
+}
+
+static void perf_encoders(void)
+{
+    seq_perf_t *pf = &seq.perf;
+    pf->m_transpose = (int8_t)clampi(pf->m_transpose + enc_read(0), -12, 12);
+    pf->m_gate = (uint8_t)clampi(pf->m_gate + enc_read(1) * 5, 25, 200);
+    pf->m_dens = (uint8_t)clampi(pf->m_dens + enc_read(2) * 5, 0, 100);
+    pf->m_hum = (uint8_t)clampi(pf->m_hum + enc_read(3) * 5, 0, 100);
+}
+
+static void perf_info(char *out, size_t n)
+{
+    const seq_perf_t *pf = &seq.perf;
+    int k = snprintf(out, n, "PERF");
+    if (pf->queued >= 0 && k < (int)n) {
+        k += snprintf(out + k, n - (size_t)k, " Q>%d", pf->queued + 1);
+    }
+    if ((pf->fx & SEQ_PF_HALF) && k < (int)n) k += snprintf(out + k, n - (size_t)k, " HALF");
+    if ((pf->fx & SEQ_PF_DOUBLE) && k < (int)n) k += snprintf(out + k, n - (size_t)k, " X2");
+    if ((pf->fx & SEQ_PF_REVERSE) && k < (int)n) k += snprintf(out + k, n - (size_t)k, " REV");
+    if ((pf->fx & SEQ_PF_ALL) && k < (int)n) k += snprintf(out + k, n - (size_t)k, " ALL");
+    if (pf->transpose && k < (int)n) k += snprintf(out + k, n - (size_t)k, " %+d", pf->transpose);
+    if (k < (int)n) snprintf(out + k, n - (size_t)k, " R%s", perf_rate_names[perf_rate]);
+}
+
+static void perf_leds(int x, int y, int *r, int *g, int *b)
+{
+    const seq_perf_t *pf = &seq.perf;
+    *r = *g = *b = 0;
+    if (y >= 2 && x >= SEQ_TRACKS) {            /* activity, a column per track: the top pad flashes with each note (harder = brighter), the bottom one stays lit while it sounds */
+        int t = x - SEQ_TRACKS;
+        if (y == 2) {
+            uint32_t age = system_millis() - act_ms[t];
+            int k = age < 220 ? (int)(220 - age) * (int)act_vel[t] / 127 * 100 / 220 : 0;
+            *r = track_color[t][0] * k / 100; *g = track_color[t][1] * k / 100; *b = track_color[t][2] * k / 100;
+        } else if (vout[t].count > 0) {
+            *r = track_color[t][0] / 2; *g = track_color[t][1] / 2; *b = track_color[t][2] / 2;
+        } else {
+            *r = *g = *b = 1;
+        }
+    } else if (y == 0 && x < SEQ_TRACKS) {      /* lit = plays; white = solo; dark = muted */
+        bool sil = seq.track[x].muted || seq_perf_muted(&seq, x);
+        if ((pf->solo >> x) & 1) {
+            *r = *g = *b = 70;
+        } else if (!sil) {
+            *r = track_color[x][0]; *g = track_color[x][1]; *b = track_color[x][2];
+        } else if ((pf->mute >> x) & 1) {
+            *r = 6;
+        } else {
+            *r = *g = *b = 1;
+        }
+    } else if (y <= 1 && x >= SEQ_TRACKS) {     /* the patterns */
+        int n = y * 8 + (x - 8);
+        if (n == pf->queued) {
+            if ((system_millis() / 150) % 2 == 0) { *r = 90; *g = 50; }
+        } else if (n == seq.pattern) {
+            *r = *g = *b = 60;
+        } else if (seq_pattern_used(&seq, n)) {
+            *r = track_color[cur][0] / 4; *g = track_color[cur][1] / 4; *b = track_color[cur][2] / 4;
+        } else {
+            *r = *g = *b = 2;
+        }
+    } else if (y == 1) {                        /* repeat */
+        int d = pf->retrig[x] ? 1 : 5;
+        *r = track_color[x][0] / d; *g = track_color[x][1] / d; *b = track_color[x][2] / d;
+        if (!pf->retrig[x]) { *r /= 2; *g /= 2; *b /= 2; }
+    } else if (y == 2 && x < 4) {
+        static const uint8_t col[4][3] = {{20, 40, 120}, {20, 110, 120}, {110, 30, 120}, {30, 120, 40}};
+        static const uint8_t bit[4] = {SEQ_PF_HALF, SEQ_PF_DOUBLE, SEQ_PF_REVERSE, SEQ_PF_ALL};
+        int d = (pf->fx & bit[x]) ? 1 : 6;
+        *r = col[x][0] / d; *g = col[x][1] / d; *b = col[x][2] / d;
+    } else if (y == 2 && x < 8) {
+        int d = pf->transpose == perf_trans[x - 4] ? 1 : 6;
+        *r = 130 / d; *g = 70 / d; *b = 5 / d;
+    } else if (y == 3 && x < 3) {
+        *r = *g = *b = x == perf_rate ? 60 : 4;
+    } else if (y == 3 && x == 7) {
+        *r = 40; *g = 2; *b = 2;
+    }
+}
+
 static void on_pad(const control_event_t *e)
 {
     if (!e->pressed && kbd[e->y][e->x].down) {  /* a keyboard note ends wherever you are */
@@ -2097,6 +2308,10 @@ static void on_pad(const control_event_t *e)
         } else if (!e->pressed && kbd_down == key) {
             kbd_down = -1;
         }
+        return;
+    }
+    if (perf_open) {
+        perf_pad(e);
         return;
     }
     if (mod_open) {
@@ -2357,6 +2572,10 @@ static void on_button(button_t b)
         }
         return;
     }
+    if (perf_open) {
+        perf_button(b, shift);
+        return;
+    }
     if (mod_open) {
         mod_button(b, shift);
         return;
@@ -2446,6 +2665,11 @@ static void on_button(button_t b)
                 held.valid = false;
             }
             set_status(running ? "RECORDING" : "REC ARMED - PLAY");
+        }
+        break;
+    case BTN_MOD:                               /* Shift + Mod: the Perform page */
+        if (shift) {
+            perf_enter();
         }
         break;
     case BTN_STEP_CHORD:                        /* the modulation page */
@@ -2717,6 +2941,10 @@ static void on_encoders(void)
             proj_name_typed = true;
         }
         enc_read(3);
+        return;
+    }
+    if (perf_open) {
+        perf_encoders();
         return;
     }
     if (mod_open) {
@@ -3025,10 +3253,26 @@ static void build_model(ui_model_t *m, uint32_t now)
         }
     }
 
+    if (perf_open) {                            /* the four macros in the cells; the header boxes show what is silent */
+        static const char *const perf_l[4] = {"TRANS", "GATE", "DENS", "HUMAN"};
+        const seq_perf_t *pf = &seq.perf;
+        memcpy(m->label, perf_l, sizeof(perf_l));
+        snprintf(m->value[0], 9, "%+d", pf->m_transpose);
+        snprintf(m->value[1], 9, "%d%%", pf->m_gate);
+        snprintf(m->value[2], 9, "%d%%", pf->m_dens);
+        snprintf(m->value[3], 9, "%d%%", pf->m_hum);
+        m->matrix = false;
+        for (int t = 0; t < SEQ_TRACKS; t++) {
+            m->muted[t] = seq.track[t].muted || seq_perf_muted(&seq, t);
+        }
+    }
+
     /* The line under the overview: a message, else what is most useful right now. */
     if (now < status_until) {
         snprintf(m->info, sizeof(m->info), "%s", status);
         m->info_message = true;
+    } else if (perf_open) {
+        perf_info(m->info, sizeof(m->info));
     } else if (arp_down || lfo_down || div_down || clk_down) {
         const seq_track_t *tk = &seq.track[cur];
         if (clk_down) {
@@ -3325,6 +3569,11 @@ static void draw_leds(void)
                 pad_out(x, y, r, g, b);
                 continue;
             }
+            if (perf_open) {
+                perf_leds(x, y, &r, &g, &b);
+                pad_out(x, y, r, g, b);
+                continue;
+            }
             if (pat_open) {                         /* the 16 patterns along the bottom row */
                 r = g = b = 0;
                 if (y == PADS_ROWS - 1) {
@@ -3502,6 +3751,7 @@ static void draw_leds(void)
     leds_button(LED_LFO, seq.track[cur].lfo.on);
     leds_button(LED_ARRANGER, arr_open);
     leds_button(LED_STEP_CHORD, mod_open);
+    leds_button(LED_MOD, perf_open);
     leds_button(LED_ARRANGER_STATE, seq.song.on != 0);
     leds_button(LED_DIVISION, seq.track[cur].div != SEQ_DIV_DEFAULT || div_down);
     leds_button(LED_REC, rec_armed && (!running || blink_on));
