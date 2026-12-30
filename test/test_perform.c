@@ -294,6 +294,20 @@ int main(void)
     seq_perf_reset(&s);
     assert(seq_perf_neutral(&s));
 
+    /* a running cycle survives stop and play: the transport restarts from tick 0 and the cycle with it */
+    fresh(&s); line(&s, 0); s.perf.cyc_unit = 3;
+    run(&s, 200);
+    seq_cycle_set(&s, 0, 4);                    /* 1 beat plays, 2 beats stop; starts at tick 288 */
+    run(&s, 500);
+    seq_reset(&s);                              /* stop, then play again */
+    assert(s.slot == 0 && s.perf.cyc_start[0] == 0 && s.perf.cyc[0] == 4);
+    nev = 0; now = 0;
+    run(&s, 480);
+    int a_play = 0, a_stop = 0;
+    for (int i = 0; i < nev; i++) if (ev[i].on) { if (ev[i].tick % 288 < 96) a_play++; else a_stop++; }
+    assert(a_play >= 3 && a_stop == 0);
+    assert(seq_perf_muted(&s, 0) == (480 % 288 >= 96));
+
     /* Latch makes the page non-neutral so leaving it resets */
     fresh(&s); s.perf.latch = 1;
     assert(!seq_perf_neutral(&s));

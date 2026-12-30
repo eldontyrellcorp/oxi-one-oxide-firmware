@@ -1175,7 +1175,7 @@ static void menu_text(int i, char *name, char *value, char *section)
         break;
     default:
         snprintf(name, 12, "FIRMWARE");
-        snprintf(value, 9, "OXIDE1.5");
+        snprintf(value, 9, "OXIDE1.6");
         break;
     }
     snprintf(section, 12, "%s", sec);

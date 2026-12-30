@@ -136,6 +136,9 @@ void seq_reset(seq_t *s)
     }
     s->phase = 0;
     s->slot = 0;
+    for (int t = 0; t < SEQ_TRACKS; t++) {
+        s->perf.cyc_start[t] = 0;                   /* the Perform play/stop cycles start over with the transport */
+    }
 }
 
 bool seq_step_empty(const seq_step_t *st)
