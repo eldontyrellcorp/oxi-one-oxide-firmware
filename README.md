@@ -775,7 +775,7 @@ track** come first, then the global rows.
 
 The OXI ONE MK1 has a separate Bluetooth chip (a Nordic nRF52832). The firmware it ships with does not talk to OXIDE, so OXIDE works with the open Bluetooth MIDI firmware of the OXI ONE SDK (`examples/ble_midi`, which makes the unit a standard **BLE-MIDI** device called **OXI ONE Custom** that macOS, iOS, Android and Windows apps can use). Installing it replaces the chip's own firmware: go back by installing OXI's official firmware again.
 
-1. Put the unit in bootloader mode and install `OXIDE-BT-chip-1.9.bin` (with the installer or `oxi_flash_raw.py`). It writes the Bluetooth chip and shows DONE; press **Shift** on the unit to return to bootloader mode.
+1. Put the unit in bootloader mode and unzip `OXIDE-BT-chip-1.9.zip` from the release and install the `.syx` in it (OXIDE Installer, Choose file; or the `.bin` with `oxi_flash_raw.py`). It writes the Bluetooth chip and shows DONE; press **Shift** on the unit to return to bootloader mode.
 2. Install OXIDE as usual.
 3. In **Config**, turn **BLUETOOTH** to ON, and connect from your computer or phone (macOS: Audio MIDI Setup > Bluetooth Configuration; iOS and Android: a BLE-MIDI app).
 
