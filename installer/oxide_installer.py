@@ -6,6 +6,8 @@ Run with no arguments for the window. Command line (for scripts and tests):
   oxide_installer.py --list              list the releases on GitHub
   oxide_installer.py --check FILE        check a .syx/.bin without uploading
   oxide_installer.py --cli [FILE]        install FILE, or the latest release
+  oxide_installer.py --cli-bt            install the latest release's Bluetooth chip updater
+  oxide_installer.py --check-bt ZIP      check a OXIDE-BT-chip zip without uploading
 """
 import os
 import queue
@@ -18,7 +20,7 @@ import webbrowser
 import oxide_core as core
 
 APP = "OXIDE Installer"
-VERSION = "1.0"
+VERSION = "1.1"
 REPO_URL = f"https://github.com/{core.REPO}"
 
 BG, CARD, FG, MUTED = "#15161a", "#1f2127", "#eceef2", "#8b909c"
@@ -34,10 +36,25 @@ def cli(argv):
         msgs = core.load_messages(argv[1])
         print(f"OK: {len(msgs) - 1} pages")
         return 0
-    if argv[0] == "--cli":
+    if argv[0] == "--check-bt":
+        name, data = core.bt_from_zip(argv[1])
+        p = os.path.join(tempfile.mkdtemp(prefix="oxide-"), "bt.syx")
+        open(p, "wb").write(data)
+        print(f"OK: {name}, {len(core.load_messages(p)) - 1} pages")
+        return 0
+    if argv[0] in ("--cli", "--cli-bt"):
         tmp = tempfile.mkdtemp(prefix="oxide-")
         try:
-            if len(argv) > 1:
+            if argv[0] == "--cli-bt":
+                rel = next((r for r in core.list_releases() if r.get("bt")), None)
+                if rel is None:
+                    raise core.InstallError("no release has Bluetooth chip firmware")
+                print("Downloading the Bluetooth chip updater from", rel["name"])
+                _, msgs, note = core.fetch_bt_chip(rel, tmp)
+                print(note)
+                print("This replaces OXI's own Bluetooth firmware. Afterwards the unit shows DONE:"
+                      " press Shift to return to bootloader mode, then install OXIDE.")
+            elif len(argv) > 1:
                 msgs = core.load_messages(argv[1])
             else:
                 rel = core.list_releases()[0]
@@ -70,6 +87,7 @@ class App:
         self.releases = []
         self.msgs = None          # verified messages of the chosen firmware
         self.fw_label = ""
+        self.kind = "fw"          # "fw" = OXIDE, "bt" = Bluetooth chip updater
         self.device = False
         self.busy = False
         self.cancel = threading.Event()
@@ -131,6 +149,8 @@ class App:
         self.combo.bind("<<ComboboxSelected>>", lambda e: self._select())
         ttk.Button(row, text="Check again", command=self.refresh).pack(side="left", padx=8)
         ttk.Button(row, text="Use a file...", command=self._pick_file).pack(side="left")
+        self.bt_btn = ttk.Button(row, text="Bluetooth chip...", command=self._pick_bt, state="disabled")
+        self.bt_btn.pack(side="left", padx=8)
         self.fw_status = ttk.Label(c1, text="", style="Muted.TLabel")
         self.fw_status.pack(anchor="w", pady=(8, 4))
         self.notes = self._text(c1, 6)
@@ -237,6 +257,8 @@ class App:
     def _select(self):
         r = self.releases[self.combo.current()]
         self.msgs = None
+        self.kind = "fw"
+        self.bt_btn.configure(state="normal" if r.get("bt") else "disabled")
         self._set_text(self.notes, self._plain(r["notes"]) or "(no release notes)")
         self.fw_status.configure(text=f"Downloading {r['name']}...", foreground=MUTED)
         self.bar.configure(value=0)
@@ -261,7 +283,32 @@ class App:
         self.fw_status.configure(text=text, foreground=BAD)
         self._update_buttons()
 
+    def _pick_bt(self):
+        r = self.releases[self.combo.current()]
+        if not self.mb.askokcancel(
+                APP,
+                "Optional: Bluetooth MIDI for OXIDE.\n\n"
+                "This loads the updater for the OXI ONE's Bluetooth chip. It REPLACES OXI's own Bluetooth "
+                "firmware with an open BLE-MIDI one (a device named \"OXI ONE Custom\", no pairing). "
+                "Going back means reinstalling the official firmware, which is untested.\n\n"
+                "Steps: install this, wait for DONE on the OXI ONE, press Shift to return to bootloader "
+                "mode, then install OXIDE as usual.\n\nContinue?", icon="warning"):
+            return
+        self.msgs = None
+        self.kind = "bt"
+        self.fw_status.configure(text=f"Downloading the Bluetooth chip updater of {r['name']}...", foreground=MUTED)
+        self._update_buttons()
+
+        def work():
+            try:
+                name, msgs, note = core.fetch_bt_chip(r, self.tmp, lambda d, t: self._post("progress", 100 * d / t))
+                self._post("fw_ready", "Bluetooth chip updater", msgs, note)
+            except core.InstallError as e:
+                self._post("fw_error", str(e))
+        threading.Thread(target=work, daemon=True).start()
+
     def _pick_file(self):
+        self.kind = "fw"
         path = self.fd.askopenfilename(title="OXI ONE firmware", filetypes=[("OXI ONE firmware", "*.syx *.bin"), ("All files", "*.*")])
         if not path:
             return
@@ -291,11 +338,15 @@ class App:
 
     # ---- install
     def _install(self):
+        bt = self.kind == "bt"
         if not self.mb.askokcancel(
                 APP,
-                f"Install {self.fw_label} on your OXI ONE?\n\n"
+                (f"Install the Bluetooth chip updater on your OXI ONE?\n\n"
+                 "It writes the Bluetooth chip, then the OXI ONE shows DONE. Press Shift to go back to "
+                 "bootloader mode and install OXIDE. Do not unplug it before that."
+                 if bt else f"Install {self.fw_label} on your OXI ONE?\n\n"
                 "This replaces the firmware that is on it now (the OXI ONE's own bootloader is not touched). "
-                "Do not unplug it until it says Done. To go back, install the official update with the OXI app.",
+                "Do not unplug it until it says Done. To go back, install the official update with the OXI app."),
                 icon="warning"):
             return
         self.busy = True
@@ -325,7 +376,11 @@ class App:
         self.device = False
         if error is None:
             self.bar.configure(value=100)
-            self._say("Done. The OXI ONE restarts with the new firmware.", OK)
+            if self.kind == "bt":
+                self._say("Done. The OXI ONE now runs the Bluetooth chip updater: wait for DONE on its screen, "
+                          "press Shift to return to bootloader mode, then choose an OXIDE release and install it.", OK)
+            else:
+                self._say("Done. The OXI ONE restarts with the new firmware.", OK)
         else:
             self._say(f"Not installed: {error}. Put the OXI ONE back in bootloader mode (hold Mute while switching on) and try again.", BAD)
         self._update_buttons()

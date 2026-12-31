@@ -23,6 +23,7 @@ import subprocess
 import sys
 import threading
 import time
+import zipfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -86,6 +87,8 @@ def list_releases(limit=10):
                 assets["syx"] = info
             elif n.endswith(".bin") and "installer" not in n:
                 assets["bin"] = info
+            elif n.endswith(".zip") and "bt-chip" in n:
+                assets["bt"] = info
             elif n == "sha256sums":
                 assets["sums"] = info
         if "syx" not in assets and "bin" not in assets:
@@ -125,6 +128,42 @@ def expected_sha256(sums_text, filename):
         if m and m.group(2) == filename:
             return m.group(1).lower()
     return None
+
+
+def bt_from_zip(zip_path):
+    """The Bluetooth chip updater inside OXIDE-BT-chip-*.zip. Reads one member into memory (never extracts files)."""
+    try:
+        with zipfile.ZipFile(zip_path) as z:
+            names = [i for i in z.infolist() if i.filename.lower().endswith(".syx") and "/" not in i.filename and not i.filename.startswith("..")]
+            if len(names) != 1 or names[0].file_size > 1024 * 1024:
+                raise InstallError("this zip does not hold exactly one Bluetooth chip .syx file")
+            data = z.read(names[0])
+    except zipfile.BadZipFile as e:
+        raise InstallError("the Bluetooth chip zip is damaged") from e
+    return names[0].filename, data
+
+
+def fetch_bt_chip(release, dest_dir, progress=None, cancel=None):
+    """Download the release's Bluetooth chip zip, check it, return (name, messages, note)."""
+    info = release.get("bt")
+    if not info:
+        raise InstallError("this release has no Bluetooth chip firmware")
+    path = download(info, dest_dir, progress, cancel)
+    note = "no checksum file in this release"
+    if release.get("sums"):
+        sums_path = download(release["sums"], dest_dir)
+        with open(sums_path, encoding="utf-8", errors="replace") as f:
+            want = expected_sha256(f.read(), info["name"])
+        if want is None:
+            raise InstallError(f"{info['name']} is not listed in the release's checksums")
+        if hashlib.sha256(open(path, "rb").read()).hexdigest() != want:
+            raise InstallError("the download is damaged (checksum mismatch); try again")
+        note = "checksum OK"
+    name, data = bt_from_zip(path)
+    inner = os.path.join(dest_dir, "bt-" + os.path.basename(name))
+    with open(inner, "wb") as f:
+        f.write(data)
+    return name, load_messages(inner), note
 
 
 def fetch_firmware(release, dest_dir, progress=None, cancel=None):

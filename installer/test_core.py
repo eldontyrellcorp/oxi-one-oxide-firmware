@@ -68,4 +68,26 @@ try:
     c.upload(a, cancel=ev, link=f); raise SystemExit("cancel ignored")
 except c.InstallError:
     assert f.sent[-1] == c.EXIT
+
+# Bluetooth chip zip: one .syx member, read in memory
+import zipfile, os, tempfile
+d = tempfile.mkdtemp()
+def mk(name, members):
+    with zipfile.ZipFile(os.path.join(d, name), "w") as z:
+        for n, b in members: z.writestr(n, b)
+    return os.path.join(d, name)
+good = mk("ok.zip", [("README.txt", b"x"), ("OXIDE-BT-chip-1.9.syx", open(syx, "rb").read())])
+n, data = c.bt_from_zip(good)
+assert n == "OXIDE-BT-chip-1.9.syx" and data == open(syx, "rb").read()
+for bad in (mk("none.zip", [("a.txt", b"x")]), mk("two.zip", [("a.syx", b"1"), ("b.syx", b"2")]),
+            mk("dir.zip", [("../evil.syx", b"1")]), mk("sub.zip", [("x/a.syx", b"1")])):
+    try:
+        c.bt_from_zip(bad); raise SystemExit("bad zip accepted: " + bad)
+    except c.InstallError:
+        pass
+open(os.path.join(d, "junk.zip"), "wb").write(b"not a zip")
+try:
+    c.bt_from_zip(os.path.join(d, "junk.zip")); raise SystemExit("junk zip accepted")
+except c.InstallError:
+    pass
 print("installer core tests passed")

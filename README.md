@@ -14,7 +14,7 @@ an LFO, live recording, per-track clock division, a song arranger, 20 named proj
 | | |
 |---|---|
 | Hardware | OXI ONE **MK1** only (the MKII has different hardware) |
-| Version | OXIDE 1.9 (shown in the Config menu as `OXIDE1.9`) |
+| Version | OXIDE 2.0 (shown in the Config menu as `OXIDE2.0`) |
 | Size | about 75 KB of the unit's flash |
 | Language | C (GNU C11), no RTOS, no dynamic memory |
 | Tests | host-side unit tests for the engine, the saved-project format, undo and Euclid (see [Development](#development)) |
@@ -107,7 +107,7 @@ On a Mac, unzip it and right-click **OXIDE Installer** and choose Open the first
 if macOS still says it is damaged, run `xattr -dr com.apple.quarantine "OXIDE-Installer.app"` in Terminal. The macOS builds have not been tested on a real Mac yet.
 The AppImage runs on any 64-bit Linux distribution with glibc 2.35 or newer (Ubuntu 22.04+, Debian 12+, Fedora, Arch, ...);
 there is also a plain binary, `OXIDE-Installer-linux`, and older systems can run it from source (below).
-Without the window: `python3 installer/oxide_installer.py --cli` (installs the latest) or `--list`, `--check FILE`.
+Without the window: `python3 installer/oxide_installer.py --cli` (installs the latest) or `--list`, `--check FILE`; `--cli-bt` installs the latest Bluetooth chip updater and `--check-bt ZIP` checks one.
 Run it from source with Python 3.9+, Tk, and `pip install -r installer/requirements.txt` (on Linux, `amidi` from
 alsa-utils is used when present). Tests: `python3 installer/test_core.py FIRMWARE.syx FIRMWARE.bin`.
 
@@ -757,7 +757,7 @@ track** come first, then the global rows.
 | | BT IN/OUT | Bytes received from and sent to the Bluetooth chip (last three digits), to check the link |
 | | REC COUNT, COUNT CLICK, CLICK NOTE | Count-in before recording: OFF, 1, 2 or 4 bars; a MIDI metronome on channel 10 (OFF / MIDI 10); and its note (0-127, default 37, sounds when you change it). Saved with the project |
 | | PAD LEDS, BUTTON LED, SCREEN | Brightness (pads 10-100 %, buttons 0-7, screen 1-16), saved with the project |
-| | FIRMWARE | `OXIDE1.9` |
+| | FIRMWARE | `OXIDE2.0` |
 
 ---
 
@@ -775,7 +775,7 @@ track** come first, then the global rows.
 
 The OXI ONE MK1 has a separate Bluetooth chip (a Nordic nRF52832). The firmware it ships with does not talk to OXIDE, so OXIDE works with the open Bluetooth MIDI firmware of the OXI ONE SDK (`examples/ble_midi`, which makes the unit a standard **BLE-MIDI** device called **OXI ONE Custom** that macOS, iOS, Android and Windows apps can use). Installing it replaces the chip's own firmware: go back by installing OXI's official firmware again.
 
-1. Put the unit in bootloader mode and unzip `OXIDE-BT-chip-1.9.zip` from the release and install the `.syx` in it (OXIDE Installer, Choose file; or the `.bin` with `oxi_flash_raw.py`). It writes the Bluetooth chip and shows DONE; press **Shift** on the unit to return to bootloader mode.
+1. Put the unit in bootloader mode and, in the OXIDE Installer (1.1 or newer), press **Bluetooth chip...** and confirm: it downloads `OXIDE-BT-chip-2.0.zip` from the release and installs the updater inside (by hand: unzip it and use **Use a file...** on the `.syx`, or the `.bin` with `oxi_flash_raw.py`). It writes the Bluetooth chip and shows DONE; press **Shift** on the unit to return to bootloader mode.
 2. Install OXIDE as usual.
 3. In **Config**, turn **BLUETOOTH** to ON, and connect from your computer or phone (macOS: Audio MIDI Setup > Bluetooth Configuration; iOS and Android: a BLE-MIDI app).
 
