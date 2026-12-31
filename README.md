@@ -14,7 +14,7 @@ an LFO, live recording, per-track clock division, a song arranger, 20 named proj
 | | |
 |---|---|
 | Hardware | OXI ONE **MK1** only (the MKII has different hardware) |
-| Version | OXIDE 1.8 (shown in the Config menu as `OXIDE1.8`) |
+| Version | OXIDE 1.9 (shown in the Config menu as `OXIDE1.9`) |
 | Size | about 75 KB of the unit's flash |
 | Language | C (GNU C11), no RTOS, no dynamic memory |
 | Tests | host-side unit tests for the engine, the saved-project format, undo and Euclid (see [Development](#development)) |
@@ -73,7 +73,7 @@ are not photos of the unit.)*
 - **Song arranger:** up to 32 sections with per-section bars, track mutes, pattern page, **transpose**, and **jump** (loop or reorder), and a song can **play once**.
 - **Bank select and program change** per track, sent once whenever the transport starts (so the right sound is called up when you play a pattern or a song).
 - **Per-step ratchets** (2-4 hits, flat, louder or softer) and **parameter locks** (a control change value per step), **humanize** (timing and velocity),
-  **swing per track**, and CV outputs that can carry a track's **LFO or step locks** instead of its pitch.
+  **swing per track**, per-step **micro-timing** (±12 ticks of 1/384 note), and CV outputs that can carry a track's **LFO or step locks** instead of its pitch.
 - **32 modulation lanes** (4 per track): independent looping rows of up to 128 values, each with its own length and speed, sent as CC, pitch bend, aftertouch or program change, to a CV output, and into up to two internal parameters (velocity, gate, probability, transpose, arp, LFO, chord type); stored per pattern, drawn on the pads or recorded from an encoder.
 - **Perform page** (Shift + Mod): per-track performance mutes and solo, pattern launch queued to the next bar, held note repeat, half/double speed, reverse, transpose pads, a row of eight effect pads (Kill, Latch, Accent/Fade, Scatter, Snapshot, Swing, Tape stop, Pattern jump), a per-track play/stop cycle row, a per-track random-play row and four macro encoders (transpose, gate, density, humanize); nothing is written to the steps or saved.
 - **Harmonizer:** a track's notes snap to the chord another track played last (set per track in the Config menu).
@@ -223,6 +223,7 @@ Your official projects are not touched by either firmware switch (see the flash 
 | Hold a pad, tap another pad **in the same row** | Range fill: every step between the two gets that note (on the page you are viewing). If the note is already on both ends, the whole run is cleared. Existing steps keep their settings |
 | Hold a pad, turn **Enc 1 / 2 / 3 / 4** | That step's velocity / **ratchet** / gate length / probability or **trig condition** (Enc 2 scrolls the rows only when no step is held) |
 | Hold a pad, **Shift** + **Enc 1** | That step's **lock**: a control change value sent when the step plays (OFF, then 64, up and down in twos). Works on empty steps too |
+| Hold a pad, **Shift** + **Enc 2** | That step's **micro-timing** (TIME): start the step earlier or later than its grid line, -12 to +12 ticks |
 | **Enc 1 / 3 / 4** | New-note velocity / gate length / track direction (FWD, REV, PING, RAND) |
 | **Enc 2** (push = reset) | Scroll the pad rows one scale degree per click; hold **Mod** to jump an octave. The cell shows the note of the bottom pad |
 | **Shift + Up / Down** | Transpose the whole track +1 / -1 semitone |
@@ -398,6 +399,8 @@ the encoder) sends the selected track's settings straight away, without playing,
 
 **Humanize (per track).** **HUMAN TIME** delays each step by a random 0 to 8 ticks (at 100 %), **HUMAN VEL** adds a random +/-30 to the velocity (at 100 %).
 Notes are only ever late, never early. Both are OFF by default, and then nothing random is drawn at all.
+
+**Micro-timing.** Hold a step with notes and press **Shift**: **Enc 2** (TIME) moves the step off the grid, as on the Elektron boxes. The unit is one tick, **1/384 of a whole note** (24 ticks make a 16th step, so ±12 is up to half a step; at 120 BPM a tick is about 5 ms). The steps of the list are 1, 2, 3, 4, 6, 9 and 12 ticks, earlier (minus) or later (plus); OFF is on the grid. A negative value starts the step *before* its grid line: the sequencer decides each step half a step ahead to make that possible. The first step of a pass (the very first one after Play, or after a pattern change) is on the grid and cannot come early, but a step after a loop can. Micro-timing adds to swing and to humanize, and swing plus a late nudge cannot push a step past half a step. On a track running faster than 16ths the range is cut to half its step. It is saved with the project (in spare bits of the ratchet byte: an older OXIDE just plays the step on the grid) and works with ratchets, locks and conditions. Matrix tracks do not use it.
 
 **Track swing.** **TRK SWING** gives a track its own swing (50-75 %) instead of the global one on Shift + Enc 2. GLOBAL (the default) follows the global swing.
 
@@ -750,9 +753,11 @@ track** come first, then the global rows.
 | | MIDI CLOCK | OFF, INT, ALWAYS |
 | | MIDI START | ON, OFF |
 | | CV/GATE | Turn it to open the CV/Gate assignment page (see [Outputs](#outputs-midi-cv-gates-clock)) |
+| | BLUETOOTH | OFF or ON: the Bluetooth MIDI link (see [Bluetooth MIDI](#bluetooth-midi)). Saved with the project |
+| | BT IN/OUT | Bytes received from and sent to the Bluetooth chip (last three digits), to check the link |
 | | REC COUNT, COUNT CLICK, CLICK NOTE | Count-in before recording: OFF, 1, 2 or 4 bars; a MIDI metronome on channel 10 (OFF / MIDI 10); and its note (0-127, default 37, sounds when you change it). Saved with the project |
 | | PAD LEDS, BUTTON LED, SCREEN | Brightness (pads 10-100 %, buttons 0-7, screen 1-16), saved with the project |
-| | FIRMWARE | `OXIDE1.8` |
+| | FIRMWARE | `OXIDE1.9` |
 
 ---
 
@@ -765,6 +770,16 @@ track** come first, then the global rows.
 | **Gate n** | High while a note is held (5 V, or 10 V if you switch it in Config). The CV settles about 0.4 ms before the gate rises |
 | **Clock OUT** | 4 pulses per quarter note by default (1, 2, 4, 8 or 24, see [Clock and sync](#clock-and-sync)); the ring is high while running |
 | **MIDI clock / start / stop** | On USB and TRS, as set by MIDI CLOCK and MIDI START |
+
+### Bluetooth MIDI
+
+The OXI ONE MK1 has a separate Bluetooth chip (a Nordic nRF52832). The firmware it ships with does not talk to OXIDE, so OXIDE works with the open Bluetooth MIDI firmware of the OXI ONE SDK (`examples/ble_midi`, which makes the unit a standard **BLE-MIDI** device called **OXI ONE Custom** that macOS, iOS, Android and Windows apps can use). Installing it replaces the chip's own firmware: go back by installing OXI's official firmware again.
+
+1. Put the unit in bootloader mode and install `OXIDE-BT-chip-1.9.bin` (with the installer or `oxi_flash_raw.py`). It writes the Bluetooth chip and shows DONE; press **Shift** on the unit to return to bootloader mode.
+2. Install OXIDE as usual.
+3. In **Config**, turn **BLUETOOTH** to ON, and connect from your computer or phone (macOS: Audio MIDI Setup > Bluetooth Configuration; iOS and Android: a BLE-MIDI app).
+
+Everything OXIDE sends to USB and the TRS jack (notes, control changes, clock and start/stop) also goes out over Bluetooth, and notes and clock from Bluetooth are handled like those from USB (keyboard recording, MIDI clock sync). The Bluetooth chip image is built from the OXI ONE SDK's `examples/ble_midi` (MIT) with Nordic's nRF5 SDK 16.0.0; its configuration files keep Nordic's licence, which allows use with Nordic chips only. Limits, from the SDK's firmware: the unit waits to be connected to (it does not connect to other Bluetooth devices), there is no pairing, and the chip is held in reset (off) while BLUETOOTH is OFF.
 
 ### CV/Gate assignment
 
@@ -881,6 +896,7 @@ gcc $S test/test_undo.c  src/undo.c src/seq.c  -o test/test_undo  && test/test_u
 gcc $S test/test_perform.c src/seq.c           -o test/test_perform && test/test_perform  # the Perform layer
 gcc $S test/test_cond.c  src/seq.c             -o test/test_cond   && test/test_cond      # trig conditions
 gcc $S test/test_outs.c  src/seq.c             -o test/test_outs   && test/test_outs      # CV / gate assignment data
+gcc $S test/test_nudge.c src/seq.c             -o test/test_nudge  && test/test_nudge     # micro-timing
 gcc $S test/test_euclid.c src/euclid.c         -o test/test_euclid && test/test_euclid
 gcc $S test/test_persist.c test/stub_storage.c src/persist.c src/seq.c -o test/test_persist && test/test_persist
 ```

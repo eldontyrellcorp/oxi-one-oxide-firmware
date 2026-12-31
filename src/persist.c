@@ -278,7 +278,7 @@ static void normalise(blob_t *b)
     for (int t = 0; t < SEQ_TRACKS; t++) {
         for (int i = 0; i < SEQ_MAX_STEPS; i++) {
             uint8_t *x = b->m.step_x[t][i];
-            x[0] &= 0x0F;
+            x[0] = seq_rat_clean(x[0]);
             x[1] = x[1] > 127 ? SEQ_LOCK_NONE : x[1];
         }
         uint8_t *k = b->m.trk_x[t];
@@ -1202,7 +1202,7 @@ static void pat_from_blob(seq_pattern_t *p, const blob_t *b, int t)
         st->vel = d->steps[i].vel;
         st->gate = d->steps[i].gate;
         st->prob = d->steps[i].prob;
-        st->rat = b->m.step_x[t][i][0] & 0x0F;
+        st->rat = seq_rat_clean(b->m.step_x[t][i][0]);
         st->lock = b->m.step_x[t][i][1] > 127 ? SEQ_LOCK_NONE : b->m.step_x[t][i][1];
     }
     p->length = d->length;

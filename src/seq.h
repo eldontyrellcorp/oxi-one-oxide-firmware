@@ -224,6 +224,18 @@ void seq_cond_name(uint8_t prob, char out[9]);  /* "50%", "3:4", "!PRE" ... */
 #define SEQ_RAT_HITS(st)    (1 + ((st)->rat & 3))
 #define SEQ_RAT_RAMP(st)    (((st)->rat >> 2) & 3)         /* 0 flat, 1 louder, 2 softer */
 #define SEQ_RAT_MAKE(hits, ramp)  ((uint8_t)((((hits) - 1) & 3) | (((ramp) & 3) << 2)))
+/*
+ * Micro-timing, as on the Elektron boxes: a step can start earlier or later than its grid line, in ticks of 1/384 of a whole
+ * note (24 to a 16th step). It lives in the top four bits of `rat` as a code: 0 = on the grid, 1-7 = later by 1, 2, 3, 4, 6, 9,
+ * 12 ticks, 8-14 = earlier by the same. A step can start up to 12 ticks early; swing and a late nudge together cannot push it
+ * more than 12 ticks past its grid line (half a step).
+ */
+#define SEQ_NUDGE_MAX       12
+uint8_t seq_rat_clean(uint8_t r);                           /* a stored ratchet byte, with a timing code that does not exist dropped */
+int seq_nudge_get(const seq_step_t *st);                    /* -12..12 ticks */
+void seq_nudge_set(seq_step_t *st, int ticks);              /* snaps to the nearest value of the list */
+int seq_nudge_step(int ticks, int delta);                   /* the value `delta` clicks along the list */
+void seq_nudge_name(int ticks, char out[9]);                /* "OFF", "+4", "-12" */
 
 /* What copy, paste and undo move around. */
 #define SEQ_PAGE_STEPS 16
@@ -322,7 +334,9 @@ typedef struct {
     int16_t mlive[SEQ_MODL];        /* a value set by hand (a macro knob), -1 = none; it holds until the lane moves on to the next step */
     int16_t mlive_step[SEQ_MODL];
     uint16_t mv[SEQ_MODL];          /* the lane's value now, 0-1000 */
-    int8_t pos;                 /* step played last, -1 before the first */
+    int8_t pos;                 /* the step decided last (up to half a step before it sounds), -1 before the first */
+    int8_t ppos;                /* the step that sounded last, for the display; -1 before the first */
+    uint32_t trig_e;            /* the tick the pending step starts on */
     bool back;                  /* ping-pong is going backwards */
     bool pending;               /* the step at pos still has to be triggered (swing) */
     uint8_t rp_note[SEQ_POLY], rp_n, rp_vel;    /* the notes of the last step that played: what a Perform repeat plays again */

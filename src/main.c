@@ -20,6 +20,7 @@
 #include "leds.h"
 #include "midi.h"
 #include "persist.h"
+#include "ble.h"
 #include "scales.h"
 #include "undo.h"
 #include "storage.h"
@@ -126,6 +127,8 @@ static bool rec_armed;
 static const uint8_t countin_bars[4] = {0, 1, 2, 4};
 static uint8_t countin_set;                     /* 0 OFF, 1 = 1 bar, 2 = 2 bars, 3 = 4 bars */
 static bool click_on;
+#define BLE_BAUD 115200u                        /* the serial speed of the open Bluetooth firmware (examples/ble_midi in the SDK) */
+static bool ble_on;
 static uint8_t click_note = 37;                 /* the metronome note on channel 10 (saved in the spare bits of the gate-level byte); the bar's first beat is louder */
 static uint32_t click_audition_off_ms;          /* when the note played by changing CLICK NOTE ends (0 = none) */
 static uint32_t countin_left, countin_len;      /* ticks of the count-in still to run, and its whole length */
@@ -140,24 +143,29 @@ static int arr_sel;         /* 0 = song on/off, 1..len = a section, len+1 = "add
 
 /* ------------------------------------------------------------ MIDI and CV */
 
+/* Every message goes out on the TRS jack, over USB and over Bluetooth (when it is on). */
+static void midi_out(const uint8_t *msg, size_t n)
+{
+    midi_write(MIDI_TRS_OUT, msg, n);
+    midi_write(MIDI_USB, msg, n);
+    ble_write(msg, n);
+}
+
 static void midi_send3(uint8_t status, uint8_t a, uint8_t b)
 {
     const uint8_t msg[3] = {status, a, b};
-    midi_write(MIDI_TRS_OUT, msg, 3);
-    midi_write(MIDI_USB, msg, 3);
+    midi_out(msg, 3);
 }
 
 static void midi_send2(uint8_t status, uint8_t a)
 {
     const uint8_t msg[2] = {status, a};
-    midi_write(MIDI_TRS_OUT, msg, 2);
-    midi_write(MIDI_USB, msg, 2);
+    midi_out(msg, 2);
 }
 
 static void midi_send1(uint8_t status)
 {
-    midi_write(MIDI_TRS_OUT, &status, 1);
-    midi_write(MIDI_USB, &status, 1);
+    midi_out(&status, 1);
 }
 
 /*
@@ -739,38 +747,78 @@ static void set_clock_source(clock_src_t s)
     jack_seen = clock_in_count();
 }
 
+/* A complete message from USB, the TRS jack or Bluetooth. */
+static void midi_in_msg(const uint8_t *data, size_t len)
+{
+    if (len == 3 && (data[0] & 0xF0) >= 0x80 && (data[0] & 0xF0) <= 0x90) {
+        rec_midi(data);                         /* a key on a MIDI keyboard: recorded if Rec is armed */
+        return;
+    }
+    if (src != CLK_MIDI || len != 1) {
+        return;
+    }
+    switch (data[0]) {
+    case 0xF8:
+        if (running) {
+            ext_pulse(SEQ_PPQN / 24);
+        }
+        break;
+    case 0xFA:
+        running = false;
+        transport_start(true);
+        break;
+    case 0xFB:
+        transport_start(false);
+        break;
+    case 0xFC:
+        running = true;
+        transport_stop();
+        break;
+    default:
+        break;
+    }
+}
+
+/* The bytes that come in over Bluetooth, put together into messages (running status, real-time bytes, SysEx skipped). */
+static void ble_in_service(void)
+{
+    static uint8_t msg[3], have, need, status;
+    static bool sysex;
+    uint8_t b;
+    while (ble_read_byte(&b)) {
+        if (b >= 0xF8) {                        /* real-time: complete at once, even inside another message */
+            midi_in_msg(&b, 1);
+        } else if (b == 0xF0) {
+            sysex = true;
+            status = 0;
+        } else if (b == 0xF7) {
+            sysex = false;
+        } else if (b & 0x80) {
+            sysex = false;
+            status = b;
+            msg[0] = b;
+            have = 1;
+            need = (b & 0xF0) == 0xC0 || (b & 0xF0) == 0xD0 ? 2 : (b & 0xF0) == 0xF0 ? 0 : 3;
+            if (b >= 0xF0) {
+                status = 0;
+            }
+        } else if (!sysex && status && need) {
+            msg[have++] = b;
+            if (have == need) {
+                midi_in_msg(msg, need);
+                have = 1;                       /* running status: the next data bytes reuse the status */
+            }
+        }
+    }
+}
+
 static void midi_in_service(void)
 {
     midi_msg_t m;
     while (midi_read(&m)) {
-        if (m.len == 3 && (m.data[0] & 0xF0) >= 0x80 && (m.data[0] & 0xF0) <= 0x90) {
-            rec_midi(m.data);                   /* a key on a MIDI keyboard: recorded if Rec is armed */
-            continue;
-        }
-        if (src != CLK_MIDI || m.len != 1) {
-            continue;
-        }
-        switch (m.data[0]) {
-        case 0xF8:
-            if (running) {
-                ext_pulse(SEQ_PPQN / 24);
-            }
-            break;
-        case 0xFA:
-            running = false;
-            transport_start(true);
-            break;
-        case 0xFB:
-            transport_start(false);
-            break;
-        case 0xFC:
-            running = true;
-            transport_stop();
-            break;
-        default:
-            break;
-        }
+        midi_in_msg(m.data, m.len);
     }
+    ble_in_service();
 }
 
 static void jack_service(void)
@@ -974,6 +1022,8 @@ static void apply_settings(const persist_settings_t *set)
     countin_set = (uint8_t)((set->button_led >> 3) & 3);
     click_note = set->gate_10v & 0x80 ? (uint8_t)(set->gate_10v & 0x7F) : 37;     /* older projects keep 0 or 1 here: the default note */
     click_on = (set->button_led >> 5) & 1;
+    ble_on = (set->button_led >> 6) & 1;             /* the Bluetooth chip's firmware must be the open one for this to do anything */
+    ble_set(ble_on ? BLE_BAUD : 0);
     screen_level = (uint8_t)clampi(set->screen_level, 1, 16);
     if (set->clock_src < CLK_COUNT && set->clock_src != src) {
         set_clock_source((clock_src_t)set->clock_src);
@@ -1058,7 +1108,7 @@ static void project_save_now(void)
 {
     persist_settings_t set = {(uint16_t)bpm, seq.swing, (uint8_t)scale_i, (uint8_t)root,
                               (uint8_t)(base_deg / scales[scale_i].count),
-                              (uint8_t)src, (uint8_t)(0x80 | click_note), pad_led_pct, (uint8_t)(btn_led | (countin_set << 3) | (click_on ? 32 : 0)), screen_level, {0}};
+                              (uint8_t)src, (uint8_t)(0x80 | click_note), pad_led_pct, (uint8_t)(btn_led | (countin_set << 3) | (click_on ? 32 : 0) | (ble_on ? 64 : 0)), screen_level, {0}};
     for (int t = 0; t < SEQ_TRACKS; t++) {
         set.channel[t] = (uint8_t)(chan[t] | (tcol[t] << 4));
     }
@@ -1136,7 +1186,7 @@ static void proj_type(char c)
 
 /* Sections follow the official firmware's Config menu: MIDI, ANALOG, SYSTEM. */
 enum { MENU_CHAN0 = 0, MENU_GATEV = SEQ_TRACKS, MENU_CLOCK, MENU_CLKOUT, MENU_MCLK, MENU_MSS,
-       MENU_COUNTIN, MENU_CLICK, MENU_CLICKNOTE, MENU_ASSIGN, MENU_PADLED, MENU_BTNLED, MENU_SCREEN, MENU_VERSION, MENU_COUNT,
+       MENU_COUNTIN, MENU_CLICK, MENU_CLICKNOTE, MENU_ASSIGN, MENU_BLE, MENU_BLEIO, MENU_PADLED, MENU_BTNLED, MENU_SCREEN, MENU_VERSION, MENU_COUNT,
        /* the selected track's own settings, listed first */
        MENU_MODE = MENU_COUNT, MENU_CTYPE, MENU_CVOICE, MENU_CSPREAD, MENU_CSTRUM, MENU_LFOCC, MENU_ARPLEN, MENU_ARPGATE,
        MENU_DIV, MENU_HUMT, MENU_HUMV, MENU_TSWING, MENU_CVMODE, MENU_LOCKCC,
@@ -1425,6 +1475,14 @@ static void menu_text(int i, char *name, char *value, char *section)
         snprintf(name, 12, "CV/GATE");
         snprintf(value, 9, "OPEN");
         break;
+    case MENU_BLE:
+        snprintf(name, 12, "BLUETOOTH");
+        snprintf(value, 9, "%s", ble_on ? "ON" : "OFF");
+        break;
+    case MENU_BLEIO:
+        snprintf(name, 12, "BT IN/OUT");
+        snprintf(value, 9, "%lu/%lu", (unsigned long)ble_rx_count() % 1000, (unsigned long)ble_tx_count() % 1000);
+        break;
     case MENU_CLICKNOTE: {
         char nn[8];
         note_str(nn, click_note);
@@ -1446,7 +1504,7 @@ static void menu_text(int i, char *name, char *value, char *section)
         break;
     default:
         snprintf(name, 12, "FIRMWARE");
-        snprintf(value, 9, "OXIDE1.8");
+        snprintf(value, 9, "OXIDE1.9");
         break;
     }
     snprintf(section, 12, "%s", sec);
@@ -1597,6 +1655,12 @@ static void menu_change(int i, int d)
         break;
     case MENU_CLICK:
         click_on = d > 0;
+        break;
+    case MENU_BLE:
+        ble_on = d > 0;
+        ble_set(ble_on ? BLE_BAUD : 0);
+        break;
+    case MENU_BLEIO:
         break;
     case MENU_ASSIGN:                           /* turn it: the CV / gate assignment page */
         menu_open = false;
@@ -1837,7 +1901,7 @@ static int rec_target_step(void)
 {
     const seq_track_t *tk = &seq.track[cur];
     int len = tk->pat.length;
-    int pos = tk->pos < 0 ? 0 : tk->pos >= len ? len - 1 : tk->pos;
+    int pos = tk->ppos < 0 ? 0 : tk->ppos >= len ? len - 1 : tk->ppos;
     int period = seq_div_period(tk->div);
     if ((int)(now_ticks() % (uint32_t)period) * 2 >= period) {
         if (tk->pat.dir == SEQ_FWD) {
@@ -3870,7 +3934,13 @@ static void on_encoders(void)
     }
     if ((d = enc_read(1)) != 0) {
         poke(1);
-        if (shift) {
+        if (lk) {                               /* Shift + a held step: its micro-timing */
+            if (!held.edited) {
+                snapshot();
+            }
+            seq_nudge_set(lk, seq_nudge_step(seq_nudge_get(lk), d));
+            held.edited = true;
+        } else if (shift) {
             seq.swing = (uint8_t)clampi(seq.swing + d, 50, 75);
         } else if (euclid_mode) {
             eu[cur].steps = (uint8_t)clampi(eu[cur].steps + d, 1, EUCLID_MAX_STEPS);
@@ -3884,7 +3954,7 @@ static void on_encoders(void)
             int hits = SEQ_RAT_HITS(st), ramp = SEQ_RAT_RAMP(st);
             int idx = hits < 2 ? 0 : 1 + ramp * 3 + (hits - 2);
             idx = clampi(idx + d, 0, 9);
-            st->rat = idx == 0 ? 0 : SEQ_RAT_MAKE(2 + (idx - 1) % 3, (idx - 1) / 3);
+            st->rat = (uint8_t)((st->rat & 0xF0) | (idx == 0 ? 0 : SEQ_RAT_MAKE(2 + (idx - 1) % 3, (idx - 1) / 3)));      /* the timing nudge in the top bits stays */
             held.edited = true;
         } else {
             /* one row per click; hold Mod to jump a whole octave */
@@ -3949,14 +4019,14 @@ static void fill_cells(ui_model_t *m, bool shift)
     const seq_step_t *lk = (held.valid && step < p->length && shift && !euclid_mode) ? &p->steps[step] : NULL;
 
     if (lk) {                                   /* Shift + a held step: its lock, then the usual Shift cells */
-        static const char *const lock_l[4] = {"LOCK", "SWING", "SCALE", "ROOT"};
+        static const char *const lock_l[4] = {"LOCK", "TIME", "SCALE", "ROOT"};
         memcpy(m->label, lock_l, sizeof(lock_l));
         if (lk->lock > 127) {
             snprintf(m->value[0], 9, "OFF");
         } else {
             snprintf(m->value[0], 9, "%d", lk->lock);
         }
-        snprintf(m->value[1], 9, "%d%%", seq.swing);
+        seq_nudge_name(seq_nudge_get(lk), m->value[1]);
         snprintf(m->value[2], 9, "%s", scales[scale_i].abbr);
         snprintf(m->value[3], 9, "%s", note_names[root]);
     } else if (clk_down) {
@@ -4052,7 +4122,7 @@ static void build_model(ui_model_t *m, uint32_t now)
     m->bpm = bpm;
     m->clock = clock_names[src];
     m->mode = mode_names[seq.track[cur].mode];
-    m->pos = running ? seq.track[cur].pos : -1;
+    m->pos = running ? seq.track[cur].ppos : -1;
     m->page = page;
     m->held_step = step_held ? step : -1;
     fill_cells(m, shift);
@@ -4373,7 +4443,7 @@ static void draw_leds(void)
     const seq_pattern_t *p = view_pat(false);
     const seq_track_t *tr = &seq.track[cur];
     const scale_t *sc = &scales[scale_i];
-    int playpos = tr->pos;
+    int playpos = tr->ppos;
 
     for (int x = 0; x < LEDS_COLUMNS; x++) {
         int step = page * 16 + x;

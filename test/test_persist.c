@@ -811,6 +811,23 @@ int main(void)
         assert(persist_delete(18) == PERSIST_OK);
     }
 
+    /* Micro-timing rides in the top bits of the ratchet byte: it survives a save and a load, and needs no new format */
+    {
+        seq_t oa, ob;
+        seq_init(&oa, (seq_io_t){on, off, 0, 0});
+        seq_init(&ob, (seq_io_t){on, off, 0, 0});
+        seq_step_toggle(&oa.track[2].pat, 5, 64);
+        oa.track[2].pat.steps[5].rat = SEQ_RAT_MAKE(3, 1);
+        seq_nudge_set(&oa.track[2].pat.steps[5], -6);
+        seq_step_toggle(&oa.track[2].pat, 9, 67);
+        seq_nudge_set(&oa.track[2].pat.steps[9], 9);
+        assert(persist_save(17, "NUDGE", &oa, &set) == PERSIST_OK);
+        assert(persist_load(17, &ob, &got, name) == PERSIST_OK);
+        assert(seq_nudge_get(&ob.track[2].pat.steps[5]) == -6 && SEQ_RAT_HITS(&ob.track[2].pat.steps[5]) == 3 && SEQ_RAT_RAMP(&ob.track[2].pat.steps[5]) == 1);
+        assert(seq_nudge_get(&ob.track[2].pat.steps[9]) == 9 && seq_nudge_get(&ob.track[2].pat.steps[0]) == 0);
+        assert(persist_delete(17) == PERSIST_OK);
+    }
+
     /* The CV / gate assignment survives a save and a load; a project on the factory routing keeps its older format */
     {
         seq_t oa, ob;

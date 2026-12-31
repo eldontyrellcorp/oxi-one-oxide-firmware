@@ -8,7 +8,7 @@ project(oxide C CXX ASM)
 
 add_subdirectory(${OXI_ONE_SDK_DIR} oxi_one_sdk)
 
-oxi_one_add_firmware(oxide src/main.c src/seq.c src/persist.c src/undo.c src/euclid.c src/gfx.c src/ui.c USB_NAME "OXIDE")
+oxi_one_add_firmware(oxide src/main.c src/seq.c src/persist.c src/undo.c src/euclid.c src/gfx.c src/ui.c src/ble.c USB_NAME "OXIDE")
 target_include_directories(oxide PRIVATE src)
 target_compile_options(oxide PRIVATE -Wall -Wextra)
 if(OXIDE_DEBUG)

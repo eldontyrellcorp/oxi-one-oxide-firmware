@@ -139,6 +139,7 @@ void seq_reset(seq_t *s)
             s->track[t].mlive[l] = -1;
         }
         s->track[t].pos = -1;
+        s->track[t].ppos = -1;
         s->track[t].back = false;
         s->track[t].pending = false;
     }
@@ -888,7 +889,7 @@ bool seq_pattern_unpack(seq_t *s, const uint8_t *in, unsigned len)
             st->vel = in[n] < 1 ? 1 : in[n] > 127 ? 127 : in[n]; n++;
             st->gate = in[n] < 1 ? 1 : in[n] > SEQ_GATE_MAX ? SEQ_GATE_MAX : in[n]; n++;
             st->prob = in[n] > SEQ_COND_MAX ? 100 : in[n]; n++;
-            st->rat = in[n++] & 0x0F;
+            st->rat = seq_rat_clean(in[n++]);
             st->lock = in[n] > 127 ? SEQ_LOCK_NONE : in[n]; n++;
         }
         if (flags & 2) {
@@ -2442,6 +2443,59 @@ int seq_cv_mod(const seq_t *s, int t)
     return 0;
 }
 
+static const uint8_t nudge_ticks[7] = {1, 2, 3, 4, 6, 9, 12};
+
+/* A stored ratchet byte with an unknown timing code (15) dropped. */
+uint8_t seq_rat_clean(uint8_t r)
+{
+    return (r >> 4) > 14 ? (uint8_t)(r & 0x0F) : r;
+}
+
+int seq_nudge_get(const seq_step_t *st)
+{
+    int c = st->rat >> 4;
+    return c == 0 || c > 14 ? 0 : c <= 7 ? nudge_ticks[c - 1] : -nudge_ticks[c - 8];
+}
+
+int seq_nudge_step(int ticks, int delta)
+{
+    int list[15];                                               /* -12 .. +12: 15 values, the middle is 0 */
+    for (int i = 0; i < 7; i++) {
+        list[i] = -nudge_ticks[6 - i];
+        list[8 + i] = nudge_ticks[i];
+    }
+    list[7] = 0;
+    int best = 7, bd = 1000;
+    for (int i = 0; i < 15; i++) {
+        int d = list[i] > ticks ? list[i] - ticks : ticks - list[i];
+        if (d < bd) {
+            bd = d;
+            best = i;
+        }
+    }
+    best += delta;
+    return list[best < 0 ? 0 : best > 14 ? 14 : best];
+}
+
+void seq_nudge_set(seq_step_t *st, int ticks)
+{
+    int v = seq_nudge_step(ticks, 0), c = 0;
+    for (int i = 0; i < 7 && v; i++) {
+        if (v == nudge_ticks[i]) c = 1 + i;
+        if (v == -nudge_ticks[i]) c = 8 + i;
+    }
+    st->rat = (uint8_t)((st->rat & 0x0F) | (c << 4));
+}
+
+void seq_nudge_name(int ticks, char out[9])
+{
+    if (ticks == 0) {
+        memcpy(out, "OFF", 4);
+    } else {
+        snprintf(out, 9, "%+d", ticks);
+    }
+}
+
 /* "OFF" for a plain step, else "3X", "4X+" (louder) or "2X-" (softer). */
 const char *seq_ratchet_name(const seq_step_t *st, char out[8])
 {
@@ -2510,13 +2564,29 @@ void seq_tick(seq_t *s)
         }
         /* Each track counts its own steps: a step is `period` ticks, every odd one swung. */
         int period = tperiod(s, tr);
-        int ph = (int)(e % (uint32_t)period);
+        /*
+         * Each step is decided `lead` ticks (up to half a step) before its grid line, so that micro-timing can start it early,
+         * and then starts on its grid line plus its swing and nudge. A pass or a pattern that starts is decided on the spot.
+         */
+        int lead = period / 2 > SEQ_NUDGE_MAX ? SEQ_NUDGE_MAX : period / 2;
+        uint32_t ea = e + (uint32_t)lead;
+        int ph = (int)(ea % (uint32_t)period);
+        bool fresh = (tr->restart || tr->pos < 0) && e % (uint32_t)period == 0;
+        bool decide = ph == 0 || fresh;
+        if (fresh) {
+            ea = e;                                     /* this step is on its grid line already */
+            tr->pending = false;                        /* what was decided before belonged to the old pass */
+        } else if (ph == 0 && tr->pending) {
+            tr->pending = false;                        /* a step nudged late is started before the next is decided */
+            tr->ppos = tr->pos;
+            trigger(s, t);
+        }
         int sw = tr->swing >= 50 && tr->swing <= 75 ? tr->swing : s->swing;     /* the track's own swing, or the global one */
         if (s->perf.fx2 & SEQ_PF2_SWING) {                                      /* the swing pad: +12 points, up to 75 */
             sw = sw + 12 > 75 ? 75 : sw + 12;
         }
-        int offset = ((e / (uint32_t)period) & 1) ? (sw - 50) * period / 50 : 0;
-        if (ph == 0) {
+        int offset = (((fresh ? e : ea) / (uint32_t)period) & 1) ? (sw - 50) * period / 50 : 0;
+        if (decide) {
             if (tr->restart || tr->pos < 0) {           /* a pass starts over with the transport and with a new pattern */
                 tr->cycle = 0;
                 tr->cstep = 0;
@@ -2534,10 +2604,15 @@ void seq_tick(seq_t *s)
             }
             tr->pos = (int8_t)next_pos(s, tr);
             tr->pending = true;
+            int nudge = seq_nudge_get(&tr->pat.steps[tr->pos]);
+            nudge = nudge < -lead ? -lead : nudge;
+            nudge = fresh && nudge < 0 ? 0 : nudge;     /* nothing came before the first step */
+            tr->trig_e = e + (uint32_t)(fresh ? 0 : lead) + (uint32_t)(offset + nudge);
         }
         tr->rp_fresh = false;
-        if (tr->pending && ph >= offset) {
+        if (tr->pending && (int32_t)(e - tr->trig_e) >= 0) {
             tr->pending = false;
+            tr->ppos = tr->pos;
             trigger(s, t);
         }
         perf_repeat(s, t, e);
