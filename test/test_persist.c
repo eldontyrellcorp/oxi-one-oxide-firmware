@@ -811,6 +811,27 @@ int main(void)
         assert(persist_delete(18) == PERSIST_OK);
     }
 
+    /* The CV / gate assignment survives a save and a load; a project on the factory routing keeps its older format */
+    {
+        seq_t oa, ob;
+        seq_init(&oa, (seq_io_t){on, off, 0, 0});
+        seq_init(&ob, (seq_io_t){on, off, 0, 0});
+        assert(persist_save(17, "FACTORY", &oa, &set) == PERSIST_OK);
+        assert(persist_load(17, &ob, &got, name) == PERSIST_OK && seq_out_is_default(&ob.cvo[4], false, 4) && seq_out_is_default(&ob.gto[7], true, 7));
+        assert(persist_delete(17) == PERSIST_OK);
+        seq_out_default(&oa.cvo[3], false, SEQ_CVM_ENV, 5); oa.cvo[3].a = 42; oa.cvo[3].b = 77;
+        seq_out_default(&oa.cvo[6], false, SEQ_CVM_PITCH, 1); oa.cvo[6].a = 2; oa.cvo[6].b = 31; oa.cvo[6].c = 1;
+        seq_out_default(&oa.gto[2], true, SEQ_GTM_ACCENT, 7); oa.gto[2].a = 90; oa.gto[2].c = 3;
+        seq_out_default(&oa.gto[5], true, SEQ_GTM_CLOCK, 0); oa.gto[5].a = 4;
+        assert(persist_save(17, "ROUTED", &oa, &set) == PERSIST_OK);
+        assert(persist_load(17, &ob, &got, name) == PERSIST_OK);
+        assert(ob.cvo[3].src == 5 && ob.cvo[3].mode == SEQ_CVM_ENV && ob.cvo[3].a == 42 && ob.cvo[3].b == 77);
+        assert(ob.cvo[6].src == 1 && ob.cvo[6].a == 2 && ob.cvo[6].b == 31 && ob.cvo[6].c == 1);
+        assert(ob.gto[2].src == 7 && ob.gto[2].mode == SEQ_GTM_ACCENT && ob.gto[2].a == 90 && ob.gto[2].c == 3);
+        assert(ob.gto[5].mode == SEQ_GTM_CLOCK && ob.gto[5].a == 4 && seq_out_is_default(&ob.cvo[0], false, 0));
+        assert(persist_delete(17) == PERSIST_OK);
+    }
+
     /* Everything stayed inside the project area: 160 KB at 0x4C0000 and the same again for spill sectors, nowhere else
      * (the official firmware's data is below 0x240000 and in a few sectors near the end of the 8 MB). */
     assert(stub_lowest_touched >= 0x4C0000u && stub_highest_touched <= 0x4C0000u + 80 * 4096 + PROJECT_EXT_SIZE);

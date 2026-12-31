@@ -162,6 +162,36 @@ typedef struct {
     uint8_t start_stop;         /* send MIDI start/stop/continue (when the clock is sent) */
 } seq_opts_t;
 
+/*
+ * CV / gate assignment, as on the original firmware: each of the 8 CV and 8 gate outputs has a source track and a mode.
+ *   CV  PITCH  a = voice (0 = the lowest note, 1-4 = that note counted from the lowest), b = offset 0-48 (24 = none, in semitones),
+ *              c = format: V/OCT or 1.2 V/OCT
+ *   CV  VEL    the step's velocity, 0 to +5 V, held until the next note
+ *   CV  ENV    an attack / decay envelope on every note: a = attack, b = decay (0-99, about 1 ms to 2 s), 0 to +5 V
+ *   CV  MOD    a = source: LFO, LOCK (last step lock), LANE 1-4 of the source track; 0 to +5 V
+ *   GATE GATE  a = kind: GATE (high while a note is held), V-TRIG (a short positive pulse), S-TRIG (idle high, a short low pulse),
+ *              b = pulse length 1-100 ms, c = lane filter in a Multitrack (0 = every lane, 1-8 = only that lane)
+ *   GATE CLOCK a = pulses per quarter note: 1, 2, 4, 8 or 24
+ *   GATE ACCENT a = velocity threshold 1-127: a gate only for notes at or above it, c = lane filter
+ *   GATE THRESH a = source as for CV MOD, b = threshold 0-100 %: high while the source is above it
+ */
+typedef struct {
+    uint8_t src;                /* source track 0-7 */
+    uint8_t mode, a, b, c;
+} seq_out_t;
+enum { SEQ_CVM_PITCH, SEQ_CVM_VEL, SEQ_CVM_ENV, SEQ_CVM_MOD, SEQ_CVM_COUNT };
+enum { SEQ_GTM_GATE, SEQ_GTM_CLOCK, SEQ_GTM_ACCENT, SEQ_GTM_THRESH, SEQ_GTM_COUNT };
+enum { SEQ_GK_GATE, SEQ_GK_VTRIG, SEQ_GK_STRIG, SEQ_GK_COUNT };
+#define SEQ_MODSRC_COUNT    6                   /* LFO, LOCK, LANE 1-4 */
+void seq_out_default(seq_out_t *o, bool gate, int mode, int src);   /* the defaults of a mode */
+void seq_out_normalise(seq_out_t *o, bool gate);                    /* clamps everything into range */
+bool seq_out_is_default(const seq_out_t *o, bool gate, int index);  /* the factory routing: output n follows track n, pitch / gate */
+int seq_pitch_mv(int format, int note);                             /* the voltage of a note: 0 V = C2 (note 36) */
+int seq_env_ms(int a);                                              /* attack or decay time of a value 0-99 */
+const char *seq_cv_mode_label(int mode);
+const char *seq_gate_mode_label(int mode);
+const char *seq_modsrc_label(int src);
+
 typedef struct {
     uint8_t note[SEQ_POLY];     /* MIDI notes, SEQ_NOTE_NONE = free slot */
     uint8_t vel;                /* 1-127 */
@@ -381,8 +411,11 @@ typedef struct {
     uint8_t song_left;          /* bars of it still to come */
     bool song_end;              /* a song set to play once has reached its end: the caller stops the transport */
     seq_opts_t opts;
+    seq_out_t cvo[SEQ_TRACKS], gto[SEQ_TRACKS];     /* what each CV and gate output carries (the CV/Gate assignment page) */
     seq_perf_t perf;
 } seq_t;
+
+int seq_modsrc_value(const seq_t *s, int t, int src);               /* 0-1000: the LFO, the last lock or a lane of track t */
 
 void seq_perf_reset(seq_t *s);                      /* neutral: nothing muted, no fx, macros centred, nothing queued */
 bool seq_perf_muted(const seq_t *s, int t);         /* silent because of the performance mutes or solo */

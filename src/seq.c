@@ -57,6 +57,10 @@ void seq_init(seq_t *s, seq_io_t io)
     memset(s, 0, sizeof(*s));
     s->io = io;
     s->swing = 50;
+    for (int o = 0; o < SEQ_TRACKS; o++) {
+        seq_out_default(&s->cvo[o], false, SEQ_CVM_PITCH, o);
+        seq_out_default(&s->gto[o], true, SEQ_GTM_GATE, o);
+    }
     s->rng = 0x2545F491u;
     s->scale_mask = 0xAB5;         /* C major until told otherwise */
     s->scale_root = 0;
@@ -2300,6 +2304,124 @@ static void trigger(seq_t *s, int t)
         return;
     }
     play_notes(s, t, notes, count, hum_vel(s, tr, vel), gate, strum, hum_delay(s, tr));
+}
+
+
+/* ---------------------------------------------------------------- CV / gate assignment */
+
+void seq_out_default(seq_out_t *o, bool gate, int mode, int src)
+{
+    o->src = (uint8_t)(src < 0 || src >= SEQ_TRACKS ? 0 : src);
+    o->a = o->b = o->c = 0;
+    if (gate) {
+        o->mode = (uint8_t)(mode < 0 || mode >= SEQ_GTM_COUNT ? 0 : mode);
+        switch (o->mode) {
+        case SEQ_GTM_GATE:   o->a = SEQ_GK_GATE; o->b = 10; break;
+        case SEQ_GTM_CLOCK:  o->a = 2; break;                   /* 4 pulses per quarter note */
+        case SEQ_GTM_ACCENT: o->a = 100; break;
+        default:             o->a = 0; o->b = 50; break;        /* THRESH: the LFO, 50 % */
+        }
+    } else {
+        o->mode = (uint8_t)(mode < 0 || mode >= SEQ_CVM_COUNT ? 0 : mode);
+        switch (o->mode) {
+        case SEQ_CVM_PITCH: o->b = 24; break;
+        case SEQ_CVM_ENV:   o->a = 10; o->b = 30; break;
+        default: break;
+        }
+    }
+}
+
+void seq_out_normalise(seq_out_t *o, bool gate)
+{
+    int mode = o->mode;
+    seq_out_t d;
+    seq_out_default(&d, gate, mode, o->src);
+    if (mode >= (gate ? SEQ_GTM_COUNT : SEQ_CVM_COUNT)) {
+        *o = d;
+        return;
+    }
+    o->src = d.src;
+    if (gate) {
+        switch (mode) {
+        case SEQ_GTM_GATE:
+            o->a = o->a < SEQ_GK_COUNT ? o->a : SEQ_GK_GATE;
+            o->b = o->b < 1 ? 1 : o->b > 100 ? 100 : o->b;
+            o->c = o->c > SEQ_LANES ? 0 : o->c;
+            break;
+        case SEQ_GTM_CLOCK:
+            o->a = o->a < SEQ_CLK_OUTS ? o->a : 2;
+            o->b = o->c = 0;
+            break;
+        case SEQ_GTM_ACCENT:
+            o->a = o->a < 1 ? 1 : o->a > 127 ? 127 : o->a;
+            o->b = 0;
+            o->c = o->c > SEQ_LANES ? 0 : o->c;
+            break;
+        default:
+            o->a = o->a < SEQ_MODSRC_COUNT ? o->a : 0;
+            o->b = o->b > 100 ? 100 : o->b;
+            o->c = 0;
+            break;
+        }
+    } else {
+        switch (mode) {
+        case SEQ_CVM_PITCH:
+            o->a = o->a > SEQ_POLY ? 0 : o->a;
+            o->b = o->b > 48 ? 24 : o->b;
+            o->c = o->c > 1 ? 0 : o->c;
+            break;
+        case SEQ_CVM_ENV:
+            o->a = o->a > 99 ? 99 : o->a;
+            o->b = o->b > 99 ? 99 : o->b;
+            o->c = 0;
+            break;
+        case SEQ_CVM_MOD:
+            o->a = o->a < SEQ_MODSRC_COUNT ? o->a : 0;
+            o->b = o->c = 0;
+            break;
+        default:
+            o->a = o->b = o->c = 0;
+            break;
+        }
+    }
+}
+
+bool seq_out_is_default(const seq_out_t *o, bool gate, int index)
+{
+    seq_out_t d;
+    seq_out_default(&d, gate, gate ? SEQ_GTM_GATE : SEQ_CVM_PITCH, index);
+    return o->src == d.src && o->mode == d.mode && o->a == d.a && o->b == d.b && o->c == d.c;
+}
+
+int seq_pitch_mv(int format, int note)
+{
+    return format == 1 ? (note - 36) * 100 : (note - 36) * 1000 / 12;       /* 1.2 V/oct, or 1 V/oct */
+}
+
+int seq_env_ms(int a)
+{
+    a = a < 0 ? 0 : a > 99 ? 99 : a;
+    return 1 + a * a * 20 / 100;
+}
+
+static const char *const cvm_names[SEQ_CVM_COUNT] = {"PITCH", "VELOCITY", "ENVELOPE", "MOD"};
+static const char *const gtm_names[SEQ_GTM_COUNT] = {"GATE", "CLOCK", "ACCENT", "THRESH"};
+static const char *const msrc_names[SEQ_MODSRC_COUNT] = {"LFO", "LOCK", "LANE1", "LANE2", "LANE3", "LANE4"};
+const char *seq_cv_mode_label(int m) { return cvm_names[m < 0 || m >= SEQ_CVM_COUNT ? 0 : m]; }
+const char *seq_gate_mode_label(int m) { return gtm_names[m < 0 || m >= SEQ_GTM_COUNT ? 0 : m]; }
+const char *seq_modsrc_label(int s) { return msrc_names[s < 0 || s >= SEQ_MODSRC_COUNT ? 0 : s]; }
+
+int seq_modsrc_value(const seq_t *s, int t, int src)
+{
+    const seq_track_t *tr = &s->track[t < 0 || t >= SEQ_TRACKS ? 0 : t];
+    if (src == 0) {
+        return tr->lfo.on ? (seq_lfo_value(s, t) + 1000) / 2 : 0;
+    }
+    if (src == 1) {
+        return tr->lock_val < 0 ? 0 : tr->lock_val * 1000 / 127;
+    }
+    int l = src - 2;
+    return l < SEQ_MODL && !tr->mmuted[l] ? (int)tr->mv[l] : 0;
 }
 
 /* ---------------------------------------------------------------- modulation on the CV outputs */

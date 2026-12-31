@@ -14,7 +14,7 @@ an LFO, live recording, per-track clock division, a song arranger, 20 named proj
 | | |
 |---|---|
 | Hardware | OXI ONE **MK1** only (the MKII has different hardware) |
-| Version | OXIDE 1.7 (shown in the Config menu as `OXIDE1.7`) |
+| Version | OXIDE 1.8 (shown in the Config menu as `OXIDE1.8`) |
 | Size | about 75 KB of the unit's flash |
 | Language | C (GNU C11), no RTOS, no dynamic memory |
 | Tests | host-side unit tests for the engine, the saved-project format, undo and Euclid (see [Development](#development)) |
@@ -82,7 +82,7 @@ are not photos of the unit.)*
 - Euclidean pattern generator, range fill, page copy/paste/duplicate, transpose (track or page), random.
 - Scale quantisation (12 scales, any root), swing, **internal / MIDI / jack (4 or 24 PPQN)** clock, configurable
   clock-out rate and MIDI clock/start-stop output.
-- **CV and gate on all 8 outputs** (1 V/oct pitch; 5 V or 10 V gates), MIDI out on USB and TRS.
+- **CV and gate on all 8 outputs** (1 V/oct pitch; 5 V or 10 V gates), MIDI out on USB and TRS, and a **CV/Gate assignment page** like the original firmware's: every output picks its source track and its mode (pitch, velocity, envelope, modulation; gate, trigger, clock, accent, threshold).
 
 ---
 
@@ -464,7 +464,7 @@ Per track, a cycle that follows the transport (it does nothing while stopped). *
 | **ARP** | Speeds the arpeggiator up (to 2x) or slows it (to 1.5x) |
 | **STRUM** | Sweeps a Chord track's strum by up to +/-12 ticks around its setting |
 
-Velocity and gate also work on Matrix tracks. The LFO does not modulate CV: all 8 CV outputs carry the tracks' pitch.
+Velocity and gate also work on Matrix tracks. The LFO reaches a CV output through the CV/Gate assignment (mode MOD, source LFO) or CV MODE.
 
 ---
 
@@ -735,7 +735,7 @@ track** come first, then the global rows.
 | | ARP LENGTH, ARP GATE | Not in Multi or Matrix mode |
 | | HUMAN TIME / HUMAN VEL | OFF, 5-100 % |
 | | TRK SWING | GLOBAL, or 50-75 % for this track |
-| | CV MODE | PITCH, LFO, LOCK |
+| | CV MODE | PITCH, LFO, LOCK (the older shortcut: a pitch output of that track follows its LFO or its last lock instead) |
 | | LOCK CC | 0-127 (not in Matrix mode) |
 | | BANK MSB / BANK LSB | OFF, 0-127: sent as control changes 0 and 32 when playing starts |
 | | PROGRAM | OFF, 1-128: a program change sent when playing starts |
@@ -749,9 +749,10 @@ track** come first, then the global rows.
 | | CLK OUT PPQ | 1, 2, 4, 8, 24 |
 | | MIDI CLOCK | OFF, INT, ALWAYS |
 | | MIDI START | ON, OFF |
+| | CV/GATE | Turn it to open the CV/Gate assignment page (see [Outputs](#outputs-midi-cv-gates-clock)) |
 | | REC COUNT, COUNT CLICK, CLICK NOTE | Count-in before recording: OFF, 1, 2 or 4 bars; a MIDI metronome on channel 10 (OFF / MIDI 10); and its note (0-127, default 37, sounds when you change it). Saved with the project |
 | | PAD LEDS, BUTTON LED, SCREEN | Brightness (pads 10-100 %, buttons 0-7, screen 1-16), saved with the project |
-| | FIRMWARE | `OXIDE1.7` |
+| | FIRMWARE | `OXIDE1.8` |
 
 ---
 
@@ -764,6 +765,28 @@ track** come first, then the global rows.
 | **Gate n** | High while a note is held (5 V, or 10 V if you switch it in Config). The CV settles about 0.4 ms before the gate rises |
 | **Clock OUT** | 4 pulses per quarter note by default (1, 2, 4, 8 or 24, see [Clock and sync](#clock-and-sync)); the ring is high while running |
 | **MIDI clock / start / stop** | On USB and TRS, as set by MIDI CLOCK and MIDI START |
+
+### CV/Gate assignment
+
+In Config, turn **CV/GATE** to open the page (**Back** leaves it). As on the original firmware, the 16 pad columns are split in two: **columns 1-8 are CV 1-8 and columns 9-16 are Gate 1-8**. Tapping a pad selects that output.
+
+- **Top four rows: the source track.** Tap a row to make that output follow track 1-4; hold **Shift** to see and pick track 5-8 (the rows then show tracks 5-8, and go back to 1-4 when you let go). **Enc 4** (SEQ) also sets it. Several outputs may follow the same track.
+- **Bottom four rows: the mode.** Picking one loads that mode's defaults. The encoders show the parameters of the selected output:
+
+| Output | Mode (row 5 to 8) | Encoders |
+|---|---|---|
+| **CV** | **PITCH** | **VOICE** (LOW = the lowest held note, 1-4 = that note counted from the lowest, for chords and poly tracks), **OFFST** (-24 to +24 semitones), **FMT** (1 V/oct or 1.2 V/oct) |
+| | **VELOCITY** | The step's velocity as 0 to +5 V, held until the next note |
+| | **ENVELOPE** | An attack / decay envelope on every note, 0 to +5 V: **ATTK** and **DECAY**, about 1 ms to 2 s |
+| | **MOD** | **SRC**: the track's LFO, its last step LOCK, or one of its four modulation LANES, as 0 to +5 V |
+| **Gate** | **GATE** | **KIND**: GATE (high while a note is held), V-TRIG (a short positive pulse, shown `VTRIG`) or S-TRIG (idle high, a short low pulse, shown `STRIG`); **LEN** (the pulse length, 1-100 ms); **LANE**: in a Multitrack, only that lane (ALL = every lane), so each gate can be one drum |
+| | **CLOCK** | **PPQ**: a 5 ms pulse at 1, 2, 4, 8 or 24 pulses per quarter note while the transport runs |
+| | **ACCENT** | A gate only for notes whose velocity reaches **THRSH**; **LANE** as above |
+| | **THRESH** | High while the track's **SRC** (LFO, LOCK or a lane) is above **LEVEL** (0-100 %) |
+
+**Undo** steps back through the page's changes and **Shift + Undo** forward again, 10 levels each way (a burst of encoder turns is one level; the Undo LED lights when there is something to undo). The history is cleared when a project loads.
+
+The default is the factory routing: CV n and Gate n follow track n, pitch of the lowest held note and a gate. A lane routed to a CV output (TO CV OUT) still takes that output over. The assignment is saved with the project; a project on the factory routing keeps its older file format, so only projects that change it need this version of OXIDE. Hz/V pitch is not offered, and incoming MIDI CC or aftertouch is not a CV source.
 
 The device appears over USB as a MIDI device named **OXIDE**.
 
@@ -857,6 +880,7 @@ gcc $S test/test_mod.c   src/seq.c             -o test/test_mod   && test/test_m
 gcc $S test/test_undo.c  src/undo.c src/seq.c  -o test/test_undo  && test/test_undo
 gcc $S test/test_perform.c src/seq.c           -o test/test_perform && test/test_perform  # the Perform layer
 gcc $S test/test_cond.c  src/seq.c             -o test/test_cond   && test/test_cond      # trig conditions
+gcc $S test/test_outs.c  src/seq.c             -o test/test_outs   && test/test_outs      # CV / gate assignment data
 gcc $S test/test_euclid.c src/euclid.c         -o test/test_euclid && test/test_euclid
 gcc $S test/test_persist.c test/stub_storage.c src/persist.c src/seq.c -o test/test_persist && test/test_persist
 ```
@@ -899,7 +923,7 @@ unit's state and the last crash. Build with `-DOXIDE_DEBUG=OFF` to leave it out.
   a project can use a second flash sector, so there is room for it now.)
 - Bluetooth MIDI is not implemented.
 - A pattern holds steps and matrices, not settings: track modes, chords, arp, LFO and the like are the same in every pattern, and a mode change affects all of them.
-- A track's CV output carries its pitch, or (CV MODE) its LFO or step locks, or a modulation lane, never two of them. Modulation lanes have no smoothing of their own on MIDI beyond the SMOOTH glide, and the four encoders are not live macros outside the modulation page.
+- An output carries one thing at a time: its pitch, velocity, envelope, a modulation (CV/Gate assignment, or CV MODE), or a modulation lane. Modulation lanes have no smoothing of their own on MIDI beyond the SMOOTH glide, and the four encoders are not live macros outside the modulation page.
 - A ratchet plays the step's notes together (a chord is not strummed again on the repeats); an arpeggiator ignores ratchets.
 - At most 4 notes per step, 8 tracks, 64 steps per track, 16 patterns per project (36 KB of pattern memory), 20 projects, 32 song sections.
 - Only the **OXI ONE MK1** is supported.

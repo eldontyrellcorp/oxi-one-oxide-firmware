@@ -93,6 +93,11 @@ static kbd_pad_t kbd[PADS_ROWS][PADS_COLUMNS];
 static bool kbd_view, preview = true, hold_on;
 static bool pat_open;                           /* the pattern page: the bottom pad row is the 16 patterns */
 static bool mod_open;                           /* the modulation page (Step/Chord button): 4 lanes of the selected track */
+static bool asg_open;                           /* the CV / gate assignment page (Config > CV/GATE) */
+static uint8_t asg_sel;                         /* its selected output: 0-7 = CV 1-8, 8-15 = gate 1-8 */
+typedef struct { seq_out_t cv[SEQ_TRACKS], gt[SEQ_TRACKS]; } asg_snap_t;
+static asg_snap_t asg_undo[10], asg_redo[10];   /* the page's own undo / redo: 10 levels each way, of the whole assignment */
+static int asg_un, asg_rn;
 static bool perf_open;                          /* the Perform page (Shift + Mod): mutes, pattern launch, repeats, fx, macros */
 static uint8_t perf_rate = 1;                   /* the repeat pads' rate: 0 = 1/8, 1 = 1/16, 2 = 1/32 */
 static int mod_lane, mod_sel, mod_page;         /* the lane being edited, its parameter row, the 16 steps on the pads */
@@ -156,61 +161,167 @@ static void midi_send1(uint8_t status)
 }
 
 /*
- * Per track: MIDI channel = track number, CV n = pitch of the lowest held
- * note (1 V/oct, 0 V = C2), gate n. Pitch only: all 8 CVs and gates are used.
+ * Outputs. MIDI: notes on the track's channel (the lane's in a Multitrack). CV n and gate n: what the CV/Gate assignment says
+ * (seq.cvo[n], seq.gto[n]): by default the pitch of the lowest held note of track n, 1 V/oct, 0 V = C2, and a gate that is
+ * high while a note is held. All 8 CV outputs and 8 gates are used.
  */
 typedef struct {
-    uint8_t notes[8];
+    uint8_t notes[8];                   /* what a track holds now */
     uint8_t count;
-    bool gate;
-    bool gate_pending;
-    uint32_t gate_at_us, fell_us;
+    uint8_t last;                       /* the last note it started, for a pitch output that has nothing held */
 } voice_out_t;
 static voice_out_t vout[SEQ_TRACKS];
 
-static int cv_mod_last[SEQ_TRACKS] = {-1, -1, -1, -1, -1, -1, -1, -1};
+typedef struct {                        /* one CV output */
+    int32_t last_mv;                    /* what the DAC holds (INT32_MIN = unknown) */
+    bool env_on;
+    uint32_t env_t0_us, env_upd_us;
+} cv_state_t;
+static cv_state_t cvs[SEQ_TRACKS];
 static bool cv_lane[SEQ_TRACKS];        /* this output is driven by a modulation lane */
 
-static void update_cv(int t)
+typedef struct {                        /* one gate output */
+    uint8_t notes[8];                   /* the notes that opened it (a gate that is held) */
+    uint8_t count;
+    bool gate, pending, pulse, thr;
+    uint32_t at_us, fell_us, off_us;
+} gate_state_t;
+static gate_state_t gout[SEQ_TRACKS];
+
+static void cv_write(int o, int32_t mv)
 {
-    if (seq.track[t].cv_mode != SEQ_CV_PITCH || cv_lane[t]) {
-        return;                         /* this output carries the LFO, the step locks or a modulation lane instead of the pitch */
+    if (mv != cvs[o].last_mv) {
+        cvs[o].last_mv = mv;
+        cv_set_mv(o, mv);
     }
-    uint8_t low = 127;
-    for (int i = 0; i < vout[t].count; i++) {
-        if (vout[t].notes[i] < low) {
-            low = vout[t].notes[i];
-        }
-    }
-    cv_set_mv(t, ((int32_t)low - 36) * 1000 / 12);
 }
 
-/* CV outputs set to LFO or LOCK follow that modulation, 0 to +5 V; they only change when the value does. */
+/* What a CV output really does: a pitch output on a track whose CV MODE says LFO or LOCK follows that instead (the older setting). */
+static uint8_t cv_eff_mode(int o, uint8_t *src_a)
+{
+    const seq_out_t *c = &seq.cvo[o];
+    *src_a = c->a;
+    if (c->mode == SEQ_CVM_PITCH && seq.track[c->src].cv_mode != SEQ_CV_PITCH) {
+        *src_a = seq.track[c->src].cv_mode == SEQ_CV_LFO ? 0 : 1;
+        return SEQ_CVM_MOD;
+    }
+    return c->mode;
+}
+
+static void cv_pitch(int o)
+{
+    const seq_out_t *c = &seq.cvo[o];
+    const voice_out_t *v = &vout[c->src];
+    int note;
+    if (v->count > 0) {
+        uint8_t srt[8];
+        memcpy(srt, v->notes, v->count);
+        for (int i = 1; i < v->count; i++) {                    /* a few notes: insertion sort */
+            for (int k = i; k > 0 && srt[k - 1] > srt[k]; k--) {
+                uint8_t x = srt[k]; srt[k] = srt[k - 1]; srt[k - 1] = x;
+            }
+        }
+        note = srt[c->a == 0 ? 0 : (c->a - 1 < v->count ? c->a - 1 : v->count - 1)];
+    } else {
+        note = v->last ? v->last : 36;           /* nothing played yet: 0 V */
+    }
+    cv_write(o, seq_pitch_mv(c->c, note + (int)c->b - 24));
+}
+
+/* A note has started on track t: the pitch, velocity and envelope outputs that follow it. */
+static void cv_note_on(int t, uint8_t vel)
+{
+    for (int o = 0; o < SEQ_TRACKS; o++) {
+        uint8_t a;
+        if (seq.cvo[o].src != t || cv_lane[o]) {
+            continue;
+        }
+        switch (cv_eff_mode(o, &a)) {
+        case SEQ_CVM_PITCH:
+            cv_pitch(o);
+            break;
+        case SEQ_CVM_VEL:
+            cv_write(o, (int32_t)vel * 5000 / 127);
+            break;
+        case SEQ_CVM_ENV:
+            cvs[o].env_on = true;
+            cvs[o].env_t0_us = system_micros();
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+/* Puts every CV output on what its assignment says now (after a project loads or the assignment changes). */
+static void cv_refresh_all(void)
+{
+    for (int o = 0; o < SEQ_TRACKS; o++) {
+        uint8_t a;
+        cvs[o].last_mv = INT32_MIN;
+        cvs[o].env_on = false;
+        switch (cv_eff_mode(o, &a)) {
+        case SEQ_CVM_PITCH: cv_pitch(o); break;
+        case SEQ_CVM_VEL:
+        case SEQ_CVM_ENV:   cv_write(o, 0); break;
+        default: break;                                         /* MOD: the service below sets it */
+        }
+    }
+}
+
+/* Outputs that carry a modulation or an envelope; they only change when the value does. */
 static void cv_mod_service(void)
 {
-    for (int t = 0; t < SEQ_TRACKS; t++) {
-        int lane = seq_mod_cv(&seq, t);
+    uint32_t now = system_micros();
+    for (int o = 0; o < SEQ_TRACKS; o++) {
+        int lane = seq_mod_cv(&seq, o);
         if (lane >= 0) {                /* a modulation lane is routed here: 0 to +5 V */
-            cv_lane[t] = true;
-            if (lane * 5 != cv_mod_last[t]) {
-                cv_mod_last[t] = lane * 5;
-                cv_set_mv(t, lane * 5);
+            cv_lane[o] = true;
+            cv_write(o, lane * 5);
+            continue;
+        }
+        if (cv_lane[o]) {               /* the lane let go of it: back to what the assignment says */
+            cv_lane[o] = false;
+            cvs[o].last_mv = INT32_MIN;
+            if (seq.cvo[o].mode == SEQ_CVM_PITCH) {
+                cv_pitch(o);
             }
-            continue;
         }
-        if (cv_lane[t]) {               /* the lane let go of it: back to what the track's CV mode says */
-            cv_lane[t] = false;
-            cv_mod_last[t] = -1;
-            update_cv(t);
+        uint8_t a;
+        uint8_t mode = cv_eff_mode(o, &a);
+        if (mode == SEQ_CVM_MOD) {
+            cv_write(o, seq_modsrc_value(&seq, seq.cvo[o].src, a) * 5);
+        } else if (mode == SEQ_CVM_ENV && cvs[o].env_on && (int32_t)(now - cvs[o].env_upd_us) >= 1000) {
+            cvs[o].env_upd_us = now;
+            uint32_t dt = now - cvs[o].env_t0_us;
+            uint32_t atk = (uint32_t)seq_env_ms(seq.cvo[o].a) * 1000u, dec = (uint32_t)seq_env_ms(seq.cvo[o].b) * 1000u;
+            if (dt < atk) {
+                cv_write(o, (int32_t)((uint64_t)5000 * dt / atk));
+            } else if (dt < atk + dec) {
+                cv_write(o, (int32_t)((uint64_t)5000 * (atk + dec - dt) / dec));
+            } else {
+                cvs[o].env_on = false;
+                cv_write(o, 0);
+            }
         }
-        if (seq.track[t].cv_mode == SEQ_CV_PITCH) {
-            continue;
-        }
-        int mv = seq_cv_mod(&seq, t) * 5;
-        if (mv != cv_mod_last[t]) {
-            cv_mod_last[t] = mv;
-            cv_set_mv(t, mv);
-        }
+    }
+}
+
+/* Drives a gate output: "active" is high, except for an S-trigger, whose idle level is high and whose pulse is low. */
+static void gate_drive(int g, bool active)
+{
+    bool strig = seq.gto[g].mode == SEQ_GTM_GATE && seq.gto[g].a == SEQ_GK_STRIG;
+    gate_set(g, strig ? !active : active);
+}
+
+static bool gate_is_trig(int g) { return seq.gto[g].mode == SEQ_GTM_GATE && seq.gto[g].a != SEQ_GK_GATE; }
+
+/* Every gate back to idle and its state cleared (after a project loads or an assignment changes). */
+static void gates_idle_all(void)
+{
+    for (int g = 0; g < SEQ_TRACKS; g++) {
+        memset(&gout[g], 0, sizeof(gout[g]));
+        gate_drive(g, false);
     }
 }
 
@@ -231,6 +342,19 @@ static uint8_t note_chan(int t, uint8_t note)
 static uint32_t act_ms[SEQ_TRACKS];             /* when each track last started a note, and how hard: the Perform page's activity pads */
 static uint8_t act_vel[SEQ_TRACKS];
 
+/* Whether a note of track t opens gate g: a gate or accent output that follows t, for this lane and at least this hard. */
+static bool gate_wants(int g, int t, uint8_t note, uint8_t vel)
+{
+    const seq_out_t *o = &seq.gto[g];
+    if (o->src != t || (o->mode != SEQ_GTM_GATE && o->mode != SEQ_GTM_ACCENT)) {
+        return false;
+    }
+    if (o->c > 0 && seq.track[t].mode == SEQ_MODE_MULTI && seq.track[t].lane_note[o->c - 1] != note) {
+        return false;
+    }
+    return o->mode != SEQ_GTM_ACCENT || vel >= o->a;
+}
+
 static void out_note_on(void *ctx, int t, uint8_t note, uint8_t vel)
 {
     (void)ctx;
@@ -241,16 +365,31 @@ static void out_note_on(void *ctx, int t, uint8_t note, uint8_t vel)
     if (v->count < sizeof(v->notes)) {
         v->notes[v->count++] = note;
     }
-    update_cv(t);
-    if (!v->gate && !v->gate_pending) {
-        /* Let the CV settle (and give envelopes a clean edge) before the gate rises. */
-        uint32_t now = system_micros();
-        uint32_t at = now + 400;
-        if ((int32_t)(v->fell_us + 1000 - at) > 0) {
-            at = v->fell_us + 1000;
+    v->last = note;
+    cv_note_on(t, vel);
+    uint32_t now = system_micros();
+    for (int g = 0; g < SEQ_TRACKS; g++) {
+        gate_state_t *s = &gout[g];
+        if (!gate_wants(g, t, note, vel)) {
+            continue;
         }
-        v->gate_at_us = at;
-        v->gate_pending = true;
+        if (gate_is_trig(g)) {                  /* a pulse for every note, after the CV has settled */
+            s->at_us = now + 400;
+            s->pending = true;
+            continue;
+        }
+        if (s->count < sizeof(s->notes)) {
+            s->notes[s->count++] = note;
+        }
+        if (!s->gate && !s->pending) {
+            /* Let the CV settle (and give envelopes a clean edge) before the gate rises. */
+            uint32_t at = now + 400;
+            if ((int32_t)(s->fell_us + 1000 - at) > 0) {
+                at = s->fell_us + 1000;
+            }
+            s->at_us = at;
+            s->pending = true;
+        }
     }
 }
 
@@ -284,12 +423,24 @@ static void out_note_off(void *ctx, int t, uint8_t note)
             break;
         }
     }
-    if (v->count == 0) {
-        v->gate_pending = false;
-        if (v->gate) {
-            v->gate = false;
-            gate_set(t, false);
-            v->fell_us = system_micros();
+    for (int g = 0; g < SEQ_TRACKS; g++) {
+        gate_state_t *s = &gout[g];
+        if (seq.gto[g].src != t || gate_is_trig(g)) {
+            continue;
+        }
+        for (int i = 0; i < s->count; i++) {
+            if (s->notes[i] == note) {
+                s->notes[i] = s->notes[--s->count];
+                if (s->count == 0) {
+                    s->pending = false;
+                    if (s->gate) {
+                        s->gate = false;
+                        gate_drive(g, false);
+                        s->fell_us = system_micros();
+                    }
+                }
+                break;
+            }
         }
     }
 }
@@ -297,13 +448,29 @@ static void out_note_off(void *ctx, int t, uint8_t note)
 static void gates_service(void)
 {
     uint32_t now = system_micros();
-    for (int t = 0; t < SEQ_TRACKS; t++) {
-        voice_out_t *v = &vout[t];
-        if (v->gate_pending && (int32_t)(now - v->gate_at_us) >= 0) {
-            v->gate_pending = false;
-            if (v->count > 0) {
-                v->gate = true;
-                gate_set(t, true);
+    for (int g = 0; g < SEQ_TRACKS; g++) {
+        gate_state_t *s = &gout[g];
+        const seq_out_t *o = &seq.gto[g];
+        if (s->pending && (int32_t)(now - s->at_us) >= 0) {
+            s->pending = false;
+            if (gate_is_trig(g)) {
+                gate_drive(g, true);
+                s->pulse = true;
+                s->off_us = now + (uint32_t)o->b * 1000u;
+            } else if (s->count > 0) {
+                s->gate = true;
+                gate_drive(g, true);
+            }
+        }
+        if (s->pulse && (int32_t)(now - s->off_us) >= 0) {
+            s->pulse = false;
+            gate_drive(g, false);
+        }
+        if (o->mode == SEQ_GTM_THRESH) {            /* high while the modulation is above the threshold */
+            bool active = seq_modsrc_value(&seq, o->src, o->a) * 100 / 1000 > o->b;
+            if (active != s->thr) {
+                s->thr = active;
+                gate_drive(g, active);
             }
         }
     }
@@ -316,6 +483,18 @@ static bool clock_pulse;
 
 static const uint8_t clk_ppqn[SEQ_CLK_OUTS] = {1, 2, 4, 8, 24};     /* the jack clock out's choices */
 static const char *const mclk_names[3] = {"OFF", "INT", "ALWAYS"};
+
+/* The gate outputs set to CLOCK: a 5 ms pulse on the chosen number of pulses per quarter note. */
+static void gate_clock_tick(uint32_t elapsed)
+{
+    for (int g = 0; g < SEQ_TRACKS; g++) {
+        if (seq.gto[g].mode == SEQ_GTM_CLOCK && elapsed % (uint32_t)(SEQ_PPQN / clk_ppqn[seq.gto[g].a % SEQ_CLK_OUTS]) == 0) {
+            gate_drive(g, true);
+            gout[g].pulse = true;
+            gout[g].off_us = system_micros() + 5000;
+        }
+    }
+}
 
 /* Whether this unit sends MIDI clock and start/stop now: never, only as the master, or always. */
 static bool midi_clock_on(void)
@@ -350,6 +529,7 @@ static void run_tick(void)
         clock_pulse = true;
         clock_pulse_off_us = system_micros() + 5000;
     }
+    gate_clock_tick(elapsed);
     if (midi_clock_on() && elapsed % (SEQ_PPQN / 24) == 0) {       /* 24 PPQN MIDI clock */
         midi_send1(0xF8);
     }
@@ -799,6 +979,8 @@ static void apply_settings(const persist_settings_t *set)
         set_clock_source((clock_src_t)set->clock_src);
     }
     apply_config();
+    gates_idle_all();                           /* a project may carry another CV / gate assignment: every output back to its idle level */
+    cv_refresh_all();
 }
 
 static bool load_slot(int slot, bool quiet)
@@ -812,6 +994,7 @@ static bool load_slot(int slot, bool quiet)
         memcpy(cur_name, name, sizeof(cur_name));
         page = clampi(page, 0, (cur_pat()->length - 1) / 16);
         undo_clear(&history);               /* the history belongs to the project that was replaced */
+        asg_un = asg_rn = 0;
         pat_gen_seen = seq.pattern_gen;
         euclid_mode = false;
         seq_perf_reset(&seq);
@@ -953,7 +1136,7 @@ static void proj_type(char c)
 
 /* Sections follow the official firmware's Config menu: MIDI, ANALOG, SYSTEM. */
 enum { MENU_CHAN0 = 0, MENU_GATEV = SEQ_TRACKS, MENU_CLOCK, MENU_CLKOUT, MENU_MCLK, MENU_MSS,
-       MENU_COUNTIN, MENU_CLICK, MENU_CLICKNOTE, MENU_PADLED, MENU_BTNLED, MENU_SCREEN, MENU_VERSION, MENU_COUNT,
+       MENU_COUNTIN, MENU_CLICK, MENU_CLICKNOTE, MENU_ASSIGN, MENU_PADLED, MENU_BTNLED, MENU_SCREEN, MENU_VERSION, MENU_COUNT,
        /* the selected track's own settings, listed first */
        MENU_MODE = MENU_COUNT, MENU_CTYPE, MENU_CVOICE, MENU_CSPREAD, MENU_CSTRUM, MENU_LFOCC, MENU_ARPLEN, MENU_ARPGATE,
        MENU_DIV, MENU_HUMT, MENU_HUMV, MENU_TSWING, MENU_CVMODE, MENU_LOCKCC,
@@ -1238,6 +1421,10 @@ static void menu_text(int i, char *name, char *value, char *section)
         snprintf(name, 12, "COUNT CLICK");
         snprintf(value, 9, "%s", click_on ? "MIDI 10" : "OFF");
         break;
+    case MENU_ASSIGN:
+        snprintf(name, 12, "CV/GATE");
+        snprintf(value, 9, "OPEN");
+        break;
     case MENU_CLICKNOTE: {
         char nn[8];
         note_str(nn, click_note);
@@ -1259,7 +1446,7 @@ static void menu_text(int i, char *name, char *value, char *section)
         break;
     default:
         snprintf(name, 12, "FIRMWARE");
-        snprintf(value, 9, "OXIDE1.7");
+        snprintf(value, 9, "OXIDE1.8");
         break;
     }
     snprintf(section, 12, "%s", sec);
@@ -1351,10 +1538,7 @@ static void menu_change(int i, int d)
         break;
     case MENU_CVMODE:
         tk->cv_mode = (uint8_t)clampi(tk->cv_mode + d, 0, SEQ_CV_MODES - 1);
-        cv_mod_last[cur] = -1;
-        if (tk->cv_mode == SEQ_CV_PITCH) {
-            update_cv(cur);                     /* back to carrying the pitch */
-        }
+        cv_refresh_all();                       /* back to carrying the pitch, or the LFO / lock */
         break;
     case MENU_LOCKCC:
         tk->lock_cc = (uint8_t)clampi(tk->lock_cc + d, 0, 127);
@@ -1413,6 +1597,13 @@ static void menu_change(int i, int d)
         break;
     case MENU_CLICK:
         click_on = d > 0;
+        break;
+    case MENU_ASSIGN:                           /* turn it: the CV / gate assignment page */
+        menu_open = false;
+        asg_open = true;
+        kbd_release_all();
+        held.valid = false;
+        set_status("CV/GATE ASSIGN");
         break;
     case MENU_CLICKNOTE: {
         uint8_t nn = (uint8_t)clampi(click_note + d, 0, 127);
@@ -2652,6 +2843,248 @@ static void perf_leds(int x, int y, int *r, int *g, int *b)
     }
 }
 
+/* ---- the CV / gate assignment page: the left half of the pads is the 8 CV outputs, the right half the 8 gates.
+ * Top four rows: the source track (1-4, with Shift 5-8). Bottom four rows: the output's mode. The encoders set its parameters. */
+static seq_out_t *asg_out(void) { return asg_sel < SEQ_TRACKS ? &seq.cvo[asg_sel] : &seq.gto[asg_sel - SEQ_TRACKS]; }
+
+static void asg_now(asg_snap_t *a)
+{
+    memcpy(a->cv, seq.cvo, sizeof(a->cv));
+    memcpy(a->gt, seq.gto, sizeof(a->gt));
+}
+
+/* Call just before the assignment changes: Undo brings this state back, and a new change clears the redo side. */
+static void asg_record(void)
+{
+    if (asg_un == 10) {
+        memmove(&asg_undo[0], &asg_undo[1], 9 * sizeof(asg_undo[0]));
+        asg_un--;
+    }
+    asg_now(&asg_undo[asg_un++]);
+    asg_rn = 0;
+}
+
+static void asg_apply(void)
+{
+    gates_idle_all();
+    cv_refresh_all();
+}
+
+static void asg_info(char *out, size_t n)
+{
+    const seq_out_t *o = asg_out();
+    bool gate = asg_sel >= SEQ_TRACKS;
+    snprintf(out, n, "%s%d T%d %s", gate ? "GATE" : "CV", (asg_sel % SEQ_TRACKS) + 1, o->src + 1,
+             gate ? seq_gate_mode_label(o->mode) : seq_cv_mode_label(o->mode));
+}
+
+static void asg_pad(const control_event_t *e)
+{
+    if (!e->pressed) {
+        return;
+    }
+    bool gate = e->x >= SEQ_TRACKS;
+    seq_out_t *o = gate ? &seq.gto[e->x - SEQ_TRACKS] : &seq.cvo[e->x];
+    asg_sel = (uint8_t)e->x;
+    asg_record();
+    if (e->y < 4) {
+        o->src = (uint8_t)(e->y + (button_pressed(BTN_SHIFT) ? 4 : 0));
+    } else if (e->y - 4 != o->mode) {
+        seq_out_default(o, gate, e->y - 4, o->src);
+    }
+    {
+        asg_snap_t now;
+        asg_now(&now);
+        if (asg_un > 0 && !memcmp(&now, &asg_undo[asg_un - 1], sizeof(now))) {
+            asg_un--;                           /* nothing changed: no undo level */
+        }
+    }
+    asg_apply();
+    char msg[24];
+    asg_info(msg, sizeof(msg));
+    set_status(msg);
+}
+
+static void asg_button(button_t b, bool shift)
+{
+    switch (b) {
+    case BTN_PLAY:  transport_start(shift); break;
+    case BTN_STOP:  transport_stop(); break;
+    case BTN_BACK:  asg_open = false; set_status("CV/GATE DONE"); break;
+    case BTN_UNDO: {                            /* Undo steps back, Shift + Undo forward again */
+        asg_snap_t cur_state;
+        int *from = shift ? &asg_rn : &asg_un, *to = shift ? &asg_un : &asg_rn;
+        asg_snap_t *src = shift ? asg_redo : asg_undo, *dst = shift ? asg_undo : asg_redo;
+        if (*from == 0) {
+            set_status(shift ? "NOTHING TO REDO" : "NOTHING TO UNDO");
+            break;
+        }
+        asg_now(&cur_state);
+        if (*to == 10) {
+            memmove(&dst[0], &dst[1], 9 * sizeof(dst[0]));
+            (*to)--;
+        }
+        dst[(*to)++] = cur_state;
+        (*from)--;
+        memcpy(seq.cvo, src[*from].cv, sizeof(seq.cvo));
+        memcpy(seq.gto, src[*from].gt, sizeof(seq.gto));
+        asg_apply();
+        char msg[24];
+        snprintf(msg, sizeof(msg), "%s  %d LEFT", shift ? "REDO" : "UNDO", *from);
+        set_status(msg);
+        break;
+    }
+    default:        break;
+    }
+}
+
+static void asg_encoders(void)
+{
+    seq_out_t *o = asg_out();
+    bool gate = asg_sel >= SEQ_TRACKS;
+    int d0 = enc_read(0), d1 = enc_read(1), d2 = enc_read(2), d3 = enc_read(3);
+    if (!(d0 || d1 || d2 || d3)) {
+        return;
+    }
+    {                                           /* one undo level per burst of turns */
+        static uint32_t last_ms;
+        static int last_sel = -1;
+        uint32_t now = system_millis();
+        if (asg_sel != last_sel || now - last_ms > 800) {
+            asg_record();
+        }
+        last_sel = asg_sel;
+        last_ms = now;
+    }
+    if (d3) {
+        o->src = (uint8_t)clampi(o->src + d3, 0, SEQ_TRACKS - 1);
+    }
+    if (!gate) {
+        switch (o->mode) {
+        case SEQ_CVM_PITCH:
+            o->a = (uint8_t)clampi(o->a + d0, 0, SEQ_POLY);
+            o->b = (uint8_t)clampi(o->b + d1, 0, 48);
+            o->c = (uint8_t)clampi(o->c + d2, 0, 1);
+            break;
+        case SEQ_CVM_ENV:
+            o->a = (uint8_t)clampi(o->a + d0, 0, 99);
+            o->b = (uint8_t)clampi(o->b + d1, 0, 99);
+            break;
+        case SEQ_CVM_MOD:
+            o->a = (uint8_t)clampi(o->a + d0, 0, SEQ_MODSRC_COUNT - 1);
+            break;
+        default:
+            break;
+        }
+    } else {
+        switch (o->mode) {
+        case SEQ_GTM_GATE:
+            o->a = (uint8_t)clampi(o->a + d0, 0, SEQ_GK_COUNT - 1);
+            o->b = (uint8_t)clampi(o->b + d1, 1, 100);
+            o->c = (uint8_t)clampi(o->c + d2, 0, SEQ_LANES);
+            break;
+        case SEQ_GTM_CLOCK:
+            o->a = (uint8_t)clampi(o->a + d0, 0, SEQ_CLK_OUTS - 1);
+            break;
+        case SEQ_GTM_ACCENT:
+            o->a = (uint8_t)clampi(o->a + d0, 1, 127);
+            o->c = (uint8_t)clampi(o->c + d2, 0, SEQ_LANES);
+            break;
+        default:
+            o->a = (uint8_t)clampi(o->a + d0, 0, SEQ_MODSRC_COUNT - 1);
+            o->b = (uint8_t)clampi(o->b + d1, 0, 100);
+            break;
+        }
+    }
+    asg_apply();
+}
+
+/* A time that fits a cell (5 characters): "21MS", "1.5S". */
+static void asg_time_text(char out[9], int ms)
+{
+    if (ms < 1000) {
+        snprintf(out, 9, "%dMS", ms);
+    } else {
+        snprintf(out, 9, "%d.%dS", ms / 1000, ms % 1000 / 100);
+    }
+}
+
+/* The four encoder cells for the selected output. */
+static void asg_cells(const char *label[4], char value[4][9])
+{
+    static const char *const kinds[SEQ_GK_COUNT] = {"GATE", "VTRIG", "STRIG"};         /* a cell shows 5 characters */
+    const seq_out_t *o = asg_out();
+    bool gate = asg_sel >= SEQ_TRACKS;
+    for (int i = 0; i < 4; i++) {
+        label[i] = NULL;
+        value[i][0] = 0;
+    }
+    label[3] = "SEQ";
+    snprintf(value[3], 9, "%d", o->src + 1);
+    if (!gate) {
+        switch (o->mode) {
+        case SEQ_CVM_PITCH:
+            label[0] = "VOICE"; label[1] = "OFFST"; label[2] = "FMT";
+            if (o->a) snprintf(value[0], 9, "%d", o->a); else snprintf(value[0], 9, "LOW");
+            snprintf(value[1], 9, "%+d", (int)o->b - 24);
+            snprintf(value[2], 9, "%s", o->c ? "1.2V" : "1V");
+            break;
+        case SEQ_CVM_ENV:
+            label[0] = "ATTK"; label[1] = "DECAY";
+            asg_time_text(value[0], seq_env_ms(o->a));
+            asg_time_text(value[1], seq_env_ms(o->b));
+            break;
+        case SEQ_CVM_MOD:
+            label[0] = "SRC";
+            snprintf(value[0], 9, "%s", seq_modsrc_label(o->a));
+            break;
+        default:
+            break;
+        }
+    } else {
+        switch (o->mode) {
+        case SEQ_GTM_GATE:
+            label[0] = "KIND"; label[1] = "LEN"; label[2] = "LANE";
+            snprintf(value[0], 9, "%s", kinds[o->a % SEQ_GK_COUNT]);
+            snprintf(value[1], 9, "%dMS", o->b);
+            if (o->c) snprintf(value[2], 9, "%d", o->c); else snprintf(value[2], 9, "ALL");
+            break;
+        case SEQ_GTM_CLOCK:
+            label[0] = "PPQ";
+            snprintf(value[0], 9, "%d", clk_ppqn[o->a % SEQ_CLK_OUTS]);
+            break;
+        case SEQ_GTM_ACCENT:
+            label[0] = "THRSH"; label[2] = "LANE";
+            snprintf(value[0], 9, "%d", o->a);
+            if (o->c) snprintf(value[2], 9, "%d", o->c); else snprintf(value[2], 9, "ALL");
+            break;
+        default:
+            label[0] = "SRC"; label[1] = "LEVEL";
+            snprintf(value[0], 9, "%s", seq_modsrc_label(o->a));
+            snprintf(value[1], 9, "%d%%", o->b);
+            break;
+        }
+    }
+}
+
+static void asg_leds(int x, int y, int *r, int *g, int *b)
+{
+    bool gate = x >= SEQ_TRACKS;
+    const seq_out_t *o = gate ? &seq.gto[x - SEQ_TRACKS] : &seq.cvo[x];
+    bool sel = x == asg_sel;
+    *r = *g = *b = sel ? 5 : 1;
+    if (y < 4) {                                /* the source track: rows 1-4 are tracks 1-4, or tracks 5-8 while Shift is held */
+        int base = button_pressed(BTN_SHIFT) ? 4 : 0;
+        if (o->src >= base && o->src < base + 4 && o->src - base == y) {
+            int d = sel ? 1 : 2;
+            *r = track_color[o->src][0] / d; *g = track_color[o->src][1] / d; *b = track_color[o->src][2] / d;
+        }
+    } else if (o->mode == y - 4) {              /* the mode: blue for CV, orange for gates */
+        int d = sel ? 1 : 2;
+        *r = (gate ? 130 : 20) / d; *g = (gate ? 70 : 90) / d; *b = (gate ? 5 : 130) / d;
+    }
+}
+
 static void on_pad(const control_event_t *e)
 {
     if (!e->pressed && kbd[e->y][e->x].down) {  /* a keyboard note ends wherever you are */
@@ -2666,6 +3099,10 @@ static void on_pad(const control_event_t *e)
         } else if (!e->pressed && kbd_down == key) {
             kbd_down = -1;
         }
+        return;
+    }
+    if (asg_open) {
+        asg_pad(e);
         return;
     }
     if (perf_open) {
@@ -2928,6 +3365,10 @@ static void on_button(button_t b)
         default:
             break;
         }
+        return;
+    }
+    if (asg_open) {
+        asg_button(b, shift);
         return;
     }
     if (perf_open) {
@@ -3312,6 +3753,10 @@ static void on_encoders(void)
         enc_read(3);
         return;
     }
+    if (asg_open) {
+        asg_encoders();
+        return;
+    }
     if (perf_open) {
         perf_encoders();
         return;
@@ -3622,7 +4067,10 @@ static void build_model(ui_model_t *m, uint32_t now)
         }
     }
 
-    if (perf_open) {                            /* the four macros in the cells; the header boxes show what is silent */
+    if (asg_open) {                             /* the selected output's parameters in the cells */
+        asg_cells(m->label, m->value);
+        m->matrix = false;
+    } else if (perf_open) {                     /* the four macros in the cells; the header boxes show what is silent */
         static const char *const perf_l[4] = {"TRANS", "GATE", "DENS", "HUMAN"};
         const seq_perf_t *pf = &seq.perf;
         memcpy(m->label, perf_l, sizeof(perf_l));
@@ -3640,6 +4088,8 @@ static void build_model(ui_model_t *m, uint32_t now)
     if (now < status_until) {
         snprintf(m->info, sizeof(m->info), "%s", status);
         m->info_message = true;
+    } else if (asg_open) {
+        asg_info(m->info, sizeof(m->info));
     } else if (perf_open) {
         perf_info(m->info, sizeof(m->info));
     } else if (arp_down || lfo_down || div_down || clk_down) {
@@ -3938,6 +4388,11 @@ static void draw_leds(void)
                 pad_out(x, y, r, g, b);
                 continue;
             }
+            if (asg_open) {
+                asg_leds(x, y, &r, &g, &b);
+                pad_out(x, y, r, g, b);
+                continue;
+            }
             if (perf_open) {
                 perf_leds(x, y, &r, &g, &b);
                 pad_out(x, y, r, g, b);
@@ -4110,7 +4565,7 @@ static void draw_leds(void)
     leds_button(LED_STOP, !running);
     leds_button(LED_MUTE, any_muted);
     leds_button(LED_SYNC, src != CLK_INT);
-    leds_button(LED_UNDO, history.undo_n > 0);
+    leds_button(LED_UNDO, asg_open ? asg_un > 0 : history.undo_n > 0);
     leds_button(LED_PASTE, clip_valid);
     leds_button(LED_SAVE, proj_mode == PROJ_SAVE);
     leds_button(LED_LOAD, proj_mode == PROJ_LOAD);
@@ -4226,6 +4681,8 @@ int main(void)
     }
     apply_track_colors();
     apply_config();
+    gates_idle_all();
+    cv_refresh_all();
 
     uint32_t last_draw = 0;
     for (;;) {
