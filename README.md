@@ -14,7 +14,7 @@ an LFO, live recording, per-track clock division, a song arranger, 20 named proj
 | | |
 |---|---|
 | Hardware | OXI ONE **MK1** only (the MKII has different hardware) |
-| Version | OXIDE 2.0 (shown in the Config menu as `OXIDE2.0`) |
+| Version | OXIDE 2.1 (shown in the Config menu as `OXIDE2.1`) |
 | Size | about 75 KB of the unit's flash |
 | Language | C (GNU C11), no RTOS, no dynamic memory |
 | Tests | host-side unit tests for the engine, the saved-project format, undo and Euclid (see [Development](#development)) |
@@ -371,6 +371,8 @@ the cell's bar.
 **Ratchets:** on the NOTE matrix, **hold a cell's pad and turn Enc 2** (the cell reads RATCH): OFF, 2X, 3X, 4X, 2X+, 4X+, 2X-, 4X- (+ gets louder, - softer).
 The note then repeats that many times, evenly, within that cell's time (a cell too fast to split plays once). A ratcheted cell shows a white foot on its
 bottom pad. Enc 2 is the matrix length again as soon as you let go. Undo covers it.
+
+**Trig conditions in the PROB matrix:** hold a cell's pad on the PROB matrix and turn **Enc 2** (the cell reads PROB): the 8 percentages, then every trig condition of the steps, `1:2` ... `8:8`, `1ST`, `LST`, `PRE`, `NEI`, `FILL` and their `!` opposites (the same list as a step's PROB, see Probability and trig conditions above). The condition is checked each time the PROB matrix is read, that is for each note event, and a "pass" is one trip round the **NOTE** matrix (its length at its speed): `1:2` plays the 1st, 3rd, 5th ... trip, `1ST` only the first trip since Play, `LST` the last one before the song section or the queued pattern ends. `PRE` and `NEI` follow the last event evaluated on this track or on the one before it, as they do for steps (a percentage that is rolled counts too). A cell with a condition shows as a short pale bar on the pads (dotted on the screen); a tap on it only shows its name, so turn Enc 2 back to a percentage to change it. The DENS macro still thins the events. With cells of different conditions and different lengths on PROB (and NOTE) you get long evolving variations. Saved with the project (file version 19, only when a cell uses a condition).
 
 **Controls:** the pads show the selected matrix as 16 bars, one column per cell: tap a pad to set that cell's level (columns past
 the length are dim). **Enc 1** picks the matrix, **Enc 2** its length, **Enc 3** its speed, **Enc 4** the base note (an octave a
@@ -757,7 +759,7 @@ track** come first, then the global rows.
 | | BT IN/OUT | Bytes received from and sent to the Bluetooth chip (last three digits), to check the link |
 | | REC COUNT, COUNT CLICK, CLICK NOTE | Count-in before recording: OFF, 1, 2 or 4 bars; a MIDI metronome on channel 10 (OFF / MIDI 10); and its note (0-127, default 37, sounds when you change it). Saved with the project |
 | | PAD LEDS, BUTTON LED, SCREEN | Brightness (pads 10-100 %, buttons 0-7, screen 1-16), saved with the project |
-| | FIRMWARE | `OXIDE2.0` |
+| | FIRMWARE | `OXIDE2.1` |
 
 ---
 
@@ -775,7 +777,7 @@ track** come first, then the global rows.
 
 The OXI ONE MK1 has a separate Bluetooth chip (a Nordic nRF52832). The firmware it ships with does not talk to OXIDE, so OXIDE works with the open Bluetooth MIDI firmware of the OXI ONE SDK (`examples/ble_midi`, which makes the unit a standard **BLE-MIDI** device called **OXI ONE Custom** that macOS, iOS, Android and Windows apps can use). Installing it replaces the chip's own firmware: go back by installing OXI's official firmware again.
 
-1. Put the unit in bootloader mode and, in the OXIDE Installer (1.1 or newer), press **Bluetooth chip...** and confirm: it downloads `OXIDE-BT-chip-2.0.zip` from the release and installs the updater inside (by hand: unzip it and use **Use a file...** on the `.syx`, or the `.bin` with `oxi_flash_raw.py`). It writes the Bluetooth chip and shows DONE; press **Shift** on the unit to return to bootloader mode.
+1. Put the unit in bootloader mode and, in the OXIDE Installer (1.1 or newer), press **Bluetooth chip...** and confirm: it downloads `OXIDE-BT-chip-2.1.zip` from the release and installs the updater inside (by hand: unzip it and use **Use a file...** on the `.syx`, or the `.bin` with `oxi_flash_raw.py`). It writes the Bluetooth chip and shows DONE; press **Shift** on the unit to return to bootloader mode.
 2. Install OXIDE as usual.
 3. In **Config**, turn **BLUETOOTH** to ON, and connect from your computer or phone (macOS: Audio MIDI Setup > Bluetooth Configuration; iOS and Android: a BLE-MIDI app).
 
@@ -856,6 +858,8 @@ The image is variable length so that a full 8-track project fits:
 | 15 | patterns: the current pattern number, each song section's pattern, and the pool of the other patterns in extra sectors (written only when a project uses patterns; otherwise a project is still saved as version 14) |
 | 16 | modulation lanes: each lane's routing (12 bytes x 32), and the live pattern's lane values after the pattern pool in the extra sectors; the other patterns' lanes are inside the pool (written only when a project uses lanes) |
 | 17 | the harmonizer source of each track (8 bytes; written only when a track harmonizes) |
+| 18 | the CV and gate assignment of the 8 + 8 outputs (written only when one is not on its factory routing) |
+| 19 | the PROB cells of Matrix tracks with their trig conditions (a byte a cell; written only when a cell holds a condition) |
 
 **All older versions still load** (missing settings take their defaults). Lane notes and matrices are only kept for tracks that are in
 that mode when you save; the extra notes of a non-Poly track are not kept. The format code is `src/persist.c`.
@@ -897,6 +901,7 @@ gcc $S test/test_perform.c src/seq.c           -o test/test_perform && test/test
 gcc $S test/test_cond.c  src/seq.c             -o test/test_cond   && test/test_cond      # trig conditions
 gcc $S test/test_outs.c  src/seq.c             -o test/test_outs   && test/test_outs      # CV / gate assignment data
 gcc $S test/test_nudge.c src/seq.c             -o test/test_nudge  && test/test_nudge     # micro-timing
+gcc $S test/test_mxcond.c src/seq.c            -o test/test_mxcond && test/test_mxcond    # trig conditions in the PROB matrix
 gcc $S test/test_euclid.c src/euclid.c         -o test/test_euclid && test/test_euclid
 gcc $S test/test_persist.c test/stub_storage.c src/persist.c src/seq.c -o test/test_persist && test/test_persist
 ```

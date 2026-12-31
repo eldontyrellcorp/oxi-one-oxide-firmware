@@ -1860,6 +1860,8 @@ static int harm_pitch(const seq_t *s, int t, int note);
 static bool harm_on(const seq_t *s, int t);
 static void harm_record(seq_track_t *tr, const uint8_t *notes, int count);
 
+static bool cond_eval(seq_t *s, int t, int prob);
+
 static void matrix_service(seq_t *s, int t)
 {
     seq_track_t *tr = &s->track[t];
@@ -1871,10 +1873,23 @@ static void matrix_service(seq_t *s, int t)
     for (int k = 0; k < SEQ_MX; k++) {
         lvl[k] = m->cell[k][seq_mx_index(s, t, k)] & 7;
     }
-    int pct = mx_prob[lvl[MX_PROB]];
-    pct = (s->perf.fx & SEQ_PF_ALL) ? 100 : pct * s->perf.m_dens / 100;
+    uint8_t pc = m->cell[MX_PROB][seq_mx_index(s, t, MX_PROB)];
+    int pct;
+    if (pc >= SEQ_COND_BASE) {                      /* a trig condition: deterministic, the DENS macro still thins the notes */
+        bool ok = cond_eval(s, t, pc);
+        pct = (s->perf.fx & SEQ_PF_ALL) ? 100 : ok ? s->perf.m_dens : 0;
+    } else {
+        pct = mx_prob[pc & 7];
+        pct = (s->perf.fx & SEQ_PF_ALL) ? 100 : pct * s->perf.m_dens / 100;
+    }
     if (pct < 100 && (int)(seq_random(s) % 100) >= pct) {
+        if (pc < SEQ_COND_BASE && mx_prob[pc & 7] < 100) {
+            tr->cond_ok = false;                    /* a rolled percentage counts as an evaluated condition (PRE, NEI) */
+        }
         return;                                     /* this event is a rest */
+    }
+    if (pc < SEQ_COND_BASE && mx_prob[pc & 7] < 100) {
+        tr->cond_ok = true;
     }
     int oct = (m->cell[MX_NOTE][seq_mx_index(s, t, MX_NOTE)] >> 3) & 3;
     int pitch = mx_pitch(s, t, lvl[MX_NOTE] + (lvl[MX_INTERVAL] - 3), oct > 2 ? 2 : oct);
@@ -2088,18 +2103,28 @@ void seq_cond_name(uint8_t prob, char out[9])
     }
 }
 
+/* Ticks left in the song section or before the queued pattern starts; 0 when nothing is going to change. */
+static uint32_t cond_remaining(const seq_t *s)
+{
+    uint32_t e = elapsed_ticks(s);
+    if (s->song.on && s->song.len) {
+        return (uint32_t)(s->song_left + 1) * SEQ_BAR_TICKS - e % SEQ_BAR_TICKS;
+    }
+    return s->perf.queued >= 0 ? SEQ_BAR_TICKS - e % SEQ_BAR_TICKS : 0;
+}
+
 /* Whether the pass of track t that is playing is its last one before the song section or the queued pattern ends. */
 static bool cond_last_pass(const seq_t *s, int t)
 {
     const seq_track_t *tr = &s->track[t];
     uint32_t e = elapsed_ticks(s);
-    uint32_t remaining;
-    if (s->song.on && s->song.len) {
-        remaining = (uint32_t)(s->song_left + 1) * SEQ_BAR_TICKS - e % SEQ_BAR_TICKS;
-    } else if (s->perf.queued >= 0) {
-        remaining = SEQ_BAR_TICKS - e % SEQ_BAR_TICKS;
-    } else {
+    uint32_t remaining = cond_remaining(s);
+    if (remaining == 0) {
         return false;                               /* nothing is going to change: no last pass */
+    }
+    if (tr->mode == SEQ_MODE_MATRIX) {              /* a pass is one trip round the NOTE matrix */
+        uint32_t lt = (uint32_t)mxperiod(s, tr->mx.speed[MX_NOTE]) * (uint32_t)(tr->mx.len[MX_NOTE] < 1 ? 1 : tr->mx.len[MX_NOTE]);
+        return remaining < (lt - e % lt) + lt;
     }
     int lo, hi;
     play_window(s, tr, &lo, &hi);
@@ -2112,11 +2137,39 @@ static bool cond_last_pass(const seq_t *s, int t)
     return remaining < loop_rem + loop_ticks;
 }
 
+int seq_mx_prob_count(void) { return 8 + seq_cond_count() - 22; }
+
+uint8_t seq_mx_prob_value(int i)
+{
+    i = i < 0 ? 0 : i >= seq_mx_prob_count() ? seq_mx_prob_count() - 1 : i;
+    return i < 8 ? (uint8_t)i : seq_cond_value(22 + i - 8);
+}
+
+int seq_mx_prob_index(uint8_t cell)
+{
+    return cell >= SEQ_COND_BASE ? 8 + seq_cond_index(cell) - 22 : (cell & 7);
+}
+
+void seq_mx_prob_name(uint8_t cell, char out[9])
+{
+    if (cell >= SEQ_COND_BASE) {
+        seq_cond_name(cell, out);
+    } else {
+        snprintf(out, 9, "%d%%", mx_prob[cell & 7]);
+    }
+}
+
 /* Evaluates a step's condition (prob >= SEQ_COND_BASE) and remembers the result for PRE and NEI. */
 static bool cond_eval(seq_t *s, int t, int prob)
 {
     seq_track_t *tr = &s->track[t];
     bool ok;
+    if (tr->mode == SEQ_MODE_MATRIX) {              /* the pass count of a Matrix track: trips round the NOTE matrix since the start */
+        uint32_t per = (uint32_t)mxperiod(s, tr->mx.speed[MX_NOTE]);
+        uint32_t passes = elapsed_ticks(s) / per / (uint32_t)(tr->mx.len[MX_NOTE] < 1 ? 1 : tr->mx.len[MX_NOTE]);
+        tr->cycle = (uint16_t)(passes % 840);
+        tr->looped = passes > 0;
+    }
     if (prob < SEQ_COND_1ST) {
         int a, b;
         cond_ratio(prob, &a, &b);

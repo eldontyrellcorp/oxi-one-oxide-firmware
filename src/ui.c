@@ -104,8 +104,14 @@ static void draw_matrices(const ui_model_t *m)
                 gfx_pixel(cx + 1, cy + 2, GFX_SET);
                 continue;
             }
-            int h = 1 + ((m->mx_cell[k][i] & 7) * 3 + 3) / 7;
-            gfx_fill(cx, cy + 4 - h, 4, h, GFX_SET);
+            if (k == MX_PROB && m->mx_cell[k][i] >= SEQ_COND_BASE) {      /* a trig condition: a short bar with a dotted top */
+                gfx_fill(cx, cy + 3, 4, 1, GFX_SET);
+                gfx_pixel(cx, cy + 1, GFX_SET);
+                gfx_pixel(cx + 2, cy + 1, GFX_SET);
+            } else {
+                int h = 1 + ((m->mx_cell[k][i] & 7) * 3 + 3) / 7;
+                gfx_fill(cx, cy + 4 - h, 4, h, GFX_SET);
+            }
             int oct = k == MX_NOTE ? (m->mx_cell[k][i] >> 3) & 3 : 0;     /* octave: dots above the bar */
             for (int o = 0; o < oct; o++) {
                 gfx_pixel(cx + o * 2, cy - 1, GFX_SET);

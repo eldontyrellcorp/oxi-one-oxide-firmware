@@ -468,12 +468,21 @@ void seq_stoch_roll_step(seq_t *s, int t, int step);
 void seq_stoch_fill(seq_t *s, int t);
 
 /* A cell value made valid: levels 0-7, and only the NOTE matrix may carry an octave (0-2, bits 3-4)
- * and a ratchet code (0-7, bits 5-7: OFF 2X 3X 4X 2X+ 4X+ 2X- 4X-). */
+ * and a ratchet code (0-7, bits 5-7: OFF 2X 3X 4X 2X+ 4X+ 2X- 4X-). A PROB cell is a level 0-7 (a percentage), or a
+ * trig condition code (SEQ_COND_BASE..SEQ_COND_MAX: 1:2, 1ST, PRE, NEI ...) which the percentage levels cannot reach. */
 static inline uint8_t seq_mx_clean(int which, uint8_t v)
 {
+    if (which == MX_PROB && v >= SEQ_COND_BASE) {
+        return v > SEQ_COND_MAX ? 7 : v;
+    }
     uint8_t oct = (uint8_t)((v >> 3) & 3);
     return (uint8_t)((v & 7) | (which == MX_NOTE ? (oct > 2 ? 2 : oct) << 3 | (v & 0xE0) : 0));
 }
+/* The choices of a PROB cell: the 8 percentages, then every trig condition. */
+int seq_mx_prob_count(void);
+uint8_t seq_mx_prob_value(int index);           /* a cell value */
+int seq_mx_prob_index(uint8_t cell);
+void seq_mx_prob_name(uint8_t cell, char out[9]);
 #define SEQ_MX_RAT(cell)    (((cell) >> 5) & 7)
 #define SEQ_MX_RAT_CODES    8
 const char *seq_mx_rat_name(int code);

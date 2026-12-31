@@ -1504,7 +1504,7 @@ static void menu_text(int i, char *name, char *value, char *section)
         break;
     default:
         snprintf(name, 12, "FIRMWARE");
-        snprintf(value, 9, "OXIDE2.0");
+        snprintf(value, 9, "OXIDE2.1");
         break;
     }
     snprintf(section, 12, "%s", sec);
@@ -3201,7 +3201,7 @@ static void on_pad(const control_event_t *e)
             mx_held = -1;
         }
         if (e->pressed) {
-            mx_held = mx_sel == MX_NOTE ? e->x : -1;        /* hold a NOTE cell and turn Enc 2: its ratchet */
+            mx_held = mx_sel == MX_NOTE || mx_sel == MX_PROB ? e->x : -1;   /* hold a NOTE cell and turn Enc 2: its ratchet; a PROB cell: its percentage or condition */
             mx_held_track = cur;
             mx_held_edited = false;
             uint8_t level = (uint8_t)(PADS_ROWS - 1 - e->y);
@@ -3217,7 +3217,12 @@ static void on_pad(const control_event_t *e)
                 }
                 want = (uint8_t)(level | oct << 3);
             }
-            if (*cell != want) {
+            if (mx_sel == MX_PROB && *cell >= SEQ_COND_BASE) {
+                char nm[9], msg[24];                            /* a condition stays until Enc 2 picks a percentage: a tap only shows it */
+                seq_mx_prob_name(*cell, nm);
+                snprintf(msg, sizeof(msg), "CELL %d %s", e->x + 1, nm);
+                set_status(msg);
+            } else if (*cell != want) {
                 snapshot();
                 *cell = want;
             }
@@ -3867,7 +3872,18 @@ static void on_encoders(void)
         }
         if ((d = enc_read(1)) != 0) {
             poke(1);
-            if (mx_held >= 0 && mx_held_track == cur && mx_sel == MX_NOTE) {            /* a held cell: its ratchet instead of the length */
+            if (mx_held >= 0 && mx_held_track == cur && mx_sel == MX_PROB) {            /* a held cell: its percentage or trig condition */
+                uint8_t *cell = &tk->mx.cell[MX_PROB][mx_held];
+                int idx = clampi(seq_mx_prob_index(*cell) + d, 0, seq_mx_prob_count() - 1);
+                uint8_t want = seq_mx_prob_value(idx);
+                if (want != *cell) {
+                    if (!mx_held_edited) {
+                        snapshot();
+                        mx_held_edited = true;
+                    }
+                    *cell = want;
+                }
+            } else if (mx_held >= 0 && mx_held_track == cur && mx_sel == MX_NOTE) {    /* a held cell: its ratchet instead of the length */
                 uint8_t *cell = &tk->mx.cell[MX_NOTE][mx_held];
                 int code = clampi(SEQ_MX_RAT(*cell) + d, 0, SEQ_MX_RAT_CODES - 1);
                 if (code != SEQ_MX_RAT(*cell)) {
@@ -4072,6 +4088,10 @@ static void fill_cells(ui_model_t *m, bool shift)
         if (mx_held >= 0 && mx_held_track == cur && mx_sel == MX_NOTE) {
             m->label[1] = "RATCH";
             snprintf(m->value[1], 9, "%s", seq_mx_rat_name(SEQ_MX_RAT(mx->cell[MX_NOTE][mx_held])));
+        }
+        if (mx_held >= 0 && mx_held_track == cur && mx_sel == MX_PROB) {
+            m->label[1] = "PROB";
+            seq_mx_prob_name(mx->cell[MX_PROB][mx_held], m->value[1]);
         }
         snprintf(m->value[2], 9, "%s", seq_mx_speed_name(mx->speed[mx_sel]));
         note_str(m->value[3], seq_mx_root_note(&seq, cur));
@@ -4539,7 +4559,8 @@ static void draw_leds(void)
             }
             if (matrix_track()) {                   /* a bar per cell, the playing cell lit white */
                 const seq_matrix_t *mx = &tr->mx;
-                int lvl = mx->cell[mx_sel][x] & 7;
+                bool cnd = mx_sel == MX_PROB && mx->cell[mx_sel][x] >= SEQ_COND_BASE;
+                int lvl = cnd ? 3 : mx->cell[mx_sel][x] & 7;     /* a trig condition: a short pale bar */
                 int oct = mx_sel == MX_NOTE ? (mx->cell[mx_sel][x] >> 3) & 3 : 0;
                 bool inside = x < mx->len[mx_sel];
                 bool head = running && seq_mx_index(&seq, cur, mx_sel) == x;
@@ -4553,6 +4574,14 @@ static void draw_leds(void)
                         g = (g + (oct == 1 ? 30 : 70)) * 2 / 3 + (oct == 1 ? 8 : 12);
                         b = (b + (oct == 1 ? 30 : 70)) * 2 / 3 + (oct == 1 ? 8 : 12);
                         r = r > 76 ? 76 : r; g = g > 76 ? 76 : g; b = b > 76 ? 76 : b;
+                    }
+                    if (cnd) {
+                        r = g = b = inside ? 28 : 7;
+                        if (PADS_ROWS - 1 - y == lvl) {
+                            r = track_color[cur][0] * pct / 100;    /* the top pad keeps the track's colour */
+                            g = track_color[cur][1] * pct / 100;
+                            b = track_color[cur][2] * pct / 100;
+                        }
                     }
                     if (mx_sel == MX_NOTE && y == PADS_ROWS - 1 && SEQ_MX_RAT(mx->cell[MX_NOTE][x]) > 0) {
                         r = g = b = inside ? 36 : 8;   /* a ratcheted cell: a white foot */

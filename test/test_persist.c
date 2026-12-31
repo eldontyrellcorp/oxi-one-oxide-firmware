@@ -849,6 +849,30 @@ int main(void)
         assert(persist_delete(17) == PERSIST_OK);
     }
 
+    /* A trig condition in a PROB cell survives a save and a load; a project without one keeps its older format */
+    {
+        seq_t qa, qb;
+        seq_init(&qa, (seq_io_t){on, off, 0, 0});
+        seq_init(&qb, (seq_io_t){on, off, 0, 0});
+        qa.track[3].mode = SEQ_MODE_MATRIX;
+        seq_matrix_default(&qa.track[3].mx);
+        qa.track[3].mx.cell[MX_PROB][2] = 4;
+        assert(persist_save(16, "PLAIN", &qa, &set) == PERSIST_OK);
+        assert(persist_load(16, &qb, &got, name) == PERSIST_OK && qb.track[3].mx.cell[MX_PROB][2] == 4);
+        assert(persist_delete(16) == PERSIST_OK);
+        qa.track[3].mx.cell[MX_PROB][2] = 101;
+        qa.track[3].mx.cell[MX_PROB][5] = SEQ_COND_MAX;
+        qa.track[3].mx.cell[MX_PROB][6] = 6;
+        qa.track[6].mode = SEQ_MODE_MATRIX;
+        seq_matrix_default(&qa.track[6].mx);
+        qa.track[6].mx.cell[MX_PROB][0] = SEQ_COND_1ST + 6;
+        assert(persist_save(16, "CONDS", &qa, &set) == PERSIST_OK);
+        assert(persist_load(16, &qb, &got, name) == PERSIST_OK);
+        assert(qb.track[3].mx.cell[MX_PROB][2] == 101 && qb.track[3].mx.cell[MX_PROB][5] == SEQ_COND_MAX && qb.track[3].mx.cell[MX_PROB][6] == 6);
+        assert(qb.track[6].mx.cell[MX_PROB][0] == SEQ_COND_1ST + 6 && qb.track[6].mode == SEQ_MODE_MATRIX);
+        assert(persist_delete(16) == PERSIST_OK);
+    }
+
     /* Everything stayed inside the project area: 160 KB at 0x4C0000 and the same again for spill sectors, nowhere else
      * (the official firmware's data is below 0x240000 and in a few sectors near the end of the 8 MB). */
     assert(stub_lowest_touched >= 0x4C0000u && stub_highest_touched <= 0x4C0000u + 80 * 4096 + PROJECT_EXT_SIZE);
