@@ -199,7 +199,7 @@ int main(void)
     assert(seq_step_put(p, SEQ_MODE_MONO, 3, 60) == 0 && p->steps[3].note[0] == 60);     /* again: not cleared */
     assert(seq_step_put(p, SEQ_MODE_MONO, 3, 62) == 1 && p->steps[3].note[0] == 62 && p->steps[3].note[1] == SEQ_NOTE_NONE);
     assert(seq_step_put(p, SEQ_MODE_POLY, 4, 60) == 1 && seq_step_put(p, SEQ_MODE_POLY, 4, 60) == 0);
-    for (int n = 61; n < 64; n++) assert(seq_step_put(p, SEQ_MODE_POLY, 4, (uint8_t)n) == 1);
+    for (int n = 61; n < 68; n++) assert(seq_step_put(p, SEQ_MODE_POLY, 4, (uint8_t)n) == 1);
     assert(seq_step_put(p, SEQ_MODE_POLY, 4, 70) == 0);                                  /* full */
     assert(seq_step_put(p, SEQ_MODE_POLY, 99, 70) == 0 && seq_step_put(p, SEQ_MODE_POLY, -1, 70) == 0);
     assert(p->steps[3].vel == p->def_vel && p->steps[3].gate == p->def_gate && p->steps[3].prob == 100);

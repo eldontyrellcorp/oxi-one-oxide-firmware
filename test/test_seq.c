@@ -47,14 +47,21 @@ int main(void)
     run(&s, 385);
     assert(nev == 3 && ev[2].tick == 384 && ev[2].on);
 
-    /* A chord of 4 notes, and a 5th is refused. */
+    /* A chord of 8 notes (all sound together), and a 9th is refused. */
     fresh(&s);
     s.track[1].mode = SEQ_MODE_POLY;
-    for (int n = 60; n < 64; n++) assert(seq_step_toggle(&s.track[1].pat, 0, n) == 1);
+    for (int n = 60; n < 68; n++) assert(seq_step_toggle(&s.track[1].pat, 0, n) == 1);
     assert(seq_step_toggle(&s.track[1].pat, 0, 70) == 0);
     run(&s, 1);
-    assert(nev == 4);
+    assert(nev == 8);
     assert(seq_step_toggle(&s.track[1].pat, 0, 61) == -1);
+    /* a Multi step hits all 8 lanes at once */
+    fresh(&s);
+    s.track[1].mode = SEQ_MODE_MULTI;
+    for (int l = 0; l < SEQ_LANES; l++) assert(seq_step_toggle(&s.track[1].pat, 0, (uint8_t)l) == 1);
+    run(&s, 1);
+    assert(nev == 8);
+    for (int l = 0; l < SEQ_LANES; l++) { int hit = 0; for (int i = 0; i < nev; i++) hit |= ev[i].note == s.track[1].lane_note[l]; assert(hit); }
 
     /* Swing 66 %: odd steps start 7 ticks late. */
     fresh(&s);
@@ -196,7 +203,7 @@ int main(void)
     assert(seq_step_find(&pp->steps[3], 70) >= 0);                               /* other notes survive */
     /* A full step is skipped, not corrupted. */
     seq_pattern_clear(pp);
-    for (int n = 50; n < 54; n++) seq_step_toggle(pp, 4, (uint8_t)n);
+    for (int n = 50; n < 58; n++) seq_step_toggle(pp, 4, (uint8_t)n);
     assert(seq_range_fill(pp, 3, 5, 64, &removed) == 2 && !removed);
     assert(seq_step_find(&pp->steps[4], 64) < 0 && seq_step_find(&pp->steps[4], 50) >= 0);
     /* The same step twice is a one-step fill. */

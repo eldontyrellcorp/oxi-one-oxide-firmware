@@ -759,7 +759,13 @@ unsigned seq_pattern_pack(const seq_t *s, uint8_t *out)
         for (int l = 0; l < SEQ_MODL; l++) {
             lanes |= (uint8_t)(!mod_blank(&tr->mdata[l]) << l);
         }
-        out[n++] = (uint8_t)((poly ? 1 : 0) | (mx ? 2 : 0) | (lanes ? 4 : 0));
+        bool wide = false;                          /* a step with more than 4 notes: 8 notes a step instead of 4 */
+        for (int i = 0; poly && i < SEQ_MAX_STEPS; i++) {
+            for (int k = SEQ_POLY_V3; k < SEQ_POLY; k++) {
+                wide |= p->steps[i].note[k] != SEQ_NOTE_NONE;
+            }
+        }
+        out[n++] = (uint8_t)((poly ? 1 : 0) | (mx ? 2 : 0) | (lanes ? 4 : 0) | (wide ? 8 : 0));
         out[n++] = p->length;
         out[n++] = p->dir;
         out[n++] = p->def_vel;
@@ -773,7 +779,7 @@ unsigned seq_pattern_pack(const seq_t *s, uint8_t *out)
                 continue;
             }
             map[i >> 3] |= (uint8_t)(1u << (i & 7));
-            for (int k = 0; k < (poly ? SEQ_POLY : 1); k++) {
+            for (int k = 0; k < (poly ? (wide ? SEQ_POLY : SEQ_POLY_V3) : 1); k++) {
                 out[n++] = st->note[k];
             }
             out[n++] = st->vel;
@@ -806,14 +812,14 @@ static bool pat_walk(const uint8_t *in, unsigned len, bool *any)
             return false;
         }
         uint8_t flags = in[n];
-        if ((flags & ~7u) || in[n + 1] < 1 || in[n + 1] > SEQ_MAX_STEPS || in[n + 2] >= SEQ_DIR_COUNT) {
+        if ((flags & ~15u) || ((flags & 8) && !(flags & 1)) || in[n + 1] < 1 || in[n + 1] > SEQ_MAX_STEPS || in[n + 2] >= SEQ_DIR_COUNT) {
             return false;
         }
         unsigned steps = 0;
         for (int j = 0; j < 8; j++) {
             steps += (unsigned)__builtin_popcount(in[n + 5 + j]);
         }
-        n += 13 + steps * (((flags & 1) ? SEQ_POLY : 1u) + 5u) + ((flags & 2) ? PAT_MX_BYTES : 0u);
+        n += 13 + steps * (((flags & 1) ? ((flags & 8) ? SEQ_POLY : SEQ_POLY_V3) : 1u) + 5u) + ((flags & 2) ? PAT_MX_BYTES : 0u);
         used |= steps > 0;
         if (n > len) {
             return false;
@@ -870,6 +876,7 @@ bool seq_pattern_unpack(seq_t *s, const uint8_t *in, unsigned len)
         seq_pattern_t *p = &tr->pat;
         uint8_t flags = in[n++];
         bool poly = flags & 1;
+        int nn = (flags & 8) ? SEQ_POLY : SEQ_POLY_V3;
         seq_pattern_clear(p);
         p->length = in[n++];
         p->dir = in[n++];
@@ -882,7 +889,7 @@ bool seq_pattern_unpack(seq_t *s, const uint8_t *in, unsigned len)
                 continue;
             }
             seq_step_t *st = &p->steps[i];
-            for (int k = 0; k < (poly ? SEQ_POLY : 1); k++) {
+            for (int k = 0; k < (poly ? nn : 1); k++) {
                 uint8_t v = in[n++];
                 st->note[k] = v > 127 ? SEQ_NOTE_NONE : v;
             }

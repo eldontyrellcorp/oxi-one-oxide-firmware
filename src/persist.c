@@ -24,7 +24,8 @@
 #define VERSION_V       16u             /* + modulation lanes: their routing, and the live pattern's values after the pattern pool */
 #define VERSION_H       17u             /* + the harmonizer source of each track */
 #define VERSION_R       18u             /* + the CV and gate assignment: source track, mode and parameters of the 8 + 8 outputs */
-#define VERSION         19u             /* + a trig condition in the PROB cells of Matrix tracks */
+#define VERSION_Q       19u             /* + a trig condition in the PROB cells of Matrix tracks */
+#define VERSION         20u             /* + notes 5-8 of the steps of Poly and Multi tracks */
 #define SECTOR          4096u
 #define SPILL_MAGIC     0x5053584Fu     /* "OXSP": the second sector of a version-12 project that outgrew the first */
 #define EXT_MAGIC       0x5050584Fu     /* "OXPP": a sector of a version-15 project's pattern pool */
@@ -35,7 +36,7 @@ typedef struct __attribute__((packed)) {
 } header_t;
 
 /* The step and pattern as versions 3-11 stored them: the raw structs are read from flash by the old loaders. */
-typedef struct __attribute__((packed)) { uint8_t note[SEQ_POLY], vel, gate, prob; } step_v3_t;
+typedef struct __attribute__((packed)) { uint8_t note[SEQ_POLY_V3], vel, gate, prob; } step_v3_t;
 typedef struct __attribute__((packed)) {
     step_v3_t steps[SEQ_MAX_STEPS];
     uint8_t length, dir, def_vel, def_gate;
@@ -181,7 +182,10 @@ typedef struct __attribute__((packed)) {
 #define H_SIZE        SEQ_TRACKS
 #define R_SIZE        (2u * SEQ_TRACKS * sizeof(seq_out_t))
 #define Q_SIZE        (SEQ_TRACKS * SEQ_MX_CELLS)       /* the PROB cells of each Matrix track, a byte a cell */
-#define MAX_IMAGE12   (MAX_IMAGE11 + X_SIZE + Y_SIZE + Z_SIZE + W_SIZE + V_SIZE + H_SIZE + R_SIZE + Q_SIZE)
+#define NOTES_HI_TRACK (SEQ_MAX_STEPS * (SEQ_POLY - SEQ_POLY_V3))   /* notes 5-8 of each step of a Poly or Multi track */
+#define N_SIZE        (SEQ_TRACKS * NOTES_HI_TRACK)
+static const seq_t *pack_src;           /* the sequencer being saved: notes 5-8 go from it into the image, not through the blob (RAM) */
+#define MAX_IMAGE12   (MAX_IMAGE11 + X_SIZE + Y_SIZE + Z_SIZE + W_SIZE + V_SIZE + H_SIZE + R_SIZE + Q_SIZE + N_SIZE)
 #define MAX_IMAGE     (MAX_IMAGE12 > MAX_IMAGE9 ? MAX_IMAGE12 : MAX_IMAGE9)
 #define PRIM_CAP      (SECTOR - (unsigned)sizeof(header_t))       /* image bytes that fit after the header */
 
@@ -224,7 +228,7 @@ static void normalise(blob_t *b)
     for (int t = 0; t < SEQ_TRACKS; t++) {
         if (!full_notes(b->m.mode[t])) {            /* only the first note of a step is kept */
             for (int i = 0; i < SEQ_MAX_STEPS; i++) {
-                memset(&b->p.base.pat[t].steps[i].note[1], SEQ_NOTE_NONE, SEQ_POLY - 1);
+                memset(&b->p.base.pat[t].steps[i].note[1], SEQ_NOTE_NONE, SEQ_POLY_V3 - 1);
             }
         }
         seq_arp_t *a = &b->m.arp[t];
@@ -377,7 +381,7 @@ static unsigned pack_image(const blob_t *b, uint8_t *out)
         bool full = full_notes(b->m.mode[t]);
         for (int i = 0; i < SEQ_MAX_STEPS; i++) {
             const step_v3_t *st = &p->steps[i];
-            for (int k = 0; k < (full ? SEQ_POLY : 1); k++) {
+            for (int k = 0; k < (full ? SEQ_POLY_V3 : 1); k++) {
                 out[n++] = st->note[k];
             }
             out[n++] = st->vel;
@@ -446,10 +450,20 @@ static unsigned pack_image(const blob_t *b, uint8_t *out)
     if (b->h.version >= VERSION_R) {                                                /* version 18: only when an output is not on its factory routing */
         memcpy(out + n, b->m.outs, R_SIZE); n += R_SIZE;
     }
-    if (b->h.version >= VERSION) {                                                  /* version 19: only when a PROB cell holds a trig condition */
+    if (b->h.version >= VERSION_Q) {                                                /* version 19: only when a PROB cell holds a trig condition */
         for (int t = 0; t < SEQ_TRACKS; t++) {
             if (b->m.mode[t] == SEQ_MODE_MATRIX) {
                 memcpy(out + n, b->m.mx[t].cell[MX_PROB], SEQ_MX_CELLS); n += SEQ_MX_CELLS;
+            }
+        }
+    }
+    if (b->h.version >= VERSION) {                                                  /* version 20: only when a step holds more than 4 notes */
+        for (int t = 0; t < SEQ_TRACKS; t++) {
+            if (full_notes(b->m.mode[t])) {
+                for (int i = 0; i < SEQ_MAX_STEPS; i++) {
+                    memcpy(out + n, pack_src->track[t].pat.steps[i].note + SEQ_POLY_V3, SEQ_POLY - SEQ_POLY_V3);
+                    n += SEQ_POLY - SEQ_POLY_V3;
+                }
             }
         }
     }
@@ -523,6 +537,16 @@ static void unpack_q(const uint8_t *in, blob_t *b)
     }
 }
 
+static unsigned n_len(const uint8_t mode[SEQ_TRACKS])
+{
+    unsigned n = 0;
+    for (int t = 0; t < SEQ_TRACKS; t++) {
+        n += full_notes(mode[t]) ? NOTES_HI_TRACK : 0u;
+    }
+    return n;
+}
+
+
 static void unpack_w(const uint8_t *in, blob_t *b)
 {
     b->m.pat_active = in[0] < SEQ_PATTERNS ? in[0] : 0;
@@ -592,8 +616,8 @@ static void unpack_image10(const uint8_t *in, blob_t *b)
         bool full = full_notes(b->m.mode[t]);
         for (int i = 0; i < SEQ_MAX_STEPS; i++) {
             step_v3_t *st = &p->steps[i];
-            memset(st->note, SEQ_NOTE_NONE, SEQ_POLY);
-            for (int k = 0; k < (full ? SEQ_POLY : 1); k++) {
+            memset(st->note, SEQ_NOTE_NONE, SEQ_POLY_V3);
+            for (int k = 0; k < (full ? SEQ_POLY_V3 : 1); k++) {
                 st->note[k] = in[n++];
             }
             st->vel = in[n++];
@@ -793,14 +817,16 @@ static bool all_ff(const uint8_t *p, unsigned n)
  * `full` reads the whole sector to be sure it is blank. Listing skips that (reading 160 KB takes
  * ~300 ms on this flash) and only looks at the first 256 bytes; saving always does the full check.
  */
+static uint8_t classify_buf[MAX_IMAGE];             /* the image being checked (only one version branch runs at a time) */
+
 static sec_kind_t classify(uint32_t addr, uint32_t spill, uint32_t ext, blob_t *b, bool full)
 {
     memset(b, 0, sizeof(*b));
     default_fx(&b->m);
     storage_read(addr, &b->h, sizeof(b->h));
     if (b->h.magic == MAGIC) {
-        if (b->h.version == VERSION || b->h.version == VERSION_R || b->h.version == VERSION_H || b->h.version == VERSION_V || b->h.version == VERSION_W || b->h.version == VERSION_Z || b->h.version == VERSION_Y || b->h.version == VERSION_X || b->h.version == VERSION_DIV || b->h.version == VERSION_FX) {
-            static uint8_t raw10[MAX_IMAGE];
+        if (b->h.version == VERSION || b->h.version == VERSION_Q || b->h.version == VERSION_R || b->h.version == VERSION_H || b->h.version == VERSION_V || b->h.version == VERSION_W || b->h.version == VERSION_Z || b->h.version == VERSION_Y || b->h.version == VERSION_X || b->h.version == VERSION_DIV || b->h.version == VERSION_FX) {
+            uint8_t *raw10 = classify_buf;
             read_image(addr, spill, 0, raw10, FIXED10_SIZE);
             const uint8_t *modes = raw10 + HEAD10_SIZE;
             for (int t = 0; t < SEQ_TRACKS; t++) {
@@ -810,7 +836,7 @@ static sec_kind_t classify(uint32_t addr, uint32_t spill, uint32_t ext, blob_t *
             }
             unsigned total = image10_len(modes) + (b->h.version >= VERSION_DIV ? EXT_SIZE : 0)
                              + (b->h.version >= VERSION_X ? X_SIZE : 0) + (b->h.version >= VERSION_Y ? Y_SIZE : 0) + (b->h.version >= VERSION_Z ? z_len(modes) : 0)
-                             + (b->h.version >= VERSION_W ? W_SIZE : 0) + (b->h.version >= VERSION_V ? V_SIZE : 0) + (b->h.version >= VERSION_H ? H_SIZE : 0) + (b->h.version >= VERSION_R ? R_SIZE : 0) + (b->h.version >= VERSION ? q_len(modes) : 0);
+                             + (b->h.version >= VERSION_W ? W_SIZE : 0) + (b->h.version >= VERSION_V ? V_SIZE : 0) + (b->h.version >= VERSION_H ? H_SIZE : 0) + (b->h.version >= VERSION_R ? R_SIZE : 0) + (b->h.version >= VERSION_Q ? q_len(modes) : 0) + (b->h.version >= VERSION ? n_len(modes) : 0);
             if (total > MAX_IMAGE || (b->h.version < VERSION_X && total > PRIM_CAP)) {
                 return SEC_STALE;
             }
@@ -849,7 +875,7 @@ static sec_kind_t classify(uint32_t addr, uint32_t spill, uint32_t ext, blob_t *
                     if (b->h.version >= VERSION_R) {
                         memcpy(b->m.outs, raw10 + after_v + H_SIZE, R_SIZE);
                     }
-                    if (b->h.version >= VERSION) {
+                    if (b->h.version >= VERSION_Q) {
                         unpack_q(raw10 + after_v + H_SIZE + R_SIZE, b);
                     }
                     if (b->m.mtail_len > SEQ_MOD_TAIL_MAX || (b->m.mtail_len && b->m.ext_len < EXT_TABLE + b->m.mtail_len)) {
@@ -867,7 +893,7 @@ static sec_kind_t classify(uint32_t addr, uint32_t spill, uint32_t ext, blob_t *
             return SEC_VALID;
         }
         if (b->h.version == VERSION_OCT || b->h.version == VERSION_MX) {
-            static uint8_t raw[MAX_IMAGE];
+            uint8_t *raw = classify_buf;
             unsigned fixed = sizeof(payload_t) + FIXED8_SIZE;
             storage_read(addr + sizeof(header_t), raw, fixed);
             uint8_t *modes = raw + sizeof(payload_t);
@@ -1158,13 +1184,22 @@ persist_result_t persist_save(int slot, const char *name, const seq_t *s, const 
             uses_cond |= s->track[t].mx.cell[MX_PROB][i] >= SEQ_COND_BASE;
         }
     }
-    b.h.version = uses_cond ? VERSION : uses_outs ? VERSION_R : uses_harm ? VERSION_H : uses_lanes ? VERSION_V : uses_patterns ? VERSION_W : VERSION_Z;   /* a project that uses neither stays a version-14 one */
+    bool uses_hi = false;
+    for (int t = 0; t < SEQ_TRACKS; t++) {
+        for (int i = 0; full_notes(s->track[t].mode) && i < SEQ_MAX_STEPS; i++) {
+            for (int k = SEQ_POLY_V3; k < SEQ_POLY; k++) {
+                uses_hi |= s->track[t].pat.steps[i].note[k] != SEQ_NOTE_NONE;
+            }
+        }
+    }
+    b.h.version = uses_hi ? VERSION : uses_cond ? VERSION_Q : uses_outs ? VERSION_R : uses_harm ? VERSION_H : uses_lanes ? VERSION_V : uses_patterns ? VERSION_W : VERSION_Z;   /* a project that uses neither stays a version-14 one */
     if (b.h.version < VERSION_V) {
         memset(b.m.route, 0, sizeof(b.m.route));
     }
     b.h.counter = highest_counter() + 1;
     normalise(&b);
     static uint8_t image[MAX_IMAGE];
+    pack_src = s;
     unsigned image_len = pack_image(&b, image);
     b.h.crc = persist_crc32(image, image_len);
 
@@ -1218,7 +1253,7 @@ static void pat_to_blob(blob_t *b, int t, const seq_pattern_t *p)
     pattern_v3_t *d = &b->p.base.pat[t];
     for (int i = 0; i < SEQ_MAX_STEPS; i++) {
         const seq_step_t *st = &p->steps[i];
-        memcpy(d->steps[i].note, st->note, SEQ_POLY);
+        memcpy(d->steps[i].note, st->note, SEQ_POLY_V3);
         d->steps[i].vel = st->vel;
         d->steps[i].gate = st->gate;
         d->steps[i].prob = st->prob;
@@ -1236,7 +1271,8 @@ static void pat_from_blob(seq_pattern_t *p, const blob_t *b, int t)
     const pattern_v3_t *d = &b->p.base.pat[t];
     for (int i = 0; i < SEQ_MAX_STEPS; i++) {
         seq_step_t *st = &p->steps[i];
-        memcpy(st->note, d->steps[i].note, SEQ_POLY);
+        memcpy(st->note, d->steps[i].note, SEQ_POLY_V3);
+        memset(st->note + SEQ_POLY_V3, SEQ_NOTE_NONE, SEQ_POLY - SEQ_POLY_V3);   /* notes 5-8 come later, from version 20 */
         st->vel = d->steps[i].vel;
         st->gate = d->steps[i].gate;
         st->prob = d->steps[i].prob;
@@ -1403,6 +1439,23 @@ persist_result_t persist_load(int slot, seq_t *s, persist_settings_t *set, char 
     }
     s->song.once = s->song.once ? 1 : 0;
     seq_song_restart(s);
+    if (best.h.version >= VERSION) {                /* notes 5-8 of Poly and Multi steps: read straight from the sector (it passed its checksum) */
+        static uint8_t hi[NOTES_HI_TRACK];
+        unsigned off = image10_len(best.m.mode) + EXT_SIZE + X_SIZE + Y_SIZE + z_len(best.m.mode) + W_SIZE + V_SIZE + H_SIZE + R_SIZE + q_len(best.m.mode);
+        for (int t = 0; t < SEQ_TRACKS; t++) {
+            if (!full_notes(best.m.mode[t])) {
+                continue;
+            }
+            read_image(sector_addr(slot, sc.newest), spill_addr(slot, sc.newest), off, hi, NOTES_HI_TRACK);
+            off += NOTES_HI_TRACK;
+            for (int i = 0; i < SEQ_MAX_STEPS; i++) {
+                for (int k = 0; k < SEQ_POLY - SEQ_POLY_V3; k++) {
+                    uint8_t v = hi[i * (SEQ_POLY - SEQ_POLY_V3) + k];
+                    s->track[t].pat.steps[i].note[SEQ_POLY_V3 + k] = v > 127 ? SEQ_NOTE_NONE : v;
+                }
+            }
+        }
+    }
     s->opts = best.m.opts;
     for (int o = 0; o < SEQ_TRACKS; o++) {          /* the CV / gate assignment: the factory routing in projects older than version 18 */
         s->cvo[o] = best.m.outs[o];

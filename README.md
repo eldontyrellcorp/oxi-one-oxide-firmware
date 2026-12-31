@@ -14,7 +14,7 @@ an LFO, live recording, per-track clock division, a song arranger, 20 named proj
 | | |
 |---|---|
 | Hardware | OXI ONE **MK1** only (the MKII has different hardware) |
-| Version | OXIDE 2.1 (shown in the Config menu as `OXIDE2.1`) |
+| Version | OXIDE 2.2 (shown in the Config menu as `OXIDE2.2`) |
 | Size | about 75 KB of the unit's flash |
 | Language | C (GNU C11), no RTOS, no dynamic memory |
 | Tests | host-side unit tests for the engine, the saved-project format, undo and Euclid (see [Development](#development)) |
@@ -62,7 +62,7 @@ are not photos of the unit.)*
 - **8 tracks**, each up to **64 steps** (4 pages of 16) with its own length, direction (forward, reverse,
   ping-pong, random), MIDI channel, mode, arpeggiator, LFO and clock division. Tracks of different lengths or
   divisions drift against each other.
-- A step holds up to **4 notes**, a velocity, a gate length (up to 4 steps, so notes can be tied) and a probability or **trig condition** (1:2, 1ST, PRE, NEI, FILL...).
+- A step holds up to **8 notes** (all 8 lanes of a Multitrack can hit together), a velocity, a gate length (up to 4 steps, so notes can be tied) and a probability or **trig condition** (1:2, 1ST, PRE, NEI, FILL...).
 - **Six track modes**, chosen per track like on the official firmware: **Mono** (default), **Poly**, **Chord**,
   **Multitrack** (a drum machine with 8 lanes), **Stochastic** (evolving, probabilistic melodies) and **Matriceal**
   (five 4x4 matrices of different lengths and speeds).
@@ -182,7 +182,7 @@ Your official projects are not touched by either firmware switch (see the flash 
 - **Header:** the selected track (`T1`), play/stop, tempo, the track's **mode** (MONO, POLY, CHORD, MULTI, STOCH, MATRIX),
   and eight small boxes for the tracks (solid = selected, a dash = muted). The clock source is shown by the **Sync** LED
   (lit when the clock is external) and in Config or on the Shift + Division screen.
-- **Overview:** the whole selected track at a glance (notes by pitch, up to 4 per step), the playhead, and a bar under
+- **Overview:** the whole selected track at a glance (notes by pitch, up to 8 per step), the playhead, and a bar under
   the 16 steps currently on the pads. In Matriceal mode it shows the five matrices instead.
 - **Info line:** scale and page, or the held step's notes, or the Euclid pattern, or `SONG 2/4  BAR 3/4` while a song plays.
   Messages ("TRANSPOSE +1", "ARP ON", "SAVED 03 ACID") appear here too.
@@ -296,7 +296,7 @@ selected: select the track first, then open the menu. The header shows the mode.
 | Mode | What a step holds |
 |---|---|
 | **MONO** (default) | One note. Tapping a pad puts that note on the step, replacing the old one; tapping the same note clears it |
-| **POLY** | Up to 4 notes, tapped one by one |
+| **POLY** | Up to 8 notes, tapped one by one |
 | **CHORD** | One root note; the notes that play are built from the track's chord settings |
 | **MULTI** | A drum machine: each pad row is a lane with its own note |
 | **STOCH** | One note per step like Mono, but the pattern evolves while it plays |
@@ -323,7 +323,7 @@ can have its **own MIDI channel** (**LANE n CHAN**, 1-16, or TRACK to use the tr
 the first of their channels). The track keeps one gate/CV output (CV follows the lowest note hit). Pad presses audition the
 lane's note.
 
-- At most **4 lanes can hit on the same step** (a step stores 4 slots).
+- **All 8 lanes can hit on the same step** (a step stores 8 slots; Poly steps hold 8 notes too). A project that uses more than 4 on a step is saved in file version 20, which an older OXIDE cannot read; other projects keep their older format.
 - Steps store lane numbers, so changing a lane's note re-pitches everything on it, and **Transpose and Euclid are refused**
   ("NOT IN MULTI"). Notes placed before switching a pitched track to MULTI are not lanes: they stay stored and silent.
 
@@ -759,7 +759,7 @@ track** come first, then the global rows.
 | | BT IN/OUT | Bytes received from and sent to the Bluetooth chip (last three digits), to check the link |
 | | REC COUNT, COUNT CLICK, CLICK NOTE | Count-in before recording: OFF, 1, 2 or 4 bars; a MIDI metronome on channel 10 (OFF / MIDI 10); and its note (0-127, default 37, sounds when you change it). Saved with the project |
 | | PAD LEDS, BUTTON LED, SCREEN | Brightness (pads 10-100 %, buttons 0-7, screen 1-16), saved with the project |
-| | FIRMWARE | `OXIDE2.1` |
+| | FIRMWARE | `OXIDE2.2` |
 
 ---
 
@@ -777,7 +777,7 @@ track** come first, then the global rows.
 
 The OXI ONE MK1 has a separate Bluetooth chip (a Nordic nRF52832). The firmware it ships with does not talk to OXIDE, so OXIDE works with the open Bluetooth MIDI firmware of the OXI ONE SDK (`examples/ble_midi`, which makes the unit a standard **BLE-MIDI** device called **OXI ONE Custom** that macOS, iOS, Android and Windows apps can use). Installing it replaces the chip's own firmware: go back by installing OXI's official firmware again.
 
-1. Put the unit in bootloader mode and, in the OXIDE Installer (1.1 or newer), press **Bluetooth chip...** and confirm: it downloads `OXIDE-BT-chip-2.1.zip` from the release and installs the updater inside (by hand: unzip it and use **Use a file...** on the `.syx`, or the `.bin` with `oxi_flash_raw.py`). It writes the Bluetooth chip and shows DONE; press **Shift** on the unit to return to bootloader mode.
+1. Put the unit in bootloader mode and, in the OXIDE Installer (1.1 or newer), press **Bluetooth chip...** and confirm: it downloads `OXIDE-BT-chip-2.2.zip` from the release and installs the updater inside (by hand: unzip it and use **Use a file...** on the `.syx`, or the `.bin` with `oxi_flash_raw.py`). It writes the Bluetooth chip and shows DONE; press **Shift** on the unit to return to bootloader mode.
 2. Install OXIDE as usual.
 3. In **Config**, turn **BLUETOOTH** to ON, and connect from your computer or phone (macOS: Audio MIDI Setup > Bluetooth Configuration; iOS and Android: a BLE-MIDI app).
 
@@ -850,7 +850,7 @@ The image is variable length so that a full 8-track project fits:
 | 7 | stochastic settings |
 | 8 | matriceal matrices (packed 3 bits per cell) |
 | 9 | an octave for each NOTE-matrix cell |
-| 10 | arpeggiator and LFO; steps of Mono, Chord, Stoch and Matrix tracks keep **one note** (Poly and Multi keep four) |
+| 10 | arpeggiator and LFO; steps of Mono, Chord, Stoch and Matrix tracks keep **one note** (Poly and Multi keep four; version 20 adds notes 5-8) |
 | 11 | clock division, lane MIDI channels, stochastic ranges, the song, sync options |
 | 12 | ratchet and lock per step; humanize, track swing, CV mode and lock CC per track; song transpose, jump and once; the spill sector |
 | 13 | bank select (MSB, LSB) and program per track |
@@ -860,6 +860,7 @@ The image is variable length so that a full 8-track project fits:
 | 17 | the harmonizer source of each track (8 bytes; written only when a track harmonizes) |
 | 18 | the CV and gate assignment of the 8 + 8 outputs (written only when one is not on its factory routing) |
 | 19 | the PROB cells of Matrix tracks with their trig conditions (a byte a cell; written only when a cell holds a condition) |
+| 20 | notes 5-8 of every step of Poly and Multi tracks (written only when a step holds more than 4 notes; an older OXIDE cannot read such a project) |
 
 **All older versions still load** (missing settings take their defaults). Lane notes and matrices are only kept for tracks that are in
 that mode when you save; the extra notes of a non-Poly track are not kept. The format code is `src/persist.c`.
@@ -946,7 +947,7 @@ unit's state and the last crash. Build with `-DOXIDE_DEBUG=OFF` to leave it out.
 - A pattern holds steps and matrices, not settings: track modes, chords, arp, LFO and the like are the same in every pattern, and a mode change affects all of them.
 - An output carries one thing at a time: its pitch, velocity, envelope, a modulation (CV/Gate assignment, or CV MODE), or a modulation lane. Modulation lanes have no smoothing of their own on MIDI beyond the SMOOTH glide, and the four encoders are not live macros outside the modulation page.
 - A ratchet plays the step's notes together (a chord is not strummed again on the repeats); an arpeggiator ignores ratchets.
-- At most 4 notes per step, 8 tracks, 64 steps per track, 16 patterns per project (36 KB of pattern memory), 20 projects, 32 song sections.
+- At most 8 notes per step, 8 tracks, 64 steps per track, 16 patterns per project (36 KB of pattern memory), 20 projects, 32 song sections.
 - Only the **OXI ONE MK1** is supported.
 - OXIDE has been tested on one unit; the newest features (ratchets, locks, humanize, CV modulation, the song's transpose, jump and once, and the two-sector project format) have had the least hardware testing.
 

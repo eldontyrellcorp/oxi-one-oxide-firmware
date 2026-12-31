@@ -16,7 +16,8 @@
 
 #define SEQ_TRACKS      8
 #define SEQ_MAX_STEPS   64
-#define SEQ_POLY        4           /* notes per step */
+#define SEQ_POLY        8           /* notes per step (Poly and Multi: all 8 lanes can hit together) */
+#define SEQ_POLY_V3     4           /* the notes per step that the older saved formats hold */
 #define SEQ_PPQN        96
 #define SEQ_STEP_TICKS  24
 #define SEQ_NOTE_NONE   0xFF
@@ -459,7 +460,7 @@ bool seq_pattern_wipe(seq_t *s, int n);                     /* make the pattern 
 bool seq_pattern_used(const seq_t *s, int n);               /* holds any notes or locks */
 unsigned seq_pattern_pack(const seq_t *s, uint8_t *out);    /* the live pattern, packed (at most SEQ_PAT_MAX bytes) */
 bool seq_pattern_unpack(seq_t *s, const uint8_t *in, unsigned len);
-#define SEQ_PAT_MAX         (SEQ_TRACKS * (14u + SEQ_MAX_STEPS * 9u + 90u + 1u + SEQ_MODL * (2u + SEQ_MOD_STEPS)))
+#define SEQ_PAT_MAX         (SEQ_TRACKS * (14u + SEQ_MAX_STEPS * 13u + 90u + 1u + SEQ_MODL * (2u + SEQ_MOD_STEPS)))
 /* A pool read back from the flash must hold together before it is used. */
 bool seq_bank_valid(const seq_bank_t *b);
 

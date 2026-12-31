@@ -873,6 +873,38 @@ int main(void)
         assert(persist_delete(16) == PERSIST_OK);
     }
 
+    /* Steps with more than 4 notes (Poly chords, all 8 Multi lanes) survive a save and a load, and a pattern pack */
+    {
+        seq_t ha, hb;
+        seq_init(&ha, (seq_io_t){on, off, 0, 0});
+        seq_init(&hb, (seq_io_t){on, off, 0, 0});
+        ha.track[1].mode = SEQ_MODE_POLY;
+        for (int n = 0; n < 6; n++) seq_step_toggle(&ha.track[1].pat, 2, (uint8_t)(60 + n));
+        ha.track[5].mode = SEQ_MODE_MULTI;
+        for (int l = 0; l < SEQ_LANES; l++) seq_step_toggle(&ha.track[5].pat, 7, (uint8_t)l);
+        seq_step_toggle(&ha.track[5].pat, 8, 3);
+        assert(persist_save(15, "WIDE", &ha, &set) == PERSIST_OK);
+        assert(persist_load(15, &hb, &got, name) == PERSIST_OK);
+        for (int n = 0; n < 6; n++) assert(seq_step_find(&hb.track[1].pat.steps[2], (uint8_t)(60 + n)) >= 0);
+        for (int l = 0; l < SEQ_LANES; l++) assert(seq_step_find(&hb.track[5].pat.steps[7], (uint8_t)l) >= 0);
+        assert(seq_step_find(&hb.track[5].pat.steps[8], 3) >= 0 && seq_step_find(&hb.track[5].pat.steps[8], 4) < 0);
+        assert(persist_delete(15) == PERSIST_OK);
+        /* loading an older project over a wide one leaves no stale notes 5-8 */
+        assert(persist_save(15, "NARROW", &hb, &set) == PERSIST_OK);
+        seq_t hc;
+        seq_init(&hc, (seq_io_t){on, off, 0, 0});
+        hc.track[1].mode = SEQ_MODE_POLY;
+        for (int n = 0; n < 8; n++) seq_step_toggle(&hc.track[1].pat, 5, (uint8_t)(40 + n));
+        assert(persist_load(15, &hc, &got, name) == PERSIST_OK);
+        assert(seq_step_empty(&hc.track[1].pat.steps[5]));
+        assert(persist_delete(15) == PERSIST_OK);
+        static uint8_t pk[SEQ_PAT_MAX];
+        unsigned pn = seq_pattern_pack(&ha, pk);
+        assert(seq_pattern_unpack(&hb, pk, pn));
+        for (int l = 0; l < SEQ_LANES; l++) assert(seq_step_find(&hb.track[5].pat.steps[7], (uint8_t)l) >= 0);
+        for (int n = 0; n < 6; n++) assert(seq_step_find(&hb.track[1].pat.steps[2], (uint8_t)(60 + n)) >= 0);
+    }
+
     /* Everything stayed inside the project area: 160 KB at 0x4C0000 and the same again for spill sectors, nowhere else
      * (the official firmware's data is below 0x240000 and in a few sectors near the end of the 8 MB). */
     assert(stub_lowest_touched >= 0x4C0000u && stub_highest_touched <= 0x4C0000u + 80 * 4096 + PROJECT_EXT_SIZE);
