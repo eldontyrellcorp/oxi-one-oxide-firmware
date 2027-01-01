@@ -127,6 +127,9 @@ static uint8_t kbd_layout = KL_SCALE;
 static bool arp_down, arp_turned, lfo_down, lfo_turned;
 /* Division works the same way: held, Enc1 edits the selected track's clock division; with Shift, the encoders edit the sync settings. */
 static bool div_down, div_turned, clk_down, clk_turned;
+/* Random too: a tap rolls; held, the encoders set what the roll draws (all tracks, not saved). */
+static bool rnd_down, rnd_turned;
+static seq_rnd_t rnd_set = {SEQ_RND_AUTO, 1, 70, 127};
 
 /* Record (the Rec button): notes played on the pads in Keyboard view, or on a MIDI keyboard, go into the steps. */
 static bool rec_armed;
@@ -1525,7 +1528,7 @@ static void menu_text(int i, char *name, char *value, char *section)
         break;
     default:
         snprintf(name, 12, "FIRMWARE");
-        snprintf(value, 9, "OXIDE2.3");
+        snprintf(value, 9, "OXIDE2.4");
         break;
     }
     snprintf(section, 12, "%s", sec);
@@ -1696,7 +1699,7 @@ static void menu_change(int i, int d)
         grid_open = true;
         grid_serial = true;
         grid_rx = grid_tx = 0;
-        mext_init(&grid_mext, "OXIDE2.3");
+        mext_init(&grid_mext, "OXIDE2.4");
         kbd_release_all();
         held.valid = false;
         monome_usb_enable(true);
@@ -3446,22 +3449,24 @@ static void randomize_track(void)
         seq_stoch_fill(&seq, cur);
         return;
     }
-    seq_pattern_t *p = cur_pat();
-    int density = 35 + (int)(seq_random(&seq) % 30);
-    for (int i = 0; i < p->length; i++) {
-        seq_step_t *st = &p->steps[i];
-        memset(st->note, SEQ_NOTE_NONE, SEQ_POLY);
-        if ((int)(seq_random(&seq) % 100) < density) {
-            int n = multi_track() ? (int)(seq_random(&seq) % SEQ_LANES)
-                                  : deg_note(base_deg + (int)(seq_random(&seq) % PADS_ROWS));
-            if (n <= 127) {
-                st->note[0] = (uint8_t)n;
-            }
-            st->vel = (uint8_t)(70 + seq_random(&seq) % 58);
-            st->gate = p->def_gate;
-            st->prob = 100;
-        }
+    uint8_t pool[32];           /* the lanes, or the notes of the pad rows on screen */
+    int n = multi_track() ? SEQ_LANES : PADS_ROWS;
+    for (int i = 0; i < n; i++) {
+        int note = multi_track() ? i : deg_note(base_deg + i);
+        pool[i] = (uint8_t)(note > 127 ? SEQ_NOTE_NONE : note);
     }
+    seq_rnd_t r = rnd_set;
+    if (!multi_track()) {
+        r.max_notes = 1;
+    }
+    seq_random_fill(&seq, cur_pat(), &r, pool, n);
+}
+
+static void random_roll(void)
+{
+    euclid_mode = false;
+    snapshot();
+    randomize_track();
 }
 
 static void clear_track(void)
@@ -3787,10 +3792,11 @@ static void on_button(button_t b)
             } else {
                 euclid_enter();
             }
+        } else if (matrix_track() || seq.track[cur].mode == SEQ_MODE_STOCH) {
+            random_roll();                      /* they have their own settings */
         } else {
-            euclid_mode = false;
-            snapshot();
-            randomize_track();
+            rnd_down = true;                    /* rolls on release, unless the encoders were turned */
+            rnd_turned = false;
         }
         break;
     case BTN_COPY: {
@@ -3870,7 +3876,12 @@ static void on_button_release(button_t b)
 {
     seq_track_t *tk = &seq.track[cur];
     char msg[24];
-    if (b == BTN_ARP && arp_down) {
+    if (b == BTN_RANDOM && rnd_down) {
+        rnd_down = false;
+        if (!rnd_turned) {
+            random_roll();
+        }
+    } else if (b == BTN_ARP && arp_down) {
         arp_down = false;
         if (!arp_turned) {
             if (tk->mode == SEQ_MODE_MULTI || tk->mode == SEQ_MODE_MATRIX) {
@@ -3926,6 +3937,23 @@ static void fx_encoders(void)
             case 1: a->rate = (uint8_t)clampi(a->rate + d, 0, SEQ_ARP_RATES - 1); break;
             case 2: a->octaves = (uint8_t)clampi(a->octaves + d, 1, 4); break;
             default: a->len = (uint8_t)clampi(a->len + d, 0, SEQ_ARP_LEN_NEXT); break;
+            }
+        } else if (rnd_down) {
+            if (i == 1 && !multi_track()) {
+                continue;                       /* lanes: Multi only */
+            }
+            poke(i);
+            rnd_turned = true;
+            switch (i) {
+            case 0: {                           /* AUTO sits below 0 %; 5 % a click */
+                int v = rnd_set.density < 0 ? -5 : rnd_set.density;
+                v = clampi(v + d * 5, -5, 100);
+                rnd_set.density = (int8_t)(v < 0 ? SEQ_RND_AUTO : v);
+                break;
+            }
+            case 1: rnd_set.max_notes = (uint8_t)clampi(rnd_set.max_notes + d, 1, SEQ_LANES); break;
+            case 2: rnd_set.vel_lo = (uint8_t)clampi(rnd_set.vel_lo + d * 2, 1, rnd_set.vel_hi); break;
+            default: rnd_set.vel_hi = (uint8_t)clampi(rnd_set.vel_hi + d * 2, rnd_set.vel_lo, 127); break;
             }
         } else if (lfo_down) {
             poke(i);
@@ -4029,7 +4057,7 @@ static void on_encoders(void)
         return;
     }
     bool shift = button_pressed(BTN_SHIFT);
-    if (clk_down || (!shift && (arp_down || lfo_down || div_down))) {
+    if (clk_down || (!shift && (arp_down || lfo_down || div_down || rnd_down))) {
         fx_encoders();
         return;
     }
@@ -4235,6 +4263,21 @@ static void fill_cells(ui_model_t *m, bool shift)
         snprintf(m->value[1], 9, "%s", seq_arp_rate_name(a->rate));
         snprintf(m->value[2], 9, "%d", a->octaves);
         arp_len_text(m->value[3], a->len);
+    } else if (!shift && rnd_down) {
+        static const char *const rnd_l[4] = {"DENS", "LANES", "VEL LO", "VEL HI"};
+        memcpy(m->label, rnd_l, sizeof(rnd_l));
+        if (rnd_set.density < 0) {
+            snprintf(m->value[0], 9, "AUTO");
+        } else {
+            snprintf(m->value[0], 9, "%d%%", rnd_set.density);
+        }
+        if (multi_track()) {
+            snprintf(m->value[1], 9, "%d", rnd_set.max_notes);
+        } else {
+            m->label[1] = NULL;
+        }
+        snprintf(m->value[2], 9, "%d", rnd_set.vel_lo);
+        snprintf(m->value[3], 9, "%d", rnd_set.vel_hi);
     } else if (!shift && lfo_down) {
         static const char *const lfo_l[4] = {"SHAPE", "RATE", "DEPTH", "DEST"};
         const seq_lfo_t *l = &seq.track[cur].lfo;
@@ -4372,6 +4415,8 @@ static void build_model(ui_model_t *m, uint32_t now)
         asg_info(m->info, sizeof(m->info));
     } else if (perf_open) {
         perf_info(m->info, sizeof(m->info));
+    } else if (rnd_down) {
+        snprintf(m->info, sizeof(m->info), "RANDOM SETTINGS");
     } else if (arp_down || lfo_down || div_down || clk_down) {
         const seq_track_t *tk = &seq.track[cur];
         if (clk_down) {

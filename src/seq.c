@@ -1548,6 +1548,38 @@ static int mx_pitch(const seq_t *s, int t, int degree, int octaves)
     return seq_mx_root_note(s, t) + 12 * oct + off[idx];
 }
 
+void seq_random_fill(seq_t *s, seq_pattern_t *p, const seq_rnd_t *r, const uint8_t *pool, int n)
+{
+    int density = r->density >= 0 ? r->density : 35 + (int)(seq_random(s) % 30);
+    for (int i = 0; i < p->length; i++) {
+        seq_step_t *st = &p->steps[i];
+        memset(st->note, SEQ_NOTE_NONE, SEQ_POLY);
+        if (n <= 0 || (int)(seq_random(s) % 100) >= density) {
+            continue;
+        }
+        int want = r->max_notes > 1 ? 1 + (int)(seq_random(s) % r->max_notes) : 1;
+        int got = 0;
+        uint32_t used = 0;
+        want = want > n ? n : want;
+        want = want > SEQ_POLY ? SEQ_POLY : want;
+        for (int k = 0; k < want; k++) {
+            int pick = (int)(seq_random(s) % (uint32_t)n);
+            if (want > 1) {                     /* different notes: move on to the next unused one */
+                while (used & (1u << pick)) {
+                    pick = (pick + 1) % n;
+                }
+                used |= 1u << pick;
+            }
+            if (pool[pick] <= 127) {
+                st->note[got++] = pool[pick];
+            }
+        }
+        st->vel = (uint8_t)(r->vel_lo + seq_random(s) % (uint32_t)(r->vel_hi - r->vel_lo + 1));
+        st->gate = p->def_gate;
+        st->prob = 100;
+    }
+}
+
 void seq_mx_randomize(seq_t *s, int t, int which)
 {
     seq_matrix_t *m = &s->track[t].mx;

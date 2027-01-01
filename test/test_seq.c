@@ -504,6 +504,38 @@ int main(void)
     xt->mx.len[MX_VELOCITY] = 4; xt->mx.speed[MX_VELOCITY] = 2;      /* /2: a cell every 48 ticks */
     run(&s, 48 * 5);
     assert(seq_mx_index(&s, 0, MX_VELOCITY) == 1 && seq_mx_index(&s, 0, MX_NOTE) == (48 * 5 / 24) % 16);
+    /* Random fill: density, notes per step and velocity follow the settings */
+    {
+        static const uint8_t pool[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+        seq_pattern_t p = s.track[0].pat;
+        p.length = 64;
+        seq_rnd_t r = {0, 8, 90, 100};
+        seq_random_fill(&s, &p, &r, pool, 8);
+        for (int i = 0; i < 64; i++) {
+            assert(seq_step_empty(&p.steps[i]));
+        }
+        r.density = 100;
+        int most = 0;
+        for (int roll = 0; roll < 20; roll++) {
+            seq_random_fill(&s, &p, &r, pool, 8);
+            for (int i = 0; i < 64; i++) {
+                int count = 0;
+                unsigned seen = 0;
+                for (int k = 0; k < SEQ_POLY; k++) {
+                    uint8_t v = p.steps[i].note[k];
+                    if (v != SEQ_NOTE_NONE) {
+                        assert(v < 8 && !(seen & (1u << v)));
+                        seen |= 1u << v;
+                        count++;
+                    }
+                }
+                assert(count >= 1 && p.steps[i].vel >= 90 && p.steps[i].vel <= 100);
+                most = count > most ? count : most;
+            }
+        }
+        assert(most == 8);
+    }
+
     /* randomize stays inside the levels */
     seq_mx_randomize(&s, 0, MX_NOTE);
     for (int i = 0; i < 16; i++) assert(seq_mx_clean(MX_NOTE, xt->mx.cell[MX_NOTE][i]) == xt->mx.cell[MX_NOTE][i]);

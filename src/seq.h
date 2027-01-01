@@ -468,6 +468,16 @@ bool seq_bank_valid(const seq_bank_t *b);
 void seq_stoch_roll_step(seq_t *s, int t, int step);
 void seq_stoch_fill(seq_t *s, int t);
 
+/* The Random button on a step track. */
+typedef struct {
+    int8_t density;             /* chance of a step getting notes, 0-100 %; SEQ_RND_AUTO = 35-64 %, drawn per roll */
+    uint8_t max_notes;          /* 1..SEQ_POLY: each filled step gets 1..this many different notes of the pool */
+    uint8_t vel_lo, vel_hi;     /* velocity range, 1-127 */
+} seq_rnd_t;
+#define SEQ_RND_AUTO (-1)
+/* Rewrites every step within the length with notes drawn from pool[0..n-1] (values above 127 are never placed). */
+void seq_random_fill(seq_t *s, seq_pattern_t *p, const seq_rnd_t *r, const uint8_t *pool, int n);
+
 /* A cell value made valid: levels 0-7, and only the NOTE matrix may carry an octave (0-2, bits 3-4)
  * and a ratchet code (0-7, bits 5-7: OFF 2X 3X 4X 2X+ 4X+ 2X- 4X-). A PROB cell is a level 0-7 (a percentage), or a
  * trig condition code (SEQ_COND_BASE..SEQ_COND_MAX: 1:2, 1ST, PRE, NEI ...) which the percentage levels cannot reach. */

@@ -14,7 +14,7 @@ an LFO, live recording, per-track clock division, a song arranger, 20 named proj
 | | |
 |---|---|
 | Hardware | OXI ONE **MK1** only (the MKII has different hardware) |
-| Version | OXIDE 2.3 (shown in the Config menu as `OXIDE2.3`) |
+| Version | OXIDE 2.4 (shown in the Config menu as `OXIDE2.4`) |
 | Size | about 75 KB of the unit's flash |
 | Language | C (GNU C11), no RTOS, no dynamic memory |
 | Tests | host-side unit tests for the engine, the saved-project format, undo and Euclid (see [Development](#development)) |
@@ -80,7 +80,8 @@ are not photos of the unit.)*
 - **Harmonizer:** a track's notes snap to the chord another track played last (set per track in the Config menu).
 - **20 named projects** with an on-screen pad keyboard for naming, and **delete** (a project may use two flash sectors).
 - **10 levels of undo and redo.**
-- Euclidean pattern generator, range fill, page copy/paste/duplicate, transpose (track or page), random.
+- Euclidean pattern generator, range fill, page copy/paste/duplicate, transpose (track or page).
+- **Random fill** with adjustable density, lanes per step (Multi) and velocity range (hold Random + encoders).
 - Scale quantisation (12 scales, any root), swing, **internal / MIDI / jack (4 or 24 PPQN)** clock, configurable
   clock-out rate and MIDI clock/start-stop output.
 - **CV and gate on all 8 outputs** (1 V/oct pitch; 5 V or 10 V gates), MIDI out on USB and TRS, and a **CV/Gate assignment page** like the original firmware's: every output picks its source track and its mode (pitch, velocity, envelope, modulation; gate, trigger, clock, accent, threshold).
@@ -234,7 +235,8 @@ Your official projects are not touched by either firmware switch (see the flash 
 | **Shift + Copy**, **Shift + Paste** | Copy the 16 steps on the pads (a page) / paste them onto the page you are viewing, on any track. The page clipboard is separate from the track clipboard |
 | **Shift + Init** (x2) | Duplicate: copy the viewed page onto the next one and lengthen the track to include it. Asks first if that page has notes |
 | **Init** | Clear the track (asks first; Undo brings it back) |
-| **Random** | Fill the track with random notes in the scale (in Matrix mode: re-roll the selected matrix; in Stoch mode: re-roll from the track's stochastic settings) |
+| **Random** | Tap: fill the track with random notes in the scale, or random lanes in Multi (in Matrix mode: re-roll the selected matrix; in Stoch mode: re-roll from the track's stochastic settings) |
+| **Hold Random** + encoders | Set what the next tap draws (Mono, Poly, Chord, Multi): **Enc 1** density (AUTO = 35-64 %, or 0-100 %), **Enc 2** most lanes per step, 1-8 (Multi only), **Enc 3 / 4** lowest / highest velocity. Letting go after turning does not roll. Shared by all tracks, not saved |
 | **Shift + Random** | Euclidean mode on/off (see below) |
 
 ### The performance buttons
@@ -762,7 +764,7 @@ track** come first, then the global rows.
 | | BT IN/OUT | Bytes received from and sent to the Bluetooth chip (last three digits), to check the link |
 | | REC COUNT, COUNT CLICK, CLICK NOTE | Count-in before recording: OFF, 1, 2 or 4 bars; a MIDI metronome on channel 10 (OFF / MIDI 10); and its note (0-127, default 37, sounds when you change it). Saved with the project |
 | | PAD LEDS, BUTTON LED, SCREEN | Brightness (pads 10-100 %, buttons 0-7, screen 1-16), saved with the project |
-| | FIRMWARE | `OXIDE2.3` |
+| | FIRMWARE | `OXIDE2.4` |
 
 ---
 
@@ -780,7 +782,7 @@ track** come first, then the global rows.
 
 The OXI ONE MK1 has a separate Bluetooth chip (a Nordic nRF52832). The firmware it ships with does not talk to OXIDE, so OXIDE works with the open Bluetooth MIDI firmware of the OXI ONE SDK (`examples/ble_midi`, which makes the unit a standard **BLE-MIDI** device called **OXI ONE Custom** that macOS, iOS, Android and Windows apps can use). Installing it replaces the chip's own firmware: go back by installing OXI's official firmware again.
 
-1. Put the unit in bootloader mode and, in the OXIDE Installer (1.1 or newer), press **Bluetooth chip...** and confirm: it downloads `OXIDE-BT-chip-2.3.zip` from the release and installs the updater inside (by hand: unzip it and use **Use a file...** on the `.syx`, or the `.bin` with `oxi_flash_raw.py`). It writes the Bluetooth chip and shows DONE; press **Shift** on the unit to return to bootloader mode.
+1. Put the unit in bootloader mode and, in the OXIDE Installer (1.1 or newer), press **Bluetooth chip...** and confirm: it downloads `OXIDE-BT-chip-2.4.zip` from the release and installs the updater inside (by hand: unzip it and use **Use a file...** on the `.syx`, or the `.bin` with `oxi_flash_raw.py`). It writes the Bluetooth chip and shows DONE; press **Shift** on the unit to return to bootloader mode.
 2. Install OXIDE as usual.
 3. In **Config**, turn **BLUETOOTH** to ON, and connect from your computer or phone (macOS: Audio MIDI Setup > Bluetooth Configuration; iOS and Android: a BLE-MIDI app).
 
