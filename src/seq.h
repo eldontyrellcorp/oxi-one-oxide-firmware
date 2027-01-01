@@ -582,6 +582,8 @@ bool seq_page_has_notes(const seq_pattern_t *p, int page);
 bool seq_page_duplicate(seq_pattern_t *p, int page);
 
 bool seq_step_empty(const seq_step_t *st);
+/* MULTI: writes one lane from a rhythm of `n` cells (repeated across the length); the other lanes stay. */
+void seq_lane_rhythm(seq_pattern_t *p, int lane, const bool *hits, int n);
 
 /* The notes of a step that count in this mode (stored notes, not chord-expanded). Returns how many. */
 int seq_step_notes(const seq_step_t *st, int mode, uint8_t out[SEQ_POLY]);

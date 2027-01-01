@@ -80,7 +80,7 @@ are not photos of the unit.)*
 - **Harmonizer:** a track's notes snap to the chord another track played last (set per track in the Config menu).
 - **20 named projects** with an on-screen pad keyboard for naming, and **delete** (a project may use two flash sectors).
 - **10 levels of undo and redo.**
-- Euclidean pattern generator, range fill, page copy/paste/duplicate, transpose (track or page).
+- Euclidean pattern generator (one rhythm per lane in Multi), range fill, page copy/paste/duplicate, transpose (track or page).
 - **Random fill** with adjustable density, lanes per step (Multi) and velocity range (hold Random + encoders).
 - Scale quantisation (12 scales, any root), swing, **internal / MIDI / jack (4 or 24 PPQN)** clock, configurable
   clock-out rate and MIDI clock/start-stop output.
@@ -190,7 +190,7 @@ Your official projects are not touched by either firmware switch (see the flash 
   Messages ("TRANSPOSE +1", "ARP ON", "SAVED 03 ACID") appear here too.
 - **Four cells,** one per encoder, always showing what that encoder does *right now*. They change with the context:
   velocity / low note / gate / direction normally; velocity / note / gate / probability while a step is held;
-  BPM / swing / scale / root with Shift; hits / length / rotation / direction in Euclid mode; the arp's, LFO's, division's
+  BPM / swing / scale / root with Shift; hits / length / rotation / direction (Multi: lane) in Euclid mode; the arp's, LFO's, division's
   or sync settings while those buttons are held. Turning an encoder also shows its value large for a moment.
 - **Yes/no boxes** (Enc 1 push = yes, Back = no) for clearing a track, loading or deleting a project, duplicating a page,
   and switching the gates to 10 V.
@@ -257,9 +257,13 @@ Your official projects are not touched by either firmware switch (see the flash 
 
 ![Euclidean mode](docs/screens/4_euclid.png)
 
-Entering it replaces the track's notes with E(hits, steps), using the track's first note or the scale root. **Enc 1** sets
+Outside Multi, entering it replaces the track's notes with E(hits, steps), using the track's first note or the scale root. **Enc 1** sets
 hits, **Enc 2** steps (1-64, repeated across the track), **Enc 3** rotation; tapping a pad sets the pitch. The Random
 button's second LED lights while it is on. Undo restores the old notes. Switching track or undoing leaves the mode.
+
+**In a Multi track** each lane gets its own rhythm, and the other lanes are left alone. **Enc 4** or a tap on a pad row picks the
+lane; **Enc 1-3** set its hits, steps and rotation. Entering the mode or picking a lane changes nothing: the lane is rewritten
+when you turn Enc 1-3 (one Undo level per lane). The rhythms are not saved as settings, only the notes they made.
 
 ---
 
@@ -327,7 +331,7 @@ the first of their channels). The track keeps one gate/CV output (CV follows the
 lane's note.
 
 - **All 8 lanes can hit on the same step** (a step stores 8 slots; Poly steps hold 8 notes too). A project that uses more than 4 on a step is saved in file version 20, which an older OXIDE cannot read; other projects keep their older format.
-- Steps store lane numbers, so changing a lane's note re-pitches everything on it, and **Transpose and Euclid are refused**
+- Steps store lane numbers, so changing a lane's note re-pitches everything on it, and **Transpose is refused**
   ("NOT IN MULTI"). Notes placed before switching a pitched track to MULTI are not lanes: they stay stored and silent.
 
 ### Stochastic

@@ -536,6 +536,25 @@ int main(void)
         assert(most == 8);
     }
 
+    /* A lane rhythm rewrites its own lane only */
+    {
+        seq_pattern_t p = s.track[0].pat;
+        seq_pattern_clear(&p);
+        p.length = 16;
+        seq_step_toggle(&p, 0, 2);              /* another lane */
+        seq_step_toggle(&p, 1, 0);              /* a hit that the rhythm drops */
+        bool hits[4] = {true, false, false, false};
+        seq_lane_rhythm(&p, 0, hits, 4);
+        for (int i = 0; i < 16; i++) {
+            int lane0 = 0, lane2 = 0;
+            for (int k = 0; k < SEQ_POLY; k++) {
+                lane0 += p.steps[i].note[k] == 0;
+                lane2 += p.steps[i].note[k] == 2;
+            }
+            assert(lane0 == (i % 4 == 0) && lane2 == (i == 0));
+        }
+    }
+
     /* randomize stays inside the levels */
     seq_mx_randomize(&s, 0, MX_NOTE);
     for (int i = 0; i < 16; i++) assert(seq_mx_clean(MX_NOTE, xt->mx.cell[MX_NOTE][i]) == xt->mx.cell[MX_NOTE][i]);

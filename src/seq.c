@@ -236,6 +236,19 @@ int seq_step_find(const seq_step_t *st, uint8_t note)
     return -1;
 }
 
+void seq_lane_rhythm(seq_pattern_t *p, int lane, const bool *hits, int n)
+{
+    for (int i = 0; i < p->length && n > 0; i++) {
+        bool has = false;
+        for (int k = 0; k < SEQ_POLY; k++) {
+            has |= p->steps[i].note[k] == lane;
+        }
+        if (has != hits[i % n]) {
+            seq_step_toggle(p, i, (uint8_t)lane);
+        }
+    }
+}
+
 int seq_step_toggle_mode(seq_pattern_t *p, int mode, int step, uint8_t note)
 {
     if (mode == SEQ_MODE_POLY || mode == SEQ_MODE_MULTI) {

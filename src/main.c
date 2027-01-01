@@ -76,10 +76,13 @@ static bool page_clip_valid;
 static bool clip_valid;
 
 /* Euclidean mode (Shift+Random): the encoders set hits, steps and rotation of the
- * selected track, and every change rewrites its notes. */
+ * selected track, and every change rewrites its notes. In a Multi track they work on one lane. */
 typedef struct { uint8_t hits, steps; int8_t rot; uint8_t note; } euclid_state_t;
 static euclid_state_t eu[SEQ_TRACKS];
 static bool euclid_mode;
+static euclid_state_t eul[SEQ_TRACKS][SEQ_LANES];    /* Multi: one rhythm per lane */
+static uint8_t eu_lane[SEQ_TRACKS];                  /* the lane the encoders work on */
+static bool eu_undo_taken;                           /* one undo level per lane edited */
 
 /* The pad being held: encoders edit its step, releasing it toggles its note. */
 static struct { bool valid, edited; int x, y; } held;
@@ -2062,14 +2065,56 @@ static void kbd_pad(const control_event_t *e)
 
 static int root_note(void) { return clampi(deg_note(base_deg), 0, 127); }   /* bottom pad */
 
-/* Replace the selected track's notes with the Euclidean pattern, one note per hit. */
+/* What the encoders are editing: the track's rhythm, or the selected lane's in Multi. */
+static euclid_state_t *euclid_cur(void)
+{
+    return multi_track() ? &eul[cur][eu_lane[cur]] : &eu[cur];
+}
+
+/* Multi: pick a lane. Nothing is written; unless its last rhythm is still there, start from its hit count. */
+static void euclid_select_lane(int lane)
+{
+    eu_lane[cur] = (uint8_t)lane;
+    eu_undo_taken = false;
+    euclid_state_t *s = &eul[cur][lane];
+    const seq_pattern_t *p = view_pat(false);
+    bool hits[EUCLID_MAX_STEPS];
+    if (s->steps == 0) {
+        s->steps = 16;
+    }
+    euclid_pattern(hits, s->steps, s->hits, s->rot);
+    bool same = true;
+    int count = 0;
+    for (int i = 0; i < p->length; i++) {
+        bool has = false;
+        for (int n = 0; n < SEQ_POLY; n++) {
+            has |= p->steps[i].note[n] == lane;
+        }
+        same &= has == hits[i % s->steps];
+        count += has && i < s->steps;
+    }
+    if (!same) {
+        s->hits = (uint8_t)count;
+        s->rot = 0;
+    }
+}
+
+/* Replace the selected track's notes (Multi: the selected lane) with the Euclidean pattern. */
 static void euclid_apply(void)
 {
     seq_pattern_t *p = cur_pat();
-    euclid_state_t *s = &eu[cur];
+    euclid_state_t *s = euclid_cur();
     bool hits[EUCLID_MAX_STEPS];
     euclid_pattern(hits, s->steps, s->hits, s->rot);
     seq_release_track(&seq, cur);
+    if (multi_track()) {
+        if (!eu_undo_taken) {
+            snapshot();
+            eu_undo_taken = true;
+        }
+        seq_lane_rhythm(cur_pat(), eu_lane[cur], hits, s->steps);
+        return;
+    }
     for (int i = 0; i < p->length; i++) {
         seq_step_t *st = &p->steps[i];
         memset(st->note, SEQ_NOTE_NONE, SEQ_POLY);
@@ -2085,6 +2130,12 @@ static void euclid_apply(void)
 /* Entering the mode: pitch = the track's first note, or the scale root. */
 static void euclid_enter(void)
 {
+    if (multi_track()) {                /* nothing changes until an encoder is turned */
+        euclid_mode = true;
+        held.valid = false;
+        euclid_select_lane(eu_lane[cur]);
+        return;
+    }
     euclid_state_t *s = &eu[cur];
     if (s->steps == 0) {
         s->hits = 4;
@@ -3394,6 +3445,15 @@ static void on_pad(const control_event_t *e)
         }
         return;
     }
+    if (euclid_mode && multi_track()) {     /* a pad picks the lane */
+        if (e->pressed) {
+            euclid_select_lane(row_note(e->y));
+            audition_on(e->x, e->y, row_pitch(e->y));
+        } else {
+            audition_off(e->x, e->y);
+        }
+        return;
+    }
     if (euclid_mode) {          /* a pad picks the pitch of the hits */
         int note = pad_note(e->y);
         if (e->pressed && note >= 0) {
@@ -3787,8 +3847,8 @@ static void on_button(button_t b)
         if (shift) {
             if (euclid_mode) {
                 euclid_mode = false;
-            } else if (multi_track() || matrix_track()) {
-                set_status(multi_track() ? "NOT IN MULTI" : "NOT IN MATRIX");   /* it would wipe the track */
+            } else if (matrix_track()) {
+                set_status("NOT IN MATRIX");    /* it would wipe the track */
             } else {
                 euclid_enter();
             }
@@ -4134,7 +4194,8 @@ static void on_encoders(void)
         } else if (shift) {
             bpm = clampi(bpm + d, 20, 300);
         } else if (euclid_mode) {
-            eu[cur].hits = (uint8_t)clampi(eu[cur].hits + d, 0, eu[cur].steps);
+            euclid_state_t *s = euclid_cur();
+            s->hits = (uint8_t)clampi(s->hits + d, 0, s->steps);
             euclid_apply();
         } else if (st) {
             if (!held.edited) {
@@ -4157,9 +4218,10 @@ static void on_encoders(void)
         } else if (shift) {
             seq.swing = (uint8_t)clampi(seq.swing + d, 50, 75);
         } else if (euclid_mode) {
-            eu[cur].steps = (uint8_t)clampi(eu[cur].steps + d, 1, EUCLID_MAX_STEPS);
-            eu[cur].hits = (uint8_t)clampi(eu[cur].hits, 0, eu[cur].steps);
-            eu[cur].rot = (int8_t)(eu[cur].rot % eu[cur].steps);
+            euclid_state_t *s = euclid_cur();
+            s->steps = (uint8_t)clampi(s->steps + d, 1, EUCLID_MAX_STEPS);
+            s->hits = (uint8_t)clampi(s->hits, 0, s->steps);
+            s->rot = (int8_t)(s->rot % s->steps);
             euclid_apply();
         } else if (st) {                        /* a held step: ratchet (off, 2-4 hits, flat / louder / softer) */
             if (!held.edited) {
@@ -4183,7 +4245,8 @@ static void on_encoders(void)
             scale_i = clampi(scale_i + d, 0, SCALE_COUNT - 1);
             base_deg = deg_at_or_below(low);
         } else if (euclid_mode) {
-            eu[cur].rot = (int8_t)(((eu[cur].rot + d) % eu[cur].steps + eu[cur].steps) % eu[cur].steps);
+            euclid_state_t *s = euclid_cur();
+            s->rot = (int8_t)(((s->rot + d) % s->steps + s->steps) % s->steps);
             euclid_apply();
         } else if (st) {
             if (!held.edited) {
@@ -4201,6 +4264,8 @@ static void on_encoders(void)
             int low = deg_note(base_deg);
             root = ((root + d) % 12 + 12) % 12;
             base_deg = deg_at_or_below(low);
+        } else if (euclid_mode && multi_track()) {
+            euclid_select_lane(clampi(eu_lane[cur] + d, 0, SEQ_LANES - 1));
         } else if (st) {
             if (!held.edited) {
                 snapshot();             /* one undo level for the whole gesture */
@@ -4310,10 +4375,16 @@ static void fill_cells(ui_model_t *m, bool shift)
         note_str(m->value[3], seq_mx_root_note(&seq, cur));
     } else if (euclid_mode) {
         memcpy(m->label, euclid_l, sizeof(euclid_l));
-        snprintf(m->value[0], 9, "%d", eu[cur].hits);
-        snprintf(m->value[1], 9, "%d", eu[cur].steps);
-        snprintf(m->value[2], 9, "%d", eu[cur].rot);
-        snprintf(m->value[3], 9, "%s", dir_names[p->dir]);
+        const euclid_state_t *s = euclid_cur();
+        snprintf(m->value[0], 9, "%d", s->hits);
+        snprintf(m->value[1], 9, "%d", s->steps);
+        snprintf(m->value[2], 9, "%d", s->rot);
+        if (multi_track()) {
+            m->label[3] = "LANE";
+            snprintf(m->value[3], 9, "%d", eu_lane[cur] + 1);
+        } else {
+            snprintf(m->value[3], 9, "%s", dir_names[p->dir]);
+        }
     } else {
         memcpy(m->label, st ? step_l : note_l, sizeof(step_l));
         snprintf(m->value[0], 9, "%d", st ? st->vel : p->def_vel);
@@ -4439,10 +4510,12 @@ static void build_model(ui_model_t *m, uint32_t now)
                  seq_mx_speed_name(mx->speed[mx_sel]), mx->len[mx_sel]);
     } else if (euclid_mode) {
         bool hits[EUCLID_MAX_STEPS];
-        euclid_pattern(hits, eu[cur].steps, eu[cur].hits, eu[cur].rot);
-        int n = eu[cur].steps < 21 ? eu[cur].steps : 21;
+        const euclid_state_t *s = euclid_cur();
+        euclid_pattern(hits, s->steps, s->hits, s->rot);
+        int at = multi_track() ? snprintf(m->info, sizeof(m->info), "L%d ", eu_lane[cur] + 1) : 0;
+        int n = s->steps < 21 - at ? s->steps : 21 - at;
         for (int i = 0; i < n; i++) {
-            m->info[i] = hits[i] ? 'x' : '.';
+            m->info[at + i] = hits[i] ? 'x' : '.';
         }
     } else if (step_held) {
         char notes[24] = "";
