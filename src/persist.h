@@ -54,6 +54,7 @@ typedef enum {
     PERSIST_NOTHING_SAVED,  /* load: that slot holds no valid project */
     PERSIST_LOCKED,         /* the slot's sectors hold data that is not ours: refused */
     PERSIST_BAD_SLOT,
+    PERSIST_TOO_BIG,        /* save: more data than a slot holds; nothing was written */
 } persist_result_t;
 
 typedef enum { SLOT_EMPTY, SLOT_USED, SLOT_LOCKED } slot_state_t;

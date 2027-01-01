@@ -555,6 +555,48 @@ int main(void)
         }
     }
 
+    /* Repeat: hits spread over the length, the track waits; accumulator: the notes climb the scale */
+    {
+        static seq_t a;
+        fresh(&a);
+        seq_pattern_t *p = &a.track[0].pat;
+        p->length = 2;
+        seq_step_toggle(p, 0, 60);
+        seq_step_toggle(p, 1, 72);
+        p->steps[0].rep = SEQ_REP_MAKE(4, 2, 0);
+        p->steps[0].acc = 1;
+        a.track[0].accum = (seq_accum_t){2, -2, SEQ_ACC_WRAP, SEQ_ACC_ALL};
+        static const int want[10] = {60, 62, 64, 57, 72, 59, 60, 62, 64, 72};
+        static const int when[10] = {0, 12, 24, 36, 48, 72, 84, 96, 108, 120};
+        run(&a, 144);
+        int k = 0;
+        for (int i = 0; i < nev; i++) {
+            if (ev[i].on) {
+                assert(k < 10 && ev[i].note == want[k] && ev[i].tick == when[k]);
+                k++;
+            }
+        }
+        assert(k == 10);
+        /* the other modes of the limit */
+        static const struct { uint8_t mode; int8_t total[6]; } lim[] = {
+            {SEQ_ACC_WRAP, {2, -1, 1, -2, 0, 2}}, {SEQ_ACC_CLIP, {2, -2, 0, 2, -2, 0}},
+            {SEQ_ACC_BOUNCE, {2, 0, -2, 0, 2, 0}}, {SEQ_ACC_HOLD, {2, 2, 2, 2, 2, 2}},
+        };
+        for (int m = 0; m < 4; m++) {
+            p->length = 1;
+            p->steps[0].rep = 0;
+            p->steps[0].acc = 2;
+            a.track[0].accum = (seq_accum_t){2, -2, lim[m].mode, SEQ_ACC_ALL};
+            seq_reset(&a);
+            for (int k = 0; k < 6; k++) {
+                for (int e = 0; e < SEQ_STEP_TICKS; e++) {
+                    seq_tick(&a);
+                }
+                assert(a.track[0].acc_total[0] == lim[m].total[k]);
+            }
+        }
+    }
+
     /* randomize stays inside the levels */
     seq_mx_randomize(&s, 0, MX_NOTE);
     for (int i = 0; i < 16; i++) assert(seq_mx_clean(MX_NOTE, xt->mx.cell[MX_NOTE][i]) == xt->mx.cell[MX_NOTE][i]);

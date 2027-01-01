@@ -15,7 +15,7 @@ an LFO, live recording, per-track clock division, a song arranger, 20 named proj
 |---|---|
 | Hardware | OXI ONE **MK1** only (the MKII has different hardware) |
 | Version | OXIDE 2.4 (shown in the Config menu as `OXIDE2.4`) |
-| Size | about 75 KB of the unit's flash |
+| Size | about 115 KB of the unit's flash |
 | Language | C (GNU C11), no RTOS, no dynamic memory |
 | Tests | host-side unit tests for the engine, the saved-project format, undo and Euclid (see [Development](#development)) |
 
@@ -79,6 +79,7 @@ are not photos of the unit.)*
 - **Grid page** (Config > GRID): the pads and encoders as a MIDI grid controller on channel 16 (USB and Bluetooth) for a computer, norns or Max, with LED feedback from the host; see [Grid page](#grid-page).
 - **Harmonizer:** a track's notes snap to the chord another track played last (set per track in the Config menu).
 - **20 named projects** with an on-screen pad keyboard for naming, and **delete** (a project may use two flash sectors).
+- **Repeat and accumulator** per step (Mono, Chord, Poly): a step can fire up to 8 times over up to 8 steps, and can climb or fall along the scale each time it plays.
 - **10 levels of undo and redo.**
 - Euclidean pattern generator (one rhythm per lane in Multi), range fill, page copy/paste/duplicate, transpose (track or page).
 - **Random fill** with adjustable density, lanes per step (Multi) and velocity range (hold Random + encoders).
@@ -232,6 +233,7 @@ Your official projects are not touched by either firmware switch (see the flash 
 | **Shift + Right / Left** | Transpose +1 / -1 octave. Refused ("OUT OF RANGE") if any note would leave 0-127 |
 | Hold **Mod** + arrows | Same transposes, but only the 16 steps of the page you are viewing |
 | **Copy**, **Paste** | Copy the track / paste onto the selected track |
+| Hold a step + **Copy**, **Paste** | Mono, Chord, Poly: copy that one step with all its settings (notes, velocity, gate, probability, ratchet, timing, lock, repeat, accumulator) / paste it over the held step. Works across pages and tracks; Undo reverses it |
 | **Shift + Copy**, **Shift + Paste** | Copy the 16 steps on the pads (a page) / paste them onto the page you are viewing, on any track. The page clipboard is separate from the track clipboard |
 | **Shift + Init** (x2) | Duplicate: copy the viewed page onto the next one and lengthen the track to include it. Asks first if that page has notes |
 | **Init** | Clear the track (asks first; Undo brings it back) |
@@ -312,6 +314,27 @@ selected: select the track first, then open the menu. The header shows the mode.
 Switching mode never rewrites your notes. A Poly step with several notes keeps them when the track is Mono or Chord;
 only the first plays and shows, and switching back to Poly brings the rest back. (They are not kept when you save, see
 [Saved project format](#saved-project-format).) Range fill follows the mode.
+
+### Repeat and accumulator
+
+Mono, Chord and Poly tracks. **Hold a step that has notes and press Right** to turn the encoders to its **repeat** page, press
+**Right** again for its **accumulator** page, and once more to come back.
+
+| Page | Encoder | Setting |
+|---|---|---|
+| Repeat | Enc 1 | **HITS**: how often the step fires, 1-8 |
+| Repeat | Enc 2 | **LEN**: how many steps the hits are spread over, 1-8. The track stays on the step that long, so what follows starts later |
+| Repeat | Enc 3 | **RAMP**: FLAT, UP (louder) or DOWN (softer) across the hits |
+| Accumulator | Enc 1 | **ACCUM**: scale steps added each time the step plays, -24 to +24, or OFF |
+
+The Config menu holds the track's accumulator settings: **ACC HIGH** and **ACC LOW** (default +12 and -12), **ACC MODE**
+(**WRAP** carries on from the other limit, **CLIP** restarts at the other limit, **BOUNCE** turns round, **HOLD** stays) and
+**ACC COUNTS** (**ALL**: every hit moves; **STEPS**: once each time the step comes round, its repeats play the same note;
+**REPEATS**: each chain of repeats climbs from the written note). A chord moves as one. The first time a step plays it plays
+as written. Play and a pattern change put every accumulator back to zero. With repeats, the gate scales with the time between
+hits, and ratchets subdivide each hit. Both settings are saved with the project; older OXIDE versions cannot read such a
+project, and a project that uses them on very many steps as well as everything else is refused with **PROJECT TOO BIG**. The
+LST trig condition does not allow for the extra time of long repeats.
 
 ### Chord
 
@@ -895,6 +918,7 @@ The image is variable length so that a full 8-track project fits:
 | 18 | the CV and gate assignment of the 8 + 8 outputs (written only when one is not on its factory routing) |
 | 19 | the PROB cells of Matrix tracks with their trig conditions (a byte a cell; written only when a cell holds a condition) |
 | 20 | notes 5-8 of every step of Poly and Multi tracks (written only when a step holds more than 4 notes; an older OXIDE cannot read such a project) |
+| 21 | repeat and accumulator: each track's limits, mode and trigger, then two bytes for each step that uses either (written only when something does; an older OXIDE cannot read such a project) |
 
 **All older versions still load** (missing settings take their defaults). Lane notes and matrices are only kept for tracks that are in
 that mode when you save; the extra notes of a non-Poly track are not kept. The format code is `src/persist.c`.

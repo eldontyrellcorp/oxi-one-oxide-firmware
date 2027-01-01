@@ -74,6 +74,8 @@ static undo_t history;              /* 10 levels of undo and redo */
 static seq_page_t page_clip;
 static bool page_clip_valid;
 static bool clip_valid;
+static seq_step_t step_clip;           /* one step with all its settings: hold a step + Copy / Paste */
+static bool step_clip_valid;
 
 /* Euclidean mode (Shift+Random): the encoders set hits, steps and rotation of the
  * selected track, and every change rewrites its notes. In a Multi track they work on one lane. */
@@ -85,7 +87,10 @@ static uint8_t eu_lane[SEQ_TRACKS];                  /* the lane the encoders wo
 static bool eu_undo_taken;                           /* one undo level per lane edited */
 
 /* The pad being held: encoders edit its step, releasing it toggles its note. */
-static struct { bool valid, edited; int x, y; } held;
+/* Right, while a step with notes is held, turns the encoders to its repeat page, then its accumulator page (`page`);
+ * `paged` keeps the release from toggling the note and `changed` marks the gesture's undo level as taken. */
+static struct { bool valid, edited; int x, y; uint8_t page; bool paged, changed; } held;
+enum { HELD_MAIN, HELD_REPEAT, HELD_ACCUM, HELD_PAGES };
 static int8_t audition[PADS_COLUMNS * PADS_ROWS];   /* note playing from a pad press, or -1 */
 
 /*
@@ -969,6 +974,7 @@ static const char *persist_text(persist_result_t r, const char *ok)
     case PERSIST_VERIFY_FAILED: return "VERIFY FAILED";
     case PERSIST_LOCKED:        return "SLOT LOCKED";
     case PERSIST_BAD_SLOT:      return "BAD SLOT";
+    case PERSIST_TOO_BIG:       return "PROJECT TOO BIG";
     default:                    return "NOTHING SAVED";
     }
 }
@@ -1210,6 +1216,7 @@ enum { MENU_CHAN0 = 0, MENU_GATEV = SEQ_TRACKS, MENU_CLOCK, MENU_CLKOUT, MENU_MC
        MENU_MODE = MENU_COUNT, MENU_CTYPE, MENU_CVOICE, MENU_CSPREAD, MENU_CSTRUM, MENU_LFOCC, MENU_ARPLEN, MENU_ARPGATE,
        MENU_DIV, MENU_HUMT, MENU_HUMV, MENU_TSWING, MENU_CVMODE, MENU_LOCKCC,
        MENU_BMSB, MENU_BLSB, MENU_PROG, MENU_SENDPC, MENU_HARM, MENU_COLOR,
+       MENU_ACCHI, MENU_ACCLO, MENU_ACCMODE, MENU_ACCTRIG,
        MENU_LANE0,                                      /* ...a note per lane */
        MENU_LCHAN0 = MENU_LANE0 + SEQ_LANES,            /* ...and a MIDI channel per lane */
        MENU_STOCH0 = MENU_LCHAN0 + SEQ_LANES };         /* ...and the stochastic ones */
@@ -1235,6 +1242,12 @@ static int menu_ids(int ids[MENU_MAXROWS])
         ids[n++] = MENU_CVOICE;
         ids[n++] = MENU_CSPREAD;
         ids[n++] = MENU_CSTRUM;
+    }
+    if (seq_rep_applies(seq.track[cur].mode)) {
+        ids[n++] = MENU_ACCHI;                  /* the accumulator's limits and behaviour */
+        ids[n++] = MENU_ACCLO;
+        ids[n++] = MENU_ACCMODE;
+        ids[n++] = MENU_ACCTRIG;
     }
     if (seq.track[cur].mode == SEQ_MODE_MULTI) {
         for (int l = 0; l < SEQ_LANES; l++) {
@@ -1431,6 +1444,26 @@ static void menu_text(int i, char *name, char *value, char *section)
             snprintf(name, 12, "HARMONIZE");
             snprintf(value, 9, tk->harm ? "TRACK %d" : "OFF", tk->harm);
             break;
+        case MENU_ACCHI:
+            snprintf(name, 12, "ACC HIGH");
+            snprintf(value, 9, "+%d", tk->accum.hi);
+            break;
+        case MENU_ACCLO:
+            snprintf(name, 12, "ACC LOW");
+            snprintf(value, 9, "%d", tk->accum.lo);
+            break;
+        case MENU_ACCMODE: {
+            static const char *const names[SEQ_ACC_MODES] = {"WRAP", "CLIP", "BOUNCE", "HOLD"};
+            snprintf(name, 12, "ACC MODE");
+            snprintf(value, 9, "%s", names[tk->accum.mode % SEQ_ACC_MODES]);
+            break;
+        }
+        case MENU_ACCTRIG: {
+            static const char *const names[SEQ_ACC_TRIGS] = {"ALL", "STEPS", "REPEATS"};
+            snprintf(name, 12, "ACC COUNTS");
+            snprintf(value, 9, "%s", names[tk->accum.trig % SEQ_ACC_TRIGS]);
+            break;
+        }
         case MENU_SENDPC:
             snprintf(name, 12, "SEND NOW");
             snprintf(value, 9, "TURN");
@@ -1649,6 +1682,18 @@ static void menu_change(int i, int d)
         tk->harm = (uint8_t)h;
         break;
     }
+    case MENU_ACCHI:
+        tk->accum.hi = (int8_t)clampi(tk->accum.hi + d, 0, SEQ_ACC_MAX);
+        break;
+    case MENU_ACCLO:
+        tk->accum.lo = (int8_t)clampi(tk->accum.lo + d, -SEQ_ACC_MAX, 0);
+        break;
+    case MENU_ACCMODE:
+        tk->accum.mode = (uint8_t)clampi(tk->accum.mode + d, 0, SEQ_ACC_MODES - 1);
+        break;
+    case MENU_ACCTRIG:
+        tk->accum.trig = (uint8_t)clampi(tk->accum.trig + d, 0, SEQ_ACC_TRIGS - 1);
+        break;
     case MENU_SENDPC:                           /* send this track's bank and program right now */
         send_program(chan[cur], tk);
         set_status(tk->bank_msb > 127 && tk->bank_lsb > 127 && tk->program > 127 ? "NOTHING SET" : "SENT");
@@ -3476,6 +3521,8 @@ static void on_pad(const control_event_t *e)
             pad_down[e->y][e->x] = true;
             held.valid = true;
             held.edited = false;
+            held.page = HELD_MAIN;
+            held.paged = held.changed = false;
             held.x = e->x;
             held.y = e->y;
             audition_on(e->x, e->y, row_pitch(e->y));
@@ -3486,7 +3533,7 @@ static void on_pad(const control_event_t *e)
     bool used = pad_used[e->y][e->x];
     pad_down[e->y][e->x] = pad_used[e->y][e->x] = false;
     bool was_held = held.valid && held.x == e->x && held.y == e->y;
-    bool skip = used || (was_held && held.edited);
+    bool skip = used || (was_held && (held.edited || held.paged));
     if (was_held) {
         held.valid = false;
     }
@@ -3820,6 +3867,15 @@ static void on_button(button_t b)
     }
     case BTN_LEFT: case BTN_UP: case BTN_DOWN: case BTN_RIGHT: {
         int i = b == BTN_LEFT ? 0 : b == BTN_UP ? 1 : b == BTN_DOWN ? 2 : 3;
+        if (b == BTN_RIGHT && held.valid && !shift && !kbd_view && !euclid_mode && !button_pressed(BTN_MOD)
+            && !button_pressed(BTN_END) && seq_rep_applies(seq.track[cur].mode)) {  /* the held step's next page */
+            int s = page * 16 + held.x;
+            if (s < cur_pat()->length && !seq_step_empty(&cur_pat()->steps[s])) {
+                held.page = (uint8_t)((held.page + 1) % HELD_PAGES);
+                held.paged = true;
+                break;
+            }
+        }
         if (button_pressed(BTN_MOD)) {  /* Mod + arrows: transpose just this page */
             transpose_page(b == BTN_UP ? 1 : b == BTN_DOWN ? -1 : b == BTN_RIGHT ? 12 : -12);
         } else if (shift) {             /* the arrows printed on the buttons: transpose */
@@ -3861,6 +3917,19 @@ static void on_button(button_t b)
         break;
     case BTN_COPY: {
         char msg[24];
+        if (held.valid && !shift) {             /* a held step: copy just that one */
+            int s = page * 16 + held.x;
+            held.paged = true;                  /* letting go of it must not toggle the note */
+            if (!seq_rep_applies(seq.track[cur].mode)) {
+                set_status("NO STEP COPY HERE");
+            } else if (s < cur_pat()->length) {
+                step_clip = cur_pat()->steps[s];
+                step_clip_valid = true;
+                snprintf(msg, sizeof(msg), "COPIED STEP %d", s + 1);
+                set_status(msg);
+            }
+            break;
+        }
         if (shift) {
             seq_page_copy(cur_pat(), page, &page_clip);
             page_clip_valid = true;
@@ -3875,6 +3944,22 @@ static void on_button(button_t b)
     }
     case BTN_PASTE: {
         char msg[24];
+        if (held.valid && !shift) {             /* a held step: paste the copied one over it */
+            int s = page * 16 + held.x;
+            held.paged = true;
+            if (!seq_rep_applies(seq.track[cur].mode)) {
+                set_status("NO STEP PASTE HERE");
+            } else if (!step_clip_valid) {
+                set_status("NO STEP COPIED");
+            } else if (s < cur_pat()->length) {
+                snapshot();
+                seq_release_track(&seq, cur);
+                cur_pat()->steps[s] = step_clip;
+                snprintf(msg, sizeof(msg), "PASTED STEP %d", s + 1);
+                set_status(msg);
+            }
+            break;
+        }
         if (shift && !page_clip_valid) {
             set_status("NO PAGE COPIED");
         } else if (!shift && !clip_valid) {
@@ -4176,6 +4261,33 @@ static void on_encoders(void)
     seq_step_t *lk = (held.valid && step < p->length && shift && !euclid_mode) ? &p->steps[step] : NULL;
 
     int d;
+    if (st && held.page != HELD_MAIN) {         /* a held step's repeat or accumulator page */
+        for (int i = 0; i < ENC_COUNT; i++) {
+            if ((d = enc_read(i)) == 0 || (held.page == HELD_REPEAT ? i > 2 : i > 0)) {
+                continue;
+            }
+            poke(i);
+            int hits = SEQ_REP_HITS(st), len = SEQ_REP_LEN(st), ramp = SEQ_REP_RAMP(st);
+            int amt = st->acc;
+            if (held.page == HELD_ACCUM) {
+                amt = clampi(amt + d, -SEQ_ACC_MAX, SEQ_ACC_MAX);
+            } else if (i == 0) {
+                hits = clampi(hits + d, 1, SEQ_REP_MAX);
+            } else if (i == 1) {
+                len = clampi(len + d, 1, SEQ_REP_MAX);
+            } else {
+                ramp = clampi(ramp + d, 0, 2);
+            }
+            if (!held.changed) {
+                snapshot();             /* one undo level for the whole gesture */
+                held.changed = true;
+            }
+            st->rep = SEQ_REP_MAKE(hits, len, ramp);
+            st->acc = (int8_t)amt;
+            held.edited = true;
+        }
+        return;
+    }
     if ((d = enc_read(0)) != 0) {
         poke(0);
         if (lk) {
@@ -4385,6 +4497,21 @@ static void fill_cells(ui_model_t *m, bool shift)
         } else {
             snprintf(m->value[3], 9, "%s", dir_names[p->dir]);
         }
+    } else if (st && held.page == HELD_REPEAT) {
+        static const char *const rep_l[4] = {"HITS", "LEN", "RAMP", NULL};
+        static const char *const ramp_n[3] = {"FLAT", "UP", "DOWN"};
+        memcpy(m->label, rep_l, sizeof(rep_l));
+        snprintf(m->value[0], 9, "%d", SEQ_REP_HITS(st));
+        snprintf(m->value[1], 9, "%d ST", SEQ_REP_LEN(st));
+        snprintf(m->value[2], 9, "%s", ramp_n[SEQ_REP_RAMP(st) % 3]);
+    } else if (st && held.page == HELD_ACCUM) {
+        static const char *const acc_l[4] = {"ACCUM", NULL, NULL, NULL};
+        memcpy(m->label, acc_l, sizeof(acc_l));
+        if (st->acc) {
+            snprintf(m->value[0], 9, "%+d", st->acc);
+        } else {
+            snprintf(m->value[0], 9, "OFF");
+        }
     } else {
         memcpy(m->label, st ? step_l : note_l, sizeof(step_l));
         snprintf(m->value[0], 9, "%d", st ? st->vel : p->def_vel);
@@ -4517,6 +4644,8 @@ static void build_model(ui_model_t *m, uint32_t now)
         for (int i = 0; i < n; i++) {
             m->info[at + i] = hits[i] ? 'x' : '.';
         }
+    } else if (step_held && held.page != HELD_MAIN) {
+        snprintf(m->info, sizeof(m->info), "STEP %d %s", step + 1, held.page == HELD_REPEAT ? "REPEAT" : "ACCUMULATOR");
     } else if (step_held) {
         char notes[24] = "";
         int n = 0;
@@ -4978,7 +5107,7 @@ static void draw_leds(void)
     leds_button(LED_MUTE, any_muted);
     leds_button(LED_SYNC, src != CLK_INT);
     leds_button(LED_UNDO, asg_open ? asg_un > 0 : history.undo_n > 0);
-    leds_button(LED_PASTE, clip_valid);
+    leds_button(LED_PASTE, clip_valid || step_clip_valid);
     leds_button(LED_SAVE, proj_mode == PROJ_SAVE);
     leds_button(LED_LOAD, proj_mode == PROJ_LOAD);
     leds_button(LED_BACK, menu_open || proj_mode != PROJ_NONE);

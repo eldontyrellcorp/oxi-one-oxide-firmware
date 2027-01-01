@@ -905,6 +905,32 @@ int main(void)
         for (int n = 0; n < 6; n++) assert(seq_step_find(&hb.track[1].pat.steps[2], (uint8_t)(60 + n)) >= 0);
     }
 
+    /* Repeat and accumulator: saved with the main pattern and with the others */
+    {
+        static seq_t ha, hb;
+        seq_io_t io = {0};
+        seq_init(&ha, io);
+        seq_init(&hb, io);
+        ha.track[2].pat.steps[63].note[0] = 60;
+        ha.track[2].pat.steps[63].rep = SEQ_REP_MAKE(5, 3, 2);
+        ha.track[2].pat.steps[63].acc = -7;
+        ha.track[2].accum = (seq_accum_t){5, -9, SEQ_ACC_BOUNCE, SEQ_ACC_REPS};
+        persist_settings_t set = {0}, got;
+        char name[PROJECT_NAME_LEN + 1];
+        assert(persist_save(15, "ACC", &ha, &set) == PERSIST_OK);
+        hb.track[4].pat.steps[1].acc = 3;           /* must not survive a load */
+        assert(persist_load(15, &hb, &got, name) == PERSIST_OK);
+        assert(hb.track[2].pat.steps[63].rep == SEQ_REP_MAKE(5, 3, 2) && hb.track[2].pat.steps[63].acc == -7);
+        assert(memcmp(&hb.track[2].accum, &ha.track[2].accum, sizeof(seq_accum_t)) == 0);
+        assert(hb.track[4].pat.steps[1].acc == 0);
+        static uint8_t pk[SEQ_PAT_MAX];
+        unsigned pn = seq_pattern_pack(&ha, pk);
+        seq_init(&hb, io);
+        assert(seq_pattern_unpack(&hb, pk, pn));
+        assert(hb.track[2].pat.steps[63].rep == SEQ_REP_MAKE(5, 3, 2) && hb.track[2].pat.steps[63].acc == -7);
+        assert(persist_delete(15) == PERSIST_OK);
+    }
+
     /* Everything stayed inside the project area: 160 KB at 0x4C0000 and the same again for spill sectors, nowhere else
      * (the official firmware's data is below 0x240000 and in a few sectors near the end of the 8 MB). */
     assert(stub_lowest_touched >= 0x4C0000u && stub_highest_touched <= 0x4C0000u + 80 * 4096 + PROJECT_EXT_SIZE);

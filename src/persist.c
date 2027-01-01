@@ -25,7 +25,8 @@
 #define VERSION_H       17u             /* + the harmonizer source of each track */
 #define VERSION_R       18u             /* + the CV and gate assignment: source track, mode and parameters of the 8 + 8 outputs */
 #define VERSION_Q       19u             /* + a trig condition in the PROB cells of Matrix tracks */
-#define VERSION         20u             /* + notes 5-8 of the steps of Poly and Multi tracks */
+#define VERSION_N       20u             /* + notes 5-8 of the steps of Poly and Multi tracks */
+#define VERSION         21u             /* + repeat and accumulator: per track limits, then two bytes a step */
 #define SECTOR          4096u
 #define SPILL_MAGIC     0x5053584Fu     /* "OXSP": the second sector of a version-12 project that outgrew the first */
 #define EXT_MAGIC       0x5050584Fu     /* "OXPP": a sector of a version-15 project's pattern pool */
@@ -78,6 +79,7 @@ typedef struct __attribute__((packed)) {
     seq_mroute_t route[SEQ_TRACKS][SEQ_MODL];       /* version 16 on: where each modulation lane goes, */
     uint16_t mtail_len;                             /*   and how many bytes of the live pattern's lanes end the pool stream */
     uint8_t song_pat[SEQ_SONG_MAX];                 /*   and each song section's pattern (0 = leave as is) */
+    seq_accum_t accum[SEQ_TRACKS];                  /* version 21 on: each track's accumulator limits, mode and trigger */
 } modes_t;
 
 static void default_fx(modes_t *m)
@@ -104,6 +106,9 @@ static void default_fx(modes_t *m)
     m->ext_len = 0;
     m->ext_crc = 0;
     memset(m->song_pat, 0, sizeof(m->song_pat));
+    for (int t = 0; t < SEQ_TRACKS; t++) {
+        seq_accum_default(&m->accum[t]);
+    }
     for (int o = 0; o < SEQ_TRACKS; o++) {
         seq_out_default(&m->outs[o], false, SEQ_CVM_PITCH, o);
         seq_out_default(&m->outs[SEQ_TRACKS + o], true, SEQ_GTM_GATE, o);
@@ -184,8 +189,13 @@ typedef struct __attribute__((packed)) {
 #define Q_SIZE        (SEQ_TRACKS * SEQ_MX_CELLS)       /* the PROB cells of each Matrix track, a byte a cell */
 #define NOTES_HI_TRACK (SEQ_MAX_STEPS * (SEQ_POLY - SEQ_POLY_V3))   /* notes 5-8 of each step of a Poly or Multi track */
 #define N_SIZE        (SEQ_TRACKS * NOTES_HI_TRACK)
+#define A_ACCUM       (SEQ_TRACKS * sizeof(seq_accum_t))
+#define A_MAPS        (SEQ_TRACKS * SEQ_MAX_STEPS / 8u)          /* which steps carry a repeat or an accumulator */
+#define A_PAIRS       (SEQ_TRACKS * SEQ_MAX_STEPS * 2u)          /* two bytes for each of those, at the very end */
+#define A_SIZE        (A_ACCUM + A_MAPS + A_PAIRS)
+#define IMAGE_CAP     (PRIM_CAP + SECTOR - (unsigned)sizeof(spill_header_t))  /* what two sectors hold */
 static const seq_t *pack_src;           /* the sequencer being saved: notes 5-8 go from it into the image, not through the blob (RAM) */
-#define MAX_IMAGE12   (MAX_IMAGE11 + X_SIZE + Y_SIZE + Z_SIZE + W_SIZE + V_SIZE + H_SIZE + R_SIZE + Q_SIZE + N_SIZE)
+#define MAX_IMAGE12   (MAX_IMAGE11 + X_SIZE + Y_SIZE + Z_SIZE + W_SIZE + V_SIZE + H_SIZE + R_SIZE + Q_SIZE + N_SIZE + A_SIZE)
 #define MAX_IMAGE     (MAX_IMAGE12 > MAX_IMAGE9 ? MAX_IMAGE12 : MAX_IMAGE9)
 #define PRIM_CAP      (SECTOR - (unsigned)sizeof(header_t))       /* image bytes that fit after the header */
 
@@ -194,7 +204,9 @@ typedef struct __attribute__((packed)) { uint32_t magic, counter, pad[2]; } spil
 /* Versions up to 11 fit one sector; version 12 may use a second one (the spill sector) for the rest. */
 _Static_assert(sizeof(header_t) + MAX_IMAGE11 <= SECTOR, "a version 11 project must fit one sector");
 _Static_assert(sizeof(header_t) + MAX_IMAGE9 <= SECTOR, "a version 9 project must fit one sector");
-_Static_assert(MAX_IMAGE12 <= PRIM_CAP + SECTOR - sizeof(spill_header_t), "a project must fit two sectors");
+/* Only steps that repeat or accumulate take room: a project that uses them on very many steps as well as everything else is
+ * refused at save time (PERSIST_TOO_BIG). */
+_Static_assert(MAX_IMAGE12 - A_PAIRS <= PRIM_CAP + SECTOR - sizeof(spill_header_t), "a project must fit two sectors");
 _Static_assert(sizeof(spill_header_t) == 16, "spill header size");
 _Static_assert(TRACK10_MAX >= 4 + SEQ_MAX_STEPS * 4 + MX_PACKED, "a matrix track record must fit too");
 
@@ -457,13 +469,27 @@ static unsigned pack_image(const blob_t *b, uint8_t *out)
             }
         }
     }
-    if (b->h.version >= VERSION) {                                                  /* version 20: only when a step holds more than 4 notes */
+    if (b->h.version >= VERSION_N) {                                                  /* version 20: only when a step holds more than 4 notes */
         for (int t = 0; t < SEQ_TRACKS; t++) {
             if (full_notes(b->m.mode[t])) {
                 for (int i = 0; i < SEQ_MAX_STEPS; i++) {
                     memcpy(out + n, pack_src->track[t].pat.steps[i].note + SEQ_POLY_V3, SEQ_POLY - SEQ_POLY_V3);
                     n += SEQ_POLY - SEQ_POLY_V3;
                 }
+            }
+        }
+    }
+    if (b->h.version >= VERSION) {                                                  /* version 21: only with a repeat or an accumulator */
+        memcpy(out + n, b->m.accum, A_ACCUM); n += A_ACCUM;
+        uint8_t *map = out + n;
+        memset(map, 0, A_MAPS);
+        n += A_MAPS;
+        for (int i = 0; i < SEQ_TRACKS * SEQ_MAX_STEPS; i++) {
+            const seq_step_t *st = &pack_src->track[i / SEQ_MAX_STEPS].pat.steps[i % SEQ_MAX_STEPS];
+            if (st->rep || st->acc) {
+                map[i >> 3] |= (uint8_t)(1u << (i & 7));
+                out[n++] = st->rep;
+                out[n++] = (uint8_t)st->acc;
             }
         }
     }
@@ -817,7 +843,9 @@ static bool all_ff(const uint8_t *p, unsigned n)
  * `full` reads the whole sector to be sure it is blank. Listing skips that (reading 160 KB takes
  * ~300 ms on this flash) and only looks at the first 256 bytes; saving always does the full check.
  */
-static uint8_t classify_buf[MAX_IMAGE];             /* the image being checked (only one version branch runs at a time) */
+
+/* The image being checked (only one version branch runs at a time). In CCM RAM: the flash is read by polled SPI, not DMA. */
+static uint8_t classify_buf[MAX_IMAGE] PERSIST_CCM;
 
 static sec_kind_t classify(uint32_t addr, uint32_t spill, uint32_t ext, blob_t *b, bool full)
 {
@@ -825,7 +853,7 @@ static sec_kind_t classify(uint32_t addr, uint32_t spill, uint32_t ext, blob_t *
     default_fx(&b->m);
     storage_read(addr, &b->h, sizeof(b->h));
     if (b->h.magic == MAGIC) {
-        if (b->h.version == VERSION || b->h.version == VERSION_Q || b->h.version == VERSION_R || b->h.version == VERSION_H || b->h.version == VERSION_V || b->h.version == VERSION_W || b->h.version == VERSION_Z || b->h.version == VERSION_Y || b->h.version == VERSION_X || b->h.version == VERSION_DIV || b->h.version == VERSION_FX) {
+        if (b->h.version == VERSION || b->h.version == VERSION_N || b->h.version == VERSION_Q || b->h.version == VERSION_R || b->h.version == VERSION_H || b->h.version == VERSION_V || b->h.version == VERSION_W || b->h.version == VERSION_Z || b->h.version == VERSION_Y || b->h.version == VERSION_X || b->h.version == VERSION_DIV || b->h.version == VERSION_FX) {
             uint8_t *raw10 = classify_buf;
             read_image(addr, spill, 0, raw10, FIXED10_SIZE);
             const uint8_t *modes = raw10 + HEAD10_SIZE;
@@ -836,8 +864,16 @@ static sec_kind_t classify(uint32_t addr, uint32_t spill, uint32_t ext, blob_t *
             }
             unsigned total = image10_len(modes) + (b->h.version >= VERSION_DIV ? EXT_SIZE : 0)
                              + (b->h.version >= VERSION_X ? X_SIZE : 0) + (b->h.version >= VERSION_Y ? Y_SIZE : 0) + (b->h.version >= VERSION_Z ? z_len(modes) : 0)
-                             + (b->h.version >= VERSION_W ? W_SIZE : 0) + (b->h.version >= VERSION_V ? V_SIZE : 0) + (b->h.version >= VERSION_H ? H_SIZE : 0) + (b->h.version >= VERSION_R ? R_SIZE : 0) + (b->h.version >= VERSION_Q ? q_len(modes) : 0) + (b->h.version >= VERSION ? n_len(modes) : 0);
-            if (total > MAX_IMAGE || (b->h.version < VERSION_X && total > PRIM_CAP)) {
+                             + (b->h.version >= VERSION_W ? W_SIZE : 0) + (b->h.version >= VERSION_V ? V_SIZE : 0) + (b->h.version >= VERSION_H ? H_SIZE : 0) + (b->h.version >= VERSION_R ? R_SIZE : 0) + (b->h.version >= VERSION_Q ? q_len(modes) : 0) + (b->h.version >= VERSION_N ? n_len(modes) : 0)
+                             + (b->h.version >= VERSION ? A_ACCUM + A_MAPS : 0);
+            if (b->h.version >= VERSION && total <= IMAGE_CAP) {          /* the maps say how long the rest is */
+                uint8_t map[A_MAPS];
+                read_image(addr, spill, total - A_MAPS, map, A_MAPS);
+                for (unsigned i = 0; i < A_MAPS; i++) {
+                    total += 2u * (unsigned)__builtin_popcount(map[i]);
+                }
+            }
+            if (total > IMAGE_CAP || total > MAX_IMAGE || (b->h.version < VERSION_X && total > PRIM_CAP)) {
                 return SEC_STALE;
             }
             if (total > PRIM_CAP) {             /* the rest is in the spill sector, which must belong to this save */
@@ -877,6 +913,9 @@ static sec_kind_t classify(uint32_t addr, uint32_t spill, uint32_t ext, blob_t *
                     }
                     if (b->h.version >= VERSION_Q) {
                         unpack_q(raw10 + after_v + H_SIZE + R_SIZE, b);
+                    }
+                    if (b->h.version >= VERSION) {
+                        memcpy(b->m.accum, raw10 + after_v + H_SIZE + R_SIZE + q_len(modes) + n_len(modes), A_ACCUM);
                     }
                     if (b->m.mtail_len > SEQ_MOD_TAIL_MAX || (b->m.mtail_len && b->m.ext_len < EXT_TABLE + b->m.mtail_len)) {
                         return SEC_STALE;
@@ -1192,15 +1231,33 @@ persist_result_t persist_save(int slot, const char *name, const seq_t *s, const 
             }
         }
     }
-    b.h.version = uses_hi ? VERSION : uses_cond ? VERSION_Q : uses_outs ? VERSION_R : uses_harm ? VERSION_H : uses_lanes ? VERSION_V : uses_patterns ? VERSION_W : VERSION_Z;   /* a project that uses neither stays a version-14 one */
+    bool uses_acc = s->bank && seq_bank_uses_rep(s->bank);
+    for (int t = 0; t < SEQ_TRACKS; t++) {
+        seq_accum_t d;
+        seq_accum_default(&d);
+        b.m.accum[t] = s->track[t].accum;
+        uses_acc |= memcmp(&d, &b.m.accum[t], sizeof(d)) != 0;
+        for (int i = 0; i < SEQ_MAX_STEPS; i++) {
+            uses_acc |= s->track[t].pat.steps[i].rep != 0 || s->track[t].pat.steps[i].acc != 0;
+        }
+    }
+    b.h.version = uses_acc ? VERSION : uses_hi ? VERSION_N : uses_cond ? VERSION_Q : uses_outs ? VERSION_R : uses_harm ? VERSION_H : uses_lanes ? VERSION_V : uses_patterns ? VERSION_W : VERSION_Z;   /* a project that uses neither stays a version-14 one */
     if (b.h.version < VERSION_V) {
         memset(b.m.route, 0, sizeof(b.m.route));
+    }
+    if (b.h.version < VERSION) {
+        for (int t = 0; t < SEQ_TRACKS; t++) {          /* not in the image: what a reader assumes */
+            seq_accum_default(&b.m.accum[t]);
+        }
     }
     b.h.counter = highest_counter() + 1;
     normalise(&b);
     static uint8_t image[MAX_IMAGE];
     pack_src = s;
     unsigned image_len = pack_image(&b, image);
+    if (image_len > IMAGE_CAP) {
+        return PERSIST_TOO_BIG;                 /* nothing has been erased or written yet */
+    }
     b.h.crc = persist_crc32(image, image_len);
 
     uint32_t addr = sector_addr(slot, target);
@@ -1278,6 +1335,8 @@ static void pat_from_blob(seq_pattern_t *p, const blob_t *b, int t)
         st->prob = d->steps[i].prob;
         st->rat = seq_rat_clean(b->m.step_x[t][i][0]);
         st->lock = b->m.step_x[t][i][1] > 127 ? SEQ_LOCK_NONE : b->m.step_x[t][i][1];
+        st->rep = 0;                                    /* version 21 reads them later */
+        st->acc = 0;
     }
     p->length = d->length;
     p->dir = d->dir;
@@ -1439,7 +1498,7 @@ persist_result_t persist_load(int slot, seq_t *s, persist_settings_t *set, char 
     }
     s->song.once = s->song.once ? 1 : 0;
     seq_song_restart(s);
-    if (best.h.version >= VERSION) {                /* notes 5-8 of Poly and Multi steps: read straight from the sector (it passed its checksum) */
+    if (best.h.version >= VERSION_N) {                /* notes 5-8 of Poly and Multi steps: read straight from the sector (it passed its checksum) */
         static uint8_t hi[NOTES_HI_TRACK];
         unsigned off = image10_len(best.m.mode) + EXT_SIZE + X_SIZE + Y_SIZE + z_len(best.m.mode) + W_SIZE + V_SIZE + H_SIZE + R_SIZE + q_len(best.m.mode);
         for (int t = 0; t < SEQ_TRACKS; t++) {
@@ -1454,6 +1513,30 @@ persist_result_t persist_load(int slot, seq_t *s, persist_settings_t *set, char 
                     s->track[t].pat.steps[i].note[SEQ_POLY_V3 + k] = v > 127 ? SEQ_NOTE_NONE : v;
                 }
             }
+        }
+    }
+    for (int t = 0; t < SEQ_TRACKS; t++) {
+        s->track[t].accum = best.m.accum[t];
+        seq_accum_clean(&s->track[t].accum);
+        memset(s->track[t].acc_total, 0, sizeof(s->track[t].acc_total));
+        s->track[t].hold = 0;
+        s->track[t].rep_left = 0;
+    }
+    if (best.h.version >= VERSION) {                /* repeat and accumulator of each step, also straight from the sector */
+        uint8_t map[A_MAPS], two[2];
+        unsigned off = image10_len(best.m.mode) + EXT_SIZE + X_SIZE + Y_SIZE + z_len(best.m.mode) + W_SIZE + V_SIZE + H_SIZE + R_SIZE + q_len(best.m.mode) + n_len(best.m.mode) + A_ACCUM;
+        read_image(sector_addr(slot, sc.newest), spill_addr(slot, sc.newest), off, map, A_MAPS);
+        off += A_MAPS;
+        for (int i = 0; i < SEQ_TRACKS * SEQ_MAX_STEPS; i++) {
+            if (!((map[i >> 3] >> (i & 7)) & 1)) {
+                continue;
+            }
+            read_image(sector_addr(slot, sc.newest), spill_addr(slot, sc.newest), off, two, 2);
+            off += 2;
+            seq_step_t *st = &s->track[i / SEQ_MAX_STEPS].pat.steps[i % SEQ_MAX_STEPS];
+            int a = (int8_t)two[1];
+            st->rep = two[0];
+            st->acc = (int8_t)(a < -SEQ_ACC_MAX ? -SEQ_ACC_MAX : a > SEQ_ACC_MAX ? SEQ_ACC_MAX : a);
         }
     }
     s->opts = best.m.opts;

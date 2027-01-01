@@ -200,7 +200,28 @@ typedef struct {
     uint8_t prob;               /* chance to play, 0-100 %; above 100 a trig condition (SEQ_COND_*) */
     uint8_t rat;                /* ratchet: bits 0-1 = hits - 1 (1-4 hits in the step), bits 2-3 = velocity ramp */
     uint8_t lock;               /* parameter lock: a control change value 0-127 sent when the step plays, SEQ_LOCK_NONE = none */
+    uint8_t rep;                /* repeat: bits 0-2 = hits - 1 (1-8), bits 3-5 = length - 1 (1-8 steps), bits 6-7 = velocity ramp */
+    int8_t acc;                 /* accumulator: scale steps added each time the step plays, -24..24, 0 = off */
 } seq_step_t;
+/*
+ * Repeat and accumulator (Mono, Chord and Poly tracks). A repeated step fires `hits` times spread evenly over `length` steps and
+ * the track stays on it for that long. A step with an accumulator amount moves its notes along the scale every time it plays,
+ * between the track's two limits.
+ */
+#define SEQ_REP_MAX         8
+#define SEQ_REP_HITS(st)    (1 + ((st)->rep & 7))
+#define SEQ_REP_LEN(st)     (1 + (((st)->rep >> 3) & 7))
+#define SEQ_REP_RAMP(st)    ((st)->rep >> 6)               /* 0 flat, 1 louder, 2 softer */
+#define SEQ_REP_MAKE(hits, len, ramp)  ((uint8_t)((((hits) - 1) & 7) | ((((len) - 1) & 7) << 3) | (((ramp) & 3) << 6)))
+#define SEQ_ACC_MAX         24
+enum { SEQ_ACC_WRAP, SEQ_ACC_CLIP, SEQ_ACC_BOUNCE, SEQ_ACC_HOLD, SEQ_ACC_MODES };
+enum { SEQ_ACC_ALL, SEQ_ACC_STEPS, SEQ_ACC_REPS, SEQ_ACC_TRIGS };
+typedef struct { int8_t hi, lo; uint8_t mode, trig; } seq_accum_t;      /* a track's limits (0..24, -24..0), mode and trigger */
+void seq_accum_default(seq_accum_t *a);
+void seq_accum_clean(seq_accum_t *a);
+bool seq_rep_applies(int mode);
+struct seq_bank;
+bool seq_bank_uses_rep(const struct seq_bank *b);     /* a stored pattern holds a repeat or an accumulator */
 #define SEQ_LOCK_NONE       0xFF
 
 /*
@@ -314,6 +335,14 @@ typedef struct {
     uint8_t rat_left, rat_cnt, rat_sub;     /* ratchet in progress: hits still to play, ticks to the next, ticks between hits */
     uint8_t rat_n, rat_k, rat_ramp, rat_vel, rat_gate;
     uint8_t rat_note[SEQ_POLY];
+    seq_accum_t accum;
+    int8_t acc_total[SEQ_MAX_STEPS];        /* where each step's accumulator is (playback only) */
+    uint8_t acc_down[SEQ_MAX_STEPS / 8];    /* BOUNCE: this step is on its way back */
+    uint8_t hold;                   /* steps the track still stays on a repeated step */
+    uint8_t rep_left, rep_k, rep_step, rep_ramp, rep_vel, rep_count;    /* repeat chain in progress */
+    uint8_t rep_note[SEQ_POLY];     /* the step's notes before accumulator, chord and transpose */
+    int8_t rep_off;                 /* the accumulator offset of the step's first hit */
+    uint16_t rep_cnt, rep_sub;      /* ticks to the next hit, ticks between hits */
     seq_arp_t arp;
     seq_lfo_t lfo;
     /* arpeggiator state */
@@ -367,7 +396,7 @@ typedef struct {
 #define SEQ_PATTERNS        16
 #define SEQ_BANK_POOL       36000u
 #define SEQ_BANK_STREAM_MAX (SEQ_PATTERNS * 4u + SEQ_BANK_POOL + SEQ_MOD_TAIL_MAX)   /* table, pool, and the live pattern's lanes */
-typedef struct {
+typedef struct seq_bank {
     uint16_t off[SEQ_PATTERNS], len[SEQ_PATTERNS];     /* where each stored pattern is in data[]; len 0 = nothing stored (empty) */
     uint16_t used;
     uint8_t data[SEQ_BANK_POOL];
@@ -460,7 +489,7 @@ bool seq_pattern_wipe(seq_t *s, int n);                     /* make the pattern 
 bool seq_pattern_used(const seq_t *s, int n);               /* holds any notes or locks */
 unsigned seq_pattern_pack(const seq_t *s, uint8_t *out);    /* the live pattern, packed (at most SEQ_PAT_MAX bytes) */
 bool seq_pattern_unpack(seq_t *s, const uint8_t *in, unsigned len);
-#define SEQ_PAT_MAX         (SEQ_TRACKS * (14u + SEQ_MAX_STEPS * 13u + 90u + 1u + SEQ_MODL * (2u + SEQ_MOD_STEPS)))
+#define SEQ_PAT_MAX         (SEQ_TRACKS * (14u + SEQ_MAX_STEPS * 15u + 90u + 1u + SEQ_MODL * (2u + SEQ_MOD_STEPS)))
 /* A pool read back from the flash must hold together before it is used. */
 bool seq_bank_valid(const seq_bank_t *b);
 
