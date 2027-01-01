@@ -14,7 +14,7 @@ an LFO, live recording, per-track clock division, a song arranger, 20 named proj
 | | |
 |---|---|
 | Hardware | OXI ONE **MK1** only (the MKII has different hardware) |
-| Version | OXIDE 2.2 (shown in the Config menu as `OXIDE2.2`) |
+| Version | OXIDE 2.3 (shown in the Config menu as `OXIDE2.3`) |
 | Size | about 75 KB of the unit's flash |
 | Language | C (GNU C11), no RTOS, no dynamic memory |
 | Tests | host-side unit tests for the engine, the saved-project format, undo and Euclid (see [Development](#development)) |
@@ -76,6 +76,7 @@ are not photos of the unit.)*
   **swing per track**, per-step **micro-timing** (±12 ticks of 1/384 note), and CV outputs that can carry a track's **LFO or step locks** instead of its pitch.
 - **32 modulation lanes** (4 per track): independent looping rows of up to 128 values, each with its own length and speed, sent as CC, pitch bend, aftertouch or program change, to a CV output, and into up to two internal parameters (velocity, gate, probability, transpose, arp, LFO, chord type); stored per pattern, drawn on the pads or recorded from an encoder.
 - **Perform page** (Shift + Mod): per-track performance mutes and solo, pattern launch queued to the next bar, held note repeat, half/double speed, reverse, transpose pads, a row of eight effect pads (Kill, Latch, Accent/Fade, Scatter, Snapshot, Swing, Tape stop, Pattern jump), a per-track play/stop cycle row, a per-track random-play row and four macro encoders (transpose, gate, density, humanize); nothing is written to the steps or saved.
+- **Grid page** (Config > GRID): the pads and encoders as a MIDI grid controller on channel 16 (USB and Bluetooth) for a computer, norns or Max, with LED feedback from the host; see [Grid page](#grid-page).
 - **Harmonizer:** a track's notes snap to the chord another track played last (set per track in the Config menu).
 - **20 named projects** with an on-screen pad keyboard for naming, and **delete** (a project may use two flash sectors).
 - **10 levels of undo and redo.**
@@ -755,11 +756,13 @@ track** come first, then the global rows.
 | | MIDI CLOCK | OFF, INT, ALWAYS |
 | | MIDI START | ON, OFF |
 | | CV/GATE | Turn it to open the CV/Gate assignment page (see [Outputs](#outputs-midi-cv-gates-clock)) |
+| | GRID MIDI | Turn it to open the [Grid page](#grid-page) |
+| | GRID MONOME | Turn it to open the [monome grid mode](#monome-grid-mode) |
 | | BLUETOOTH | OFF or ON: the Bluetooth MIDI link (see [Bluetooth MIDI](#bluetooth-midi)). Saved with the project |
 | | BT IN/OUT | Bytes received from and sent to the Bluetooth chip (last three digits), to check the link |
 | | REC COUNT, COUNT CLICK, CLICK NOTE | Count-in before recording: OFF, 1, 2 or 4 bars; a MIDI metronome on channel 10 (OFF / MIDI 10); and its note (0-127, default 37, sounds when you change it). Saved with the project |
 | | PAD LEDS, BUTTON LED, SCREEN | Brightness (pads 10-100 %, buttons 0-7, screen 1-16), saved with the project |
-| | FIRMWARE | `OXIDE2.2` |
+| | FIRMWARE | `OXIDE2.3` |
 
 ---
 
@@ -777,11 +780,36 @@ track** come first, then the global rows.
 
 The OXI ONE MK1 has a separate Bluetooth chip (a Nordic nRF52832). The firmware it ships with does not talk to OXIDE, so OXIDE works with the open Bluetooth MIDI firmware of the OXI ONE SDK (`examples/ble_midi`, which makes the unit a standard **BLE-MIDI** device called **OXI ONE Custom** that macOS, iOS, Android and Windows apps can use). Installing it replaces the chip's own firmware: go back by installing OXI's official firmware again.
 
-1. Put the unit in bootloader mode and, in the OXIDE Installer (1.1 or newer), press **Bluetooth chip...** and confirm: it downloads `OXIDE-BT-chip-2.2.zip` from the release and installs the updater inside (by hand: unzip it and use **Use a file...** on the `.syx`, or the `.bin` with `oxi_flash_raw.py`). It writes the Bluetooth chip and shows DONE; press **Shift** on the unit to return to bootloader mode.
+1. Put the unit in bootloader mode and, in the OXIDE Installer (1.1 or newer), press **Bluetooth chip...** and confirm: it downloads `OXIDE-BT-chip-2.3.zip` from the release and installs the updater inside (by hand: unzip it and use **Use a file...** on the `.syx`, or the `.bin` with `oxi_flash_raw.py`). It writes the Bluetooth chip and shows DONE; press **Shift** on the unit to return to bootloader mode.
 2. Install OXIDE as usual.
 3. In **Config**, turn **BLUETOOTH** to ON, and connect from your computer or phone (macOS: Audio MIDI Setup > Bluetooth Configuration; iOS and Android: a BLE-MIDI app).
 
 Everything OXIDE sends to USB and the TRS jack (notes, control changes, clock and start/stop) also goes out over Bluetooth, and notes and clock from Bluetooth are handled like those from USB (keyboard recording, MIDI clock sync). The Bluetooth chip image is built from the OXI ONE SDK's `examples/ble_midi` (MIT) with Nordic's nRF5 SDK 16.0.0; its configuration files keep Nordic's licence, which allows use with Nordic chips only. Limits, from the SDK's firmware: the unit waits to be connected to (it does not connect to other Bluetooth devices), there is no pairing, and the chip is held in reset (off) while BLUETOOTH is OFF.
+
+### Grid page
+
+A minimal **grid controller mode** for a computer, norns, Max or Max for Live: Config > **GRID** (turn the encoder) turns the 16 x 8 pads and the four encoders into a MIDI controller; **Back** leaves it. The sequencer keeps running and Play / Stop still work. It is plain MIDI on **channel 16** over **USB and Bluetooth** (never the TRS jack), not the monome serial protocol (so serialosc and libmonome do not see it as a monome; you read MIDI and write a few lines of glue).
+
+| Direction | Message | Meaning |
+|---|---|---|
+| unit to host | note on 127 / note off, note **y x 16 + x** | pad at column x (0-15) and row y (0-7, **top row first**) pressed / released |
+| unit to host | CC **16-19**, value 64 + the turn (clamped to 1-127) | encoder 1-4 turned (relative; fast turns give bigger steps) |
+| unit to host | CC 123 | sent when you leave the page (all notes off) |
+| host to unit | note on, velocity **v** | lights that pad: bits 4-6 of v = hue (0 white, 1 red, 2 orange, 3 yellow, 4 green, 5 cyan, 6 blue, 7 magenta), bits 0-3 = level 0-15 (0 = off) |
+| host to unit | note off, or note on with velocity 0 | that pad off |
+| host to unit | CC 0 (any value) | every pad off |
+
+So a red pad at full level is velocity 31 (`1 << 4 | 15`), a green one 79. The pads start dark (a faint glow shows that the page is on). The cells show the messages received and sent. `tools/oxi_grid_demo.py` (needs `python-rtmidi`) sweeps a rainbow over the pads and lights a pad while you hold it, as a test. LED updates are one message per pad, which is fine over USB; over Bluetooth a full frame of 128 pads is slower. Other channels are not touched by the page, so the notes a keyboard plays on channel 1-15 still record as usual (the Grid page itself does not record).
+
+#### Monome grid mode
+
+**Config > GRID MONOME** (turn the encoder) makes the unit a **monome grid** (128, 16 x 8) for norns, serialosc, Max and Max for Live, VCV Rack, SuperCollider and other hosts that speak the monome serial protocol ("mext"). Use a USB **data** cable. **Back** leaves the mode.
+
+- **What happens:** the USB connection re-enumerates (USB MIDI drops for about half a second) and the unit shows a USB serial port next to its MIDI port, with the USB names a monome host looks for: manufacturer and product `monome`, and a serial number `m` plus 7 digits (made from the chip's ID, so it is the same every time). Leaving the mode restores the normal names. A host such as norns or serialosc should then list it as a grid of 16 x 8.
+- **Protocol:** the device side of mext, following libmonome: the system queries (query, id `oxi-monome`, grid size 16 x 8, offsets, firmware version), the LED messages (on, off, all, 8 x 8 map, row, column, global intensity, and the 16-level messages: one LED, all, map, row and column, four bits a level) and key up / down messages. Ring, tilt and encoder messages are read and ignored. The LEDs are white, 16 levels under the grid's intensity.
+- **Unlike the official firmware,** the sequencer keeps running underneath (the pads belong to the host while the mode is on), and the MIDI interface stays on the bus next to the serial port; Bluetooth MIDI works as usual. The Grid page's cells show the USB link (`WAIT` until a host opens the port), the bytes received and the key messages sent.
+- **Testing without serialosc:** `tools/oxi_monome_check.py` (Linux, standard library only) does the host side of the handshake, prints what the unit answers, sweeps the LEDs and prints key presses. The protocol code is `src/mext.c`, tested on the PC (`test/test_mext.c`).
+- **Not tried yet on real hosts** (norns, serialosc, Max) when this was written: if a host does not list the grid, the USB names and the serial number are the first things to look at (`lsusb -v` shows them).
 
 ### CV/Gate assignment
 
@@ -883,6 +911,10 @@ that mode when you save; the extra notes of a non-Poly track are not kept. The f
 | `test/` | Host unit tests |
 | `preview/` | Renders the screens on a PC |
 | `tools/oxi_flash_raw.py` | Linux uploader through ALSA raw MIDI |
+| `tools/oxi_grid_demo.py` | Demo and test of the Grid page over USB MIDI |
+| `tools/oxi_monome_check.py` | Test of the monome grid mode: the host side of the monome handshake |
+| `src/mext.c`, `mext.h` | The monome serial protocol (device side), host-testable |
+| `src/monome_usb.c` | The USB serial port and the `monome` USB names of the grid mode |
 | `installer/` | OXIDE Installer: the GUI (Tk) and its core (GitHub releases, checksum, MIDI upload) |
 | `.github/workflows/installer.yml` | Builds the installer for Windows and Linux and attaches it to a release |
 | `flash.sh` | Build, wait for bootloader mode, upload |
@@ -903,6 +935,7 @@ gcc $S test/test_cond.c  src/seq.c             -o test/test_cond   && test/test_
 gcc $S test/test_outs.c  src/seq.c             -o test/test_outs   && test/test_outs      # CV / gate assignment data
 gcc $S test/test_nudge.c src/seq.c             -o test/test_nudge  && test/test_nudge     # micro-timing
 gcc $S test/test_mxcond.c src/seq.c            -o test/test_mxcond && test/test_mxcond    # trig conditions in the PROB matrix
+gcc $S test/test_mext.c src/mext.c             -o test/test_mext   && test/test_mext      # monome serial protocol
 gcc $S test/test_euclid.c src/euclid.c         -o test/test_euclid && test/test_euclid
 gcc $S test/test_persist.c test/stub_storage.c src/persist.c src/seq.c -o test/test_persist && test/test_persist
 ```

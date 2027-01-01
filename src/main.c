@@ -19,6 +19,8 @@
 #include "gfx.h"
 #include "leds.h"
 #include "midi.h"
+#include "mext.h"
+#include "monome_usb.h"
 #include "persist.h"
 #include "ble.h"
 #include "scales.h"
@@ -95,6 +97,13 @@ static bool kbd_view, preview = true, hold_on;
 static bool pat_open;                           /* the pattern page: the bottom pad row is the 16 patterns */
 static bool mod_open;                           /* the modulation page (Step/Chord button): 4 lanes of the selected track */
 static bool asg_open;                           /* the CV / gate assignment page (Config > CV/GATE) */
+static bool grid_open;                          /* the Grid page (Config > GRID): the pads and encoders as a MIDI grid controller */
+static uint8_t grid_led[PADS_ROWS][PADS_COLUMNS];   /* what the host lit: bits 4-6 hue, bits 0-3 level (0 = off) */
+static uint32_t grid_rx, grid_tx;
+static bool grid_serial;                        /* the Grid page speaks the monome serial protocol over a USB serial port, not MIDI */
+static mext_t grid_mext;
+#define GRID_CH 15                              /* MIDI channel 16 */
+static void grid_in(const uint8_t *data);
 static uint8_t asg_sel;                         /* its selected output: 0-7 = CV 1-8, 8-15 = gate 1-8 */
 typedef struct { seq_out_t cv[SEQ_TRACKS], gt[SEQ_TRACKS]; } asg_snap_t;
 static asg_snap_t asg_undo[10], asg_redo[10];   /* the page's own undo / redo: 10 levels each way, of the whole assignment */
@@ -750,6 +759,10 @@ static void set_clock_source(clock_src_t s)
 /* A complete message from USB, the TRS jack or Bluetooth. */
 static void midi_in_msg(const uint8_t *data, size_t len)
 {
+    if (grid_open && !grid_serial && len == 3 && (data[0] & 0x0F) == GRID_CH && (data[0] & 0xF0) >= 0x80 && (data[0] & 0xF0) <= 0xB0) {
+        grid_in(data);                          /* on the Grid page, channel 16 is the host lighting the pads */
+        return;
+    }
     if (len == 3 && (data[0] & 0xF0) >= 0x80 && (data[0] & 0xF0) <= 0x90) {
         rec_midi(data);                         /* a key on a MIDI keyboard: recorded if Rec is armed */
         return;
@@ -1186,7 +1199,7 @@ static void proj_type(char c)
 
 /* Sections follow the official firmware's Config menu: MIDI, ANALOG, SYSTEM. */
 enum { MENU_CHAN0 = 0, MENU_GATEV = SEQ_TRACKS, MENU_CLOCK, MENU_CLKOUT, MENU_MCLK, MENU_MSS,
-       MENU_COUNTIN, MENU_CLICK, MENU_CLICKNOTE, MENU_ASSIGN, MENU_BLE, MENU_BLEIO, MENU_PADLED, MENU_BTNLED, MENU_SCREEN, MENU_VERSION, MENU_COUNT,
+       MENU_COUNTIN, MENU_CLICK, MENU_CLICKNOTE, MENU_ASSIGN, MENU_GRID, MENU_MONOME, MENU_BLE, MENU_BLEIO, MENU_PADLED, MENU_BTNLED, MENU_SCREEN, MENU_VERSION, MENU_COUNT,
        /* the selected track's own settings, listed first */
        MENU_MODE = MENU_COUNT, MENU_CTYPE, MENU_CVOICE, MENU_CSPREAD, MENU_CSTRUM, MENU_LFOCC, MENU_ARPLEN, MENU_ARPGATE,
        MENU_DIV, MENU_HUMT, MENU_HUMV, MENU_TSWING, MENU_CVMODE, MENU_LOCKCC,
@@ -1475,6 +1488,14 @@ static void menu_text(int i, char *name, char *value, char *section)
         snprintf(name, 12, "CV/GATE");
         snprintf(value, 9, "OPEN");
         break;
+    case MENU_GRID:
+        snprintf(name, 12, "GRID MIDI");
+        snprintf(value, 9, "OPEN");
+        break;
+    case MENU_MONOME:
+        snprintf(name, 12, "GRID MONOME");
+        snprintf(value, 9, "OPEN");
+        break;
     case MENU_BLE:
         snprintf(name, 12, "BLUETOOTH");
         snprintf(value, 9, "%s", ble_on ? "ON" : "OFF");
@@ -1504,7 +1525,7 @@ static void menu_text(int i, char *name, char *value, char *section)
         break;
     default:
         snprintf(name, 12, "FIRMWARE");
-        snprintf(value, 9, "OXIDE2.2");
+        snprintf(value, 9, "OXIDE2.3");
         break;
     }
     snprintf(section, 12, "%s", sec);
@@ -1661,6 +1682,25 @@ static void menu_change(int i, int d)
         ble_set(ble_on ? BLE_BAUD : 0);
         break;
     case MENU_BLEIO:
+        break;
+    case MENU_GRID:                             /* turn it: the Grid page */
+        menu_open = false;
+        grid_open = true;
+        memset(grid_led, 0, sizeof(grid_led));
+        kbd_release_all();
+        held.valid = false;
+        set_status("GRID: CH16");
+        break;
+    case MENU_MONOME:                           /* turn it: the Grid page as a monome grid on a USB serial port */
+        menu_open = false;
+        grid_open = true;
+        grid_serial = true;
+        grid_rx = grid_tx = 0;
+        mext_init(&grid_mext, "OXIDE2.3");
+        kbd_release_all();
+        held.valid = false;
+        monome_usb_enable(true);
+        set_status("MONOME GRID");
         break;
     case MENU_ASSIGN:                           /* turn it: the CV / gate assignment page */
         menu_open = false;
@@ -3149,6 +3189,124 @@ static void asg_leds(int x, int y, int *r, int *g, int *b)
     }
 }
 
+/*
+ * The Grid page: the 16 x 8 pads and the 4 encoders as a controller for a computer, norns, Max or Max for Live. Everything is on
+ * MIDI channel 16 over USB and Bluetooth (never the TRS jack). Pad (column x 0-15, row y 0-7, top row first) is note y*16+x:
+ *   out:  a press is note on velocity 127, a release note off; an encoder turn is CC 16-19 (64 + the turn, relative)
+ *   in:   note on with velocity v lights the pad: bits 4-6 the hue (white red orange yellow green cyan blue magenta), bits 0-3 the
+ *         level (0 = off); note off (or velocity 0) darkens it; CC 0 darkens every pad
+ * The sequencer keeps running; Back leaves the page.
+ */
+static void grid_send(uint8_t status, uint8_t a, uint8_t b)
+{
+    const uint8_t msg[3] = {status, a, b};
+    midi_write(MIDI_USB, msg, 3);
+    ble_write(msg, 3);
+    grid_tx++;
+}
+
+static void grid_in(const uint8_t *data)
+{
+    grid_rx++;
+    uint8_t kind = data[0] & 0xF0;
+    if (kind == 0xB0) {
+        if (data[1] == 0) {
+            memset(grid_led, 0, sizeof(grid_led));
+        }
+        return;
+    }
+    int x = data[1] & 15, y = (data[1] >> 4) & 7;
+    grid_led[y][x] = kind == 0x90 ? (uint8_t)(data[2] & 0x7F) : 0;
+}
+
+static void grid_leds(int x, int y, int *r, int *g, int *b)
+{
+    if (grid_serial) {                          /* the monome LEDs: white, 16 levels under the grid's intensity */
+        int v = mext_level(&grid_mext, x, y);
+        *r = *g = *b = 120 * v / 15;
+        return;
+    }
+    static const uint8_t hue[8][3] = {{120, 120, 120}, {120, 0, 0}, {120, 50, 0}, {110, 100, 0},
+                                      {0, 120, 10}, {0, 100, 110}, {10, 20, 130}, {120, 0, 100}};
+    int v = grid_led[y][x], level = v & 15, h = (v >> 4) & 7;
+    *r = hue[h][0] * level / 15;
+    *g = hue[h][1] * level / 15;
+    *b = hue[h][2] * level / 15;
+    if (!level) {
+        *r = *g = *b = 1;                       /* a faint glow: the page is on */
+    }
+}
+
+static void monome_reply(void *ctx, const uint8_t *data, size_t n)
+{
+    (void)ctx;
+    monome_usb_write(data, n);
+}
+
+/* The monome host's bytes: messages are answered and the LEDs updated. */
+static void monome_poll(void)
+{
+    uint8_t buf[64];
+    size_t n;
+    while ((n = monome_usb_read(buf, sizeof(buf))) > 0) {
+        grid_rx += (uint32_t)n;
+        mext_feed(&grid_mext, buf, n, monome_reply, NULL);
+    }
+}
+
+static void grid_pad(const control_event_t *e)
+{
+    if (grid_serial) {
+        uint8_t key[3];
+        mext_key(key, e->x, e->y, e->pressed);
+        monome_usb_write(key, 3);
+        grid_tx++;
+        return;
+    }
+    uint8_t note = (uint8_t)(e->y * 16 + e->x);
+    if (e->pressed) {
+        grid_send(0x90 | GRID_CH, note, 127);
+    } else {
+        grid_send(0x80 | GRID_CH, note, 0);
+    }
+}
+
+static void grid_encoders(void)
+{
+    if (grid_serial) {
+        for (int i = 0; i < 4; i++) {
+            enc_read(i);                        /* a grid has no encoders */
+        }
+        return;
+    }
+    for (int i = 0; i < 4; i++) {
+        int d = enc_read(i);
+        if (d) {
+            grid_send(0xB0 | GRID_CH, (uint8_t)(16 + i), (uint8_t)clampi(64 + d, 1, 127));
+        }
+    }
+}
+
+static void grid_button(button_t b, bool shift)
+{
+    switch (b) {
+    case BTN_PLAY:  transport_start(shift); break;
+    case BTN_STOP:  transport_stop(); break;
+    case BTN_BACK:
+        grid_open = false;
+        if (grid_serial) {
+            grid_serial = false;
+            monome_usb_enable(false);           /* the normal USB names and MIDI again */
+        } else {
+            grid_send(0xB0 | GRID_CH, 123, 0);  /* all notes off: a pad held while leaving must not stick on the host */
+        }
+        set_status("GRID OFF");
+        break;
+    default:
+        break;
+    }
+}
+
 static void on_pad(const control_event_t *e)
 {
     if (!e->pressed && kbd[e->y][e->x].down) {  /* a keyboard note ends wherever you are */
@@ -3163,6 +3321,10 @@ static void on_pad(const control_event_t *e)
         } else if (!e->pressed && kbd_down == key) {
             kbd_down = -1;
         }
+        return;
+    }
+    if (grid_open) {
+        grid_pad(e);
         return;
     }
     if (asg_open) {
@@ -3434,6 +3596,10 @@ static void on_button(button_t b)
         default:
             break;
         }
+        return;
+    }
+    if (grid_open) {
+        grid_button(b, shift);
         return;
     }
     if (asg_open) {
@@ -3822,6 +3988,10 @@ static void on_encoders(void)
         enc_read(3);
         return;
     }
+    if (grid_open) {
+        grid_encoders();
+        return;
+    }
     if (asg_open) {
         asg_encoders();
         return;
@@ -4157,7 +4327,23 @@ static void build_model(ui_model_t *m, uint32_t now)
         }
     }
 
-    if (asg_open) {                             /* the selected output's parameters in the cells */
+    if (grid_open && grid_serial) {             /* the monome grid: the USB link, what has come in and gone out */
+        static const char *const mon_l[4] = {"USB", "IN", "KEYS", "SIZE"};
+        memcpy(m->label, mon_l, sizeof(mon_l));
+        snprintf(m->value[0], 9, "%s", monome_usb_ready() ? "OPEN" : "WAIT");
+        snprintf(m->value[1], 9, "%lu", (unsigned long)grid_rx % 1000);
+        snprintf(m->value[2], 9, "%lu", (unsigned long)grid_tx % 1000);
+        snprintf(m->value[3], 9, "16X8");
+        m->matrix = false;
+    } else if (grid_open) {                     /* how much has gone each way */
+        static const char *const grid_l[4] = {"IN", "OUT", "CH", "NOTE"};
+        memcpy(m->label, grid_l, sizeof(grid_l));
+        snprintf(m->value[0], 9, "%lu", (unsigned long)grid_rx % 1000);
+        snprintf(m->value[1], 9, "%lu", (unsigned long)grid_tx % 1000);
+        snprintf(m->value[2], 9, "%d", GRID_CH + 1);
+        snprintf(m->value[3], 9, "0-127");
+        m->matrix = false;
+    } else if (asg_open) {                      /* the selected output's parameters in the cells */
         asg_cells(m->label, m->value);
         m->matrix = false;
     } else if (perf_open) {                     /* the four macros in the cells; the header boxes show what is silent */
@@ -4178,6 +4364,10 @@ static void build_model(ui_model_t *m, uint32_t now)
     if (now < status_until) {
         snprintf(m->info, sizeof(m->info), "%s", status);
         m->info_message = true;
+    } else if (grid_open && grid_serial) {
+        snprintf(m->info, sizeof(m->info), "MONOME GRID  USB SERIAL");
+    } else if (grid_open) {
+        snprintf(m->info, sizeof(m->info), "GRID CH16 NOTE=Y*16+X");
     } else if (asg_open) {
         asg_info(m->info, sizeof(m->info));
     } else if (perf_open) {
@@ -4478,6 +4668,11 @@ static void draw_leds(void)
                 pad_out(x, y, r, g, b);
                 continue;
             }
+            if (grid_open) {
+                grid_leds(x, y, &r, &g, &b);
+                pad_out(x, y, r, g, b);
+                continue;
+            }
             if (asg_open) {
                 asg_leds(x, y, &r, &g, &b);
                 pad_out(x, y, r, g, b);
@@ -4756,6 +4951,7 @@ int main(void)
     display_init();
     leds_init();
     controls_init();
+    monome_usb_init();                          /* the serial port of the monome grid mode: added before USB starts, on the bus only while the mode is on */
     midi_init();
 #ifdef OXIDE_DEBUG
     debug_init();
@@ -4799,6 +4995,9 @@ int main(void)
             midi_send3(0x89, click_note, 0);
         }
         midi_in_service();
+        if (grid_serial) {
+            monome_poll();
+        }
 #ifdef OXIDE_DEBUG
         flashmap_service(system_millis());
 #endif
