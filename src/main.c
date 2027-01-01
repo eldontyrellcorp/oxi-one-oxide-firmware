@@ -76,6 +76,9 @@ static bool page_clip_valid;
 static bool clip_valid;
 static seq_step_t step_clip;           /* one step with all its settings: hold a step + Copy / Paste */
 static bool step_clip_valid;
+static int step_clip_note = -1;       /* the copied note that lands on the row you paste at (-1: an empty step) */
+static bool copy_down, paste_down;    /* Copy / Paste held: a step tapped now takes the action instead of the track */
+static bool paste_used;
 
 /* Euclidean mode (Shift+Random): the encoders set hits, steps and rotation of the
  * selected track, and every change rewrites its notes. In a Multi track they work on one lane. */
@@ -3406,6 +3409,77 @@ static void grid_button(button_t b, bool shift)
     }
 }
 
+static void step_copy(int s, int y)
+{
+    char msg[24];
+    if (!seq_rep_applies(seq.track[cur].mode)) {
+        set_status("NO STEP COPY HERE");
+    } else if (s < cur_pat()->length) {
+        step_clip = cur_pat()->steps[s];
+        step_clip_valid = true;
+        step_clip_note = -1;                    /* the note on that row, else the step's lowest */
+        int row = row_note(y);
+        for (int i = 0; i < SEQ_POLY; i++) {
+            int n = step_clip.note[i];
+            if (n <= 127 && (step_clip_note < 0 || n == row || (step_clip_note != row && n < step_clip_note))) {
+                step_clip_note = n;
+            }
+        }
+        snprintf(msg, sizeof(msg), "COPIED STEP %d", s + 1);
+        set_status(msg);
+    }
+}
+
+/* The scale degree at or below a note, over the whole range (deg_at_or_below stops at the highest bottom row). */
+static int deg_of(int note)
+{
+    int d = 0;
+    while (deg_note(d + 1) <= note) {
+        d++;
+    }
+    return d;
+}
+
+/* `st` moved so that the note `from` lands on the note `to`, by scale rows; false if a note would leave 0-127. */
+static bool step_move(seq_step_t *st, int from, int to)
+{
+    int rows = deg_of(to) - deg_of(from);
+    for (int i = 0; i < SEQ_POLY && rows; i++) {
+        if (st->note[i] > 127) {
+            continue;
+        }
+        int d = deg_of(st->note[i]);
+        int n = d + rows < 0 ? -1 : deg_note(d + rows) + st->note[i] - deg_note(d);   /* off the scale: stays as far off */
+        if (n < 0 || n > 127) {
+            return false;
+        }
+        st->note[i] = (uint8_t)n;
+    }
+    return true;
+}
+
+static void step_paste(int s, int y)
+{
+    char msg[24];
+    if (!seq_rep_applies(seq.track[cur].mode)) {
+        set_status("NO STEP PASTE HERE");
+    } else if (!step_clip_valid) {
+        set_status("NO STEP COPIED");
+    } else if (s < cur_pat()->length) {
+        seq_step_t st = step_clip;
+        int row = row_note(y);
+        if (step_clip_note >= 0 && row >= 0 && !step_move(&st, step_clip_note, row)) {
+            set_status("OUT OF RANGE");
+            return;
+        }
+        snapshot();
+        seq_release_track(&seq, cur);
+        cur_pat()->steps[s] = st;
+        snprintf(msg, sizeof(msg), "PASTED STEP %d", s + 1);
+        set_status(msg);
+    }
+}
+
 static void on_pad(const control_event_t *e)
 {
     if (!e->pressed && kbd[e->y][e->x].down) {  /* a keyboard note ends wherever you are */
@@ -3511,6 +3585,17 @@ static void on_pad(const control_event_t *e)
         return;
     }
     int step = page * 16 + e->x;
+    if (e->pressed && (copy_down || paste_down) && !kbd_view) {     /* Copy or Paste first, then the step */
+        pad_down[e->y][e->x] = pad_used[e->y][e->x] = true;         /* its release does not toggle the note */
+        if (copy_down) {
+            step_copy(step, e->y);
+            copy_down = false;
+        } else {
+            step_paste(step, e->y);               /* stays armed: more steps can be pasted before Paste is let go */
+            paste_used = true;
+        }
+        return;
+    }
     if (e->pressed) {
         int note = row_note(e->y);
         if (step < cur_pat()->length && note >= 0) {
@@ -3655,6 +3740,31 @@ static void transpose_page(int semitones)
     *cur_pat() = probe;
     euclid_mode = false;        /* the Euclid pattern would overwrite the change */
     snprintf(msg, sizeof(msg), "PAGE %d %+d", page + 1, semitones);
+    set_status(msg);
+}
+
+static void track_copy(void)
+{
+    char msg[24];
+    clip_buf = *cur_pat();
+    clip_valid = true;
+    snprintf(msg, sizeof(msg), "COPIED TRACK %d", cur + 1);
+    set_status(msg);
+}
+
+static void track_paste(void)
+{
+    char msg[24];
+    if (!clip_valid) {
+        set_status("NO TRACK COPIED");
+        return;
+    }
+    snapshot();
+    seq_release_track(&seq, cur);
+    *cur_pat() = clip_buf;
+    page = clampi(page, 0, (cur_pat()->length - 1) / 16);
+    euclid_mode = false;
+    snprintf(msg, sizeof(msg), "PASTED TRACK %d", cur + 1);
     set_status(msg);
 }
 
@@ -3915,56 +4025,28 @@ static void on_button(button_t b)
             rnd_turned = false;
         }
         break;
-    case BTN_COPY: {
-        char msg[24];
+    case BTN_COPY:
         if (held.valid && !shift) {             /* a held step: copy just that one */
-            int s = page * 16 + held.x;
             held.paged = true;                  /* letting go of it must not toggle the note */
-            if (!seq_rep_applies(seq.track[cur].mode)) {
-                set_status("NO STEP COPY HERE");
-            } else if (s < cur_pat()->length) {
-                step_clip = cur_pat()->steps[s];
-                step_clip_valid = true;
-                snprintf(msg, sizeof(msg), "COPIED STEP %d", s + 1);
-                set_status(msg);
-            }
-            break;
-        }
-        if (shift) {
+            step_copy(page * 16 + held.x, held.y);
+        } else if (shift) {
+            char msg[24];
             seq_page_copy(cur_pat(), page, &page_clip);
             page_clip_valid = true;
             snprintf(msg, sizeof(msg), "COPIED PAGE %d", page + 1);
+            set_status(msg);
         } else {
-            clip_buf = *cur_pat();
-            clip_valid = true;
-            snprintf(msg, sizeof(msg), "COPIED TRACK %d", cur + 1);
+            copy_down = true;                   /* the track, on release, unless a step is tapped meanwhile */
         }
-        set_status(msg);
         break;
-    }
-    case BTN_PASTE: {
-        char msg[24];
+    case BTN_PASTE:
         if (held.valid && !shift) {             /* a held step: paste the copied one over it */
-            int s = page * 16 + held.x;
             held.paged = true;
-            if (!seq_rep_applies(seq.track[cur].mode)) {
-                set_status("NO STEP PASTE HERE");
-            } else if (!step_clip_valid) {
-                set_status("NO STEP COPIED");
-            } else if (s < cur_pat()->length) {
-                snapshot();
-                seq_release_track(&seq, cur);
-                cur_pat()->steps[s] = step_clip;
-                snprintf(msg, sizeof(msg), "PASTED STEP %d", s + 1);
-                set_status(msg);
-            }
-            break;
-        }
-        if (shift && !page_clip_valid) {
+            step_paste(page * 16 + held.x, held.y);
+        } else if (shift && !page_clip_valid) {
             set_status("NO PAGE COPIED");
-        } else if (!shift && !clip_valid) {
-            set_status("NO TRACK COPIED");
         } else if (shift) {
+            char msg[24];
             snapshot();
             seq_release_track(&seq, cur);
             seq_page_paste(cur_pat(), page, &page_clip);
@@ -3972,16 +4054,9 @@ static void on_button(button_t b)
             snprintf(msg, sizeof(msg), "PASTED PAGE %d", page + 1);
             set_status(msg);
         } else {
-            snapshot();
-            seq_release_track(&seq, cur);
-            *cur_pat() = clip_buf;
-            page = clampi(page, 0, (cur_pat()->length - 1) / 16);
-            euclid_mode = false;
-            snprintf(msg, sizeof(msg), "PASTED TRACK %d", cur + 1);
-            set_status(msg);
+            paste_down = true;                  /* the same: on release */
         }
         break;
-    }
     case BTN_UNDO: {            /* Undo steps back, Shift + Undo steps forward again (10 levels each way) */
         int t = shift ? undo_redo(&history, &seq) : undo_undo(&history, &seq);
         if (t < 0) {
@@ -4021,7 +4096,17 @@ static void on_button_release(button_t b)
 {
     seq_track_t *tk = &seq.track[cur];
     char msg[24];
-    if (b == BTN_RANDOM && rnd_down) {
+    if (b == BTN_COPY) {
+        if (copy_down) {
+            copy_down = false;
+            track_copy();
+        }
+    } else if (b == BTN_PASTE) {
+        if (paste_down && !paste_used) {
+            track_paste();
+        }
+        paste_down = paste_used = false;
+    } else if (b == BTN_RANDOM && rnd_down) {
         rnd_down = false;
         if (!rnd_turned) {
             random_roll();

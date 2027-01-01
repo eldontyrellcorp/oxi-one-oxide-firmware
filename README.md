@@ -81,7 +81,7 @@ are not photos of the unit.)*
 - **20 named projects** with an on-screen pad keyboard for naming, and **delete** (a project may use two flash sectors).
 - **Repeat and accumulator** per step (Mono, Chord, Poly): a step can fire up to 8 times over up to 8 steps, and can climb or fall along the scale each time it plays.
 - **10 levels of undo and redo.**
-- Euclidean pattern generator (one rhythm per lane in Multi), range fill, page copy/paste/duplicate, transpose (track or page).
+- Euclidean pattern generator (one rhythm per lane in Multi), range fill, single-step and page copy/paste, page duplicate, transpose (track or page).
 - **Random fill** with adjustable density, lanes per step (Multi) and velocity range (hold Random + encoders).
 - Scale quantisation (12 scales, any root), swing, **internal / MIDI / jack (4 or 24 PPQN)** clock, configurable
   clock-out rate and MIDI clock/start-stop output.
@@ -233,7 +233,7 @@ Your official projects are not touched by either firmware switch (see the flash 
 | **Shift + Right / Left** | Transpose +1 / -1 octave. Refused ("OUT OF RANGE") if any note would leave 0-127 |
 | Hold **Mod** + arrows | Same transposes, but only the 16 steps of the page you are viewing |
 | **Copy**, **Paste** | Copy the track / paste onto the selected track |
-| Hold a step + **Copy**, **Paste** | Mono, Chord, Poly: copy that one step with all its settings (notes, velocity, gate, probability, ratchet, timing, lock, repeat, accumulator) / paste it over the held step. Works across pages and tracks; Undo reverses it |
+| Hold a step + **Copy**, **Paste** | Mono, Chord, Poly: copy that one step with all its settings (notes, velocity, gate, probability, ratchet, timing, lock, repeat, accumulator) / paste it over the held step, **at the pitch of the pad you press** (a chord or several notes move together, by scale rows). Either order works (hold the step and press the button, or hold the button and tap the step). Works across pages and tracks; Undo reverses it. The whole-track Copy and Paste act when the button is let go |
 | **Shift + Copy**, **Shift + Paste** | Copy the 16 steps on the pads (a page) / paste them onto the page you are viewing, on any track. The page clipboard is separate from the track clipboard |
 | **Shift + Init** (x2) | Duplicate: copy the viewed page onto the next one and lengthen the track to include it. Asks first if that page has notes |
 | **Init** | Clear the track (asks first; Undo brings it back) |
