@@ -15,7 +15,7 @@ an LFO, live recording, per-track clock division, a song arranger, 20 named proj
 |---|---|
 | Hardware | OXI ONE **MK1** only (the MKII has different hardware) |
 | Version | OXIDE 2.5 (shown in the Config menu as `OXIDE2.5`) |
-| Size | about 118 KB of the unit's flash |
+| Size | about 121 KB of the unit's flash |
 | Language | C (GNU C11), no RTOS, no dynamic memory |
 | Tests | host-side unit tests for the engine, the saved-project format, undo and Euclid (see [Development](#development)) |
 
@@ -81,6 +81,7 @@ are not photos of the unit.)*
 - **20 named projects** with an on-screen pad keyboard for naming, and **delete** (a project may use two flash sectors).
 - **Repeat and accumulator** per step (Mono, Chord, Poly): a step can fire up to 8 times over up to 8 steps, and can climb or fall along the scale each time it plays.
 - **Multi lanes:** mute, solo, own length (polyrhythms) and level per lane.
+- **Play from a MIDI keyboard**, and **back up and restore projects** from the OXIDE Installer.
 - **10 levels of undo and redo.**
 - Euclidean pattern generator (one rhythm per lane in Multi), range fill, single-step and page copy/paste, page duplicate, transpose (track or page).
 - **Random fill** with adjustable density, lanes per step (Multi) and velocity range (hold Random + encoders).
@@ -113,7 +114,8 @@ The AppImage runs on any 64-bit Linux distribution with glibc 2.35 or newer (Ubu
 there is also a plain binary, `OXIDE-Installer-linux`, and older systems can run it from source (below).
 Without the window: `python3 installer/oxide_installer.py --cli` (installs the latest) or `--list`, `--check FILE`; `--cli-bt` installs the latest Bluetooth chip updater and `--check-bt ZIP` checks one.
 Run it from source with Python 3.9+, Tk, and `pip install -r installer/requirements.txt` (on Linux, `amidi` from
-alsa-utils is used when present). Tests: `python3 installer/test_core.py FIRMWARE.syx FIRMWARE.bin`.
+alsa-utils is used when present). Tests: `python3 installer/test_core.py FIRMWARE.syx FIRMWARE.bin`, and
+`python3 installer/test_backup.py test/backup_pipe` (built as under [Development](#development)).
 
 ### Building it yourself
 
@@ -472,6 +474,14 @@ to modulate a modular filter from a sequence while a MIDI track plays the notes.
 
 ---
 
+### Playing from a MIDI keyboard
+
+A keyboard sending on the selected track's MIDI channel (USB, TRS input or Bluetooth) **plays that track**: its MIDI output,
+CV and gates, through its arpeggiator if that is on and the sequencer is running. With Rec armed the notes are recorded too.
+The notes are played as they come (not forced into the scale). On a Multi track a key that matches a lane's note goes to that
+lane's channel. What a key plays is not sent back to the port it came in on (USB stays silent for a USB keyboard), so a
+computer that echoes MIDI cannot loop it.
+
 ## Arpeggiator
 
 Per track. **Tap Arp** to switch it on or off for the selected track (its LED shows the state). **Hold Arp** and turn the encoders to edit it;
@@ -765,6 +775,21 @@ Up to **20 named projects** in the OXI ONE's external flash. **Nothing is writte
 
 ---
 
+## Back up and restore your projects
+
+The OXIDE Installer (1.2 or newer) can copy your projects to a file and put them back.
+
+1. With OXIDE running (not the bootloader), connect USB, **stop the sequencer** and set **Config > BACKUP** to **ON**.
+2. In the installer press **Back up...** (or `oxide_installer.py --backup projects.oxbackup`).
+3. To put them back press **Restore...** (or `--restore projects.oxbackup`). Each project goes into the slot it came from and
+   **replaces what is saved there**; other slots are not touched. Then load a project as usual.
+4. Switch **BACKUP** off. It is also off after every power-on; while it is off the unit refuses all backup requests.
+
+A restore is written next to the project it replaces, which only stops counting once the new one has passed its check, so a
+damaged file or a pulled cable leaves the old project. OXIDE erases its flash at a limited rate, so restoring many projects
+can pause for a while. The backup holds what OXIDE saved (patterns, settings, names), not the official firmware's projects,
+settings or calibration.
+
 ## Config menu
 
 ![The config menu](docs/screens/8_menu.png)
@@ -803,6 +828,7 @@ track** come first, then the global rows.
 | | BT IN/OUT | Bytes received from and sent to the Bluetooth chip (last three digits), to check the link |
 | | REC COUNT, COUNT CLICK, CLICK NOTE | Count-in before recording: OFF, 1, 2 or 4 bars; a MIDI metronome on channel 10 (OFF / MIDI 10); and its note (0-127, default 37, sounds when you change it). Saved with the project |
 | | PAD LEDS, BUTTON LED, SCREEN | Brightness (pads 10-100 %, buttons 0-7, screen 1-16), saved with the project |
+| | BACKUP | ON lets the OXIDE Installer back up and restore projects (OFF at every power-on) |
 | | FIRMWARE | `OXIDE2.5` |
 
 ---
@@ -981,6 +1007,7 @@ gcc $S test/test_mxcond.c src/seq.c            -o test/test_mxcond && test/test_
 gcc $S test/test_mext.c src/mext.c             -o test/test_mext   && test/test_mext      # monome serial protocol
 gcc $S test/test_euclid.c src/euclid.c         -o test/test_euclid && test/test_euclid
 gcc $S test/test_persist.c test/stub_storage.c src/persist.c src/seq.c -o test/test_persist && test/test_persist
+gcc $S test/backup_pipe.c test/stub_storage.c src/backup.c src/persist.c src/seq.c src/euclid.c -o test/backup_pipe && python3 installer/test_backup.py test/backup_pipe
 ```
 
 `test_persist` runs against a RAM stand-in for the SDK's storage layer with the same protection and erase rules. It checks round-trips of every
@@ -1019,7 +1046,7 @@ unit's state and the last crash. Build with `-DOXIDE_DEBUG=OFF` to leave it out.
 
 - **Per-step chord types** (a different chord quality per step) are not built: every step of a Chord track shares the track's chord. (Since version 12
   a project can use a second flash sector, so there is room for it now.)
-- Bluetooth MIDI is not implemented.
+- Bluetooth MIDI needs the optional Bluetooth chip firmware (see [Bluetooth MIDI](#bluetooth-midi)).
 - A pattern holds steps and matrices, not settings: track modes, chords, arp, LFO and the like are the same in every pattern, and a mode change affects all of them.
 - An output carries one thing at a time: its pitch, velocity, envelope, a modulation (CV/Gate assignment, or CV MODE), or a modulation lane. Modulation lanes have no smoothing of their own on MIDI beyond the SMOOTH glide, and the four encoders are not live macros outside the modulation page.
 - A ratchet plays the step's notes together (a chord is not strummed again on the repeats); an arpeggiator ignores ratchets.

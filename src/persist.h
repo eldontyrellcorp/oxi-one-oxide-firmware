@@ -65,6 +65,19 @@ typedef struct {
     uint32_t counter;           /* save order across all slots: higher = newer */
 } project_info_t;
 
+/*
+ * Backup and restore of one project, as the flash sectors of its newest copy: unit 0 is the project's sector, 1 the spill
+ * sector, 2.. the pattern pool. Restoring writes into the slot's other copy and only then retires the old one.
+ */
+#define PERSIST_UNITS       (2u + PROJECT_EXT_SECTORS)
+#define PERSIST_UNIT_SIZE   4096u
+persist_result_t persist_backup_info(int slot, uint16_t *units, char name[PROJECT_NAME_LEN + 1]);
+bool persist_backup_read(int slot, unsigned unit, unsigned off, uint8_t *dst, unsigned n);  /* after persist_backup_info(slot) */
+persist_result_t persist_restore_begin(int slot);
+persist_result_t persist_restore_prepare(unsigned unit);                                    /* erases it, if it isn't blank */
+persist_result_t persist_restore_write(unsigned unit, unsigned off, const uint8_t *src, unsigned n);
+persist_result_t persist_restore_end(void);                                                 /* checks the project, then it counts */
+
 /* Reads the whole project area (a few tens of ms). */
 persist_result_t persist_list(project_info_t out[PROJECT_COUNT]);
 

@@ -22,6 +22,7 @@
 #include "mext.h"
 #include "monome_usb.h"
 #include "persist.h"
+#include "backup.h"
 #include "ble.h"
 #include "scales.h"
 #include "undo.h"
@@ -159,6 +160,7 @@ static uint32_t rec_hold_until, rec_hold_from;  /* armed while running: no recor
 static bool countin_from_start;
 static void kbd_release_all(void);
 static void rec_midi(const uint8_t *d);
+static bool matrix_track(void);
 
 /* Arranger editor (the Arranger button): the song's sections as a list. */
 static bool arr_open;
@@ -166,12 +168,20 @@ static int arr_sel;         /* 0 = song on/off, 1..len = a section, len+1 = "add
 
 /* ------------------------------------------------------------ MIDI and CV */
 
+/* While a key from a MIDI keyboard is played, what it sends is kept off the port it came in on. */
+static enum { ECHO_ALL, ECHO_NOT_USB, ECHO_NOT_BLE } midi_echo;
+static bool backup_on;          /* Config > BACKUP: the computer may read and restore projects (off at every start) */
+
 /* Every message goes out on the TRS jack, over USB and over Bluetooth (when it is on). */
 static void midi_out(const uint8_t *msg, size_t n)
 {
     midi_write(MIDI_TRS_OUT, msg, n);
-    midi_write(MIDI_USB, msg, n);
-    ble_write(msg, n);
+    if (midi_echo != ECHO_NOT_USB) {
+        midi_write(MIDI_USB, msg, n);
+    }
+    if (midi_echo != ECHO_NOT_BLE) {
+        ble_write(msg, n);
+    }
 }
 
 static void midi_send3(uint8_t status, uint8_t a, uint8_t b)
@@ -770,14 +780,63 @@ static void set_clock_source(clock_src_t s)
     jack_seen = clock_in_count();
 }
 
+/* Keys held on a MIDI keyboard: they play the track that was selected when they went down. */
+static struct { bool on, arp; uint8_t track, from; } ext_key[128];
+
+static void ext_key_off(int note)
+{
+    if (!ext_key[note].on) {
+        return;
+    }
+    ext_key[note].on = false;
+    midi_echo = ext_key[note].from;
+    if (ext_key[note].arp) {
+        seq_live_remove(&seq, ext_key[note].track, (uint8_t)note);
+    } else {
+        out_note_off(NULL, ext_key[note].track, (uint8_t)note);
+    }
+    midi_echo = ECHO_ALL;
+}
+
+/* A note on the selected track's channel plays that track: its MIDI channel(s), CV and gates, and its arpeggiator. */
+static void ext_key_play(const uint8_t *d, uint8_t from)
+{
+    int note = d[1] & 0x7F;
+    if ((d[0] & 0xF0) != 0x90 || d[2] == 0) {
+        ext_key_off(note);
+        return;
+    }
+    if ((d[0] & 0x0F) != chan[cur] || matrix_track()) {
+        return;
+    }
+    ext_key_off(note);
+    ext_key[note].on = true;
+    ext_key[note].track = (uint8_t)cur;
+    ext_key[note].from = from;
+    ext_key[note].arp = running && seq_arp_applies(&seq.track[cur]);
+    midi_echo = from;
+    if (ext_key[note].arp) {
+        seq_live_add(&seq, cur, (uint8_t)note, d[2]);
+    } else {
+        out_note_on(NULL, cur, (uint8_t)note, d[2]);
+    }
+    midi_echo = ECHO_ALL;
+}
+
+static void backup_send(const uint8_t *msg, size_t n)
+{
+    midi_write(MIDI_USB, msg, n);
+}
+
 /* A complete message from USB, the TRS jack or Bluetooth. */
-static void midi_in_msg(const uint8_t *data, size_t len)
+static void midi_in_msg(const uint8_t *data, size_t len, uint8_t from)
 {
     if (grid_open && !grid_serial && len == 3 && (data[0] & 0x0F) == GRID_CH && (data[0] & 0xF0) >= 0x80 && (data[0] & 0xF0) <= 0xB0) {
         grid_in(data);                          /* on the Grid page, channel 16 is the host lighting the pads */
         return;
     }
     if (len == 3 && (data[0] & 0xF0) >= 0x80 && (data[0] & 0xF0) <= 0x90) {
+        ext_key_play(data, from);
         rec_midi(data);                         /* a key on a MIDI keyboard: recorded if Rec is armed */
         return;
     }
@@ -814,7 +873,7 @@ static void ble_in_service(void)
     uint8_t b;
     while (ble_read_byte(&b)) {
         if (b >= 0xF8) {                        /* real-time: complete at once, even inside another message */
-            midi_in_msg(&b, 1);
+            midi_in_msg(&b, 1, ECHO_NOT_BLE);
         } else if (b == 0xF0) {
             sysex = true;
             status = 0;
@@ -832,7 +891,7 @@ static void ble_in_service(void)
         } else if (!sysex && status && need) {
             msg[have++] = b;
             if (have == need) {
-                midi_in_msg(msg, need);
+                midi_in_msg(msg, need, ECHO_NOT_BLE);
                 have = 1;                       /* running status: the next data bytes reuse the status */
             }
         }
@@ -843,7 +902,13 @@ static void midi_in_service(void)
 {
     midi_msg_t m;
     while (midi_read(&m)) {
-        midi_in_msg(m.data, m.len);
+        if (m.port == MIDI_USB && backup_sysex(m.data, m.len, backup_on, running, backup_send)) {
+            if (backup_on && !running) {
+                set_status(m.data[4] >= BK_BEGIN ? "RESTORING..." : "BACKUP...");
+            }
+            continue;
+        }
+        midi_in_msg(m.data, m.len, m.port == MIDI_USB ? ECHO_NOT_USB : ECHO_ALL);
     }
     ble_in_service();
 }
@@ -1214,7 +1279,7 @@ static void proj_type(char c)
 
 /* Sections follow the official firmware's Config menu: MIDI, ANALOG, SYSTEM. */
 enum { MENU_CHAN0 = 0, MENU_GATEV = SEQ_TRACKS, MENU_CLOCK, MENU_CLKOUT, MENU_MCLK, MENU_MSS,
-       MENU_COUNTIN, MENU_CLICK, MENU_CLICKNOTE, MENU_ASSIGN, MENU_GRID, MENU_MONOME, MENU_BLE, MENU_BLEIO, MENU_PADLED, MENU_BTNLED, MENU_SCREEN, MENU_VERSION, MENU_COUNT,
+       MENU_COUNTIN, MENU_CLICK, MENU_CLICKNOTE, MENU_ASSIGN, MENU_GRID, MENU_MONOME, MENU_BLE, MENU_BLEIO, MENU_PADLED, MENU_BTNLED, MENU_SCREEN, MENU_BACKUP, MENU_VERSION, MENU_COUNT,
        /* the selected track's own settings, listed first */
        MENU_MODE = MENU_COUNT, MENU_CTYPE, MENU_CVOICE, MENU_CSPREAD, MENU_CSTRUM, MENU_LFOCC, MENU_ARPLEN, MENU_ARPGATE,
        MENU_DIV, MENU_HUMT, MENU_HUMV, MENU_TSWING, MENU_CVMODE, MENU_LOCKCC,
@@ -1572,6 +1637,10 @@ static void menu_text(int i, char *name, char *value, char *section)
         snprintf(name, 12, "SCREEN");
         snprintf(value, 9, "%d", screen_level);
         break;
+    case MENU_BACKUP:
+        snprintf(name, 12, "BACKUP");
+        snprintf(value, 9, "%s", backup_on ? "ON" : "OFF");
+        break;
     default:
         snprintf(name, 12, "FIRMWARE");
         snprintf(value, 9, "OXIDE2.5");
@@ -1795,6 +1864,10 @@ static void menu_change(int i, int d)
     case MENU_SCREEN:
         screen_level = (uint8_t)clampi(screen_level + d, 1, 16);
         apply_config();
+        break;
+    case MENU_BACKUP:
+        backup_on = d > 0;
+        set_status(backup_on ? "USE THE INSTALLER" : "BACKUP OFF");
         break;
     default:
         break;

@@ -15,12 +15,13 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import webbrowser
 
 import oxide_core as core
 
 APP = "OXIDE Installer"
-VERSION = "1.1"
+VERSION = "1.2"
 REPO_URL = f"https://github.com/{core.REPO}"
 
 BG, CARD, FG, MUTED = "#15161a", "#1f2127", "#eceef2", "#8b909c"
@@ -31,6 +32,24 @@ def cli(argv):
     if argv[0] == "--list":
         for r in core.list_releases():
             print(r["tag"], r["date"], r["name"], "(syx)" if r.get("syx") else "(bin)")
+        return 0
+    if argv[0] == "--backup" and len(argv) > 1:
+        n = core.backup_projects(argv[1], progress=lambda d, t: print(f"\r{d}/{t}", end="", flush=True))
+        print(f"\nSaved {n} project(s) to {argv[1]}")
+        return 0
+    if argv[0] == "--restore" and len(argv) > 1:
+        projects = core.load_backup(argv[1])
+        link = core.open_app_link()
+        have = {p["slot"]: p["name"] for p in core.list_projects(link)}
+        for p in projects:
+            old = f"   (replaces {have[p['slot']]!r})" if p["slot"] in have else ""
+            print(f"  slot {p['slot'] + 1:2d}: {p['name']}{old}")
+        if "--yes" not in argv and input("Restore these projects? [y/N] ").strip().lower() != "y":
+            link.close()
+            return 1
+        n = core.restore_projects(projects, link, progress=lambda d, t: print(f"\r{d}/{t}", end="", flush=True),
+                                  waiting=lambda: print("\nwaiting: the OXI ONE limits how often it erases"))
+        print(f"\nRestored {n} project(s). On the OXI ONE, switch Config > BACKUP off and load a project.")
         return 0
     if argv[0] == "--check":
         msgs = core.load_messages(argv[1])
@@ -80,8 +99,8 @@ class App:
         self.root = tk.Tk()
         self.root.title(APP)
         self.root.configure(bg=BG)
-        self.root.geometry("760x720")
-        self.root.minsize(680, 640)
+        self.root.geometry("760x820")
+        self.root.minsize(680, 760)
         self.q = queue.Queue()
         self.tmp = tempfile.mkdtemp(prefix="oxide-")
         self.releases = []
@@ -153,7 +172,7 @@ class App:
         self.bt_btn.pack(side="left", padx=8)
         self.fw_status = ttk.Label(c1, text="", style="Muted.TLabel")
         self.fw_status.pack(anchor="w", pady=(8, 4))
-        self.notes = self._text(c1, 6)
+        self.notes = self._text(c1, 4)
         self.notes.pack(fill="x")
 
         c2 = self._card(wrap, "2  Your OXI ONE")
@@ -181,6 +200,16 @@ class App:
         self.msg = ttk.Label(c3, text="", style="Card.TLabel", wraplength=640, justify="left")
         self.msg.pack(anchor="w")
 
+        c4 = self._card(wrap, "Your projects (optional)")
+        ttk.Label(c4, text="With OXIDE running (not in bootloader mode), sequencer stopped, switch on Config > BACKUP.",
+                  style="Card.TLabel", justify="left", wraplength=640).pack(anchor="w")
+        row = ttk.Frame(c4, style="Card.TFrame")
+        row.pack(fill="x", pady=(8, 0))
+        self.backup_btn = ttk.Button(row, text="Back up...", command=self._backup)
+        self.backup_btn.pack(side="left")
+        self.restore_btn = ttk.Button(row, text="Restore...", command=self._restore)
+        self.restore_btn.pack(side="left", padx=8)
+
         foot = ttk.Frame(wrap)
         foot.pack(fill="x", side="bottom")
         link = ttk.Label(foot, text="Unofficial community firmware, not made by OXI Instruments. Project page", style="Sub.TLabel", cursor="hand2")
@@ -203,6 +232,8 @@ class App:
         self.install_btn.configure(state="normal" if ready else "disabled")
         self.cancel_btn.configure(state="normal" if self.busy else "disabled")
         self.combo.configure(state="disabled" if self.busy else "readonly")
+        for b in (self.backup_btn, self.restore_btn):
+            b.configure(state="disabled" if self.busy else "normal")
 
     # ---- worker plumbing: threads post (kind, payload) tuples
     def _post(self, kind, *payload):
@@ -335,6 +366,66 @@ class App:
         self.dev_status.configure(text=text)
         if not self.busy:
             self._update_buttons()
+
+    # ---- projects
+    def _project_job(self, text, job):
+        """Run job() in the background; it returns the sentence to show when done."""
+        self.busy = True
+        self.cancel.clear()
+        self.bar.configure(value=0)
+        self._say(text, FG)
+        self._update_buttons()
+
+        def work():
+            try:
+                self._post("projects_done", job(), None)
+            except core.InstallError as e:
+                self._post("projects_done", None, str(e))
+            except Exception as e:  # MIDI library or OS errors
+                self._post("projects_done", None, f"{type(e).__name__}: {e}")
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_projects_done(self, text, error):
+        self.busy = False
+        if error is None:
+            self._say(text, OK)
+        else:
+            self._say(f"Not finished: {error}.", BAD)
+        self._update_buttons()
+
+    def _share(self, done, total):
+        self._post("share", 100 * done / total)
+
+    def _on_share(self, pct):
+        self.bar.configure(value=pct)
+
+    def _backup(self):
+        path = self.fd.asksaveasfilename(title="Save the backup", defaultextension=".oxbackup",
+                                         initialfile=time.strftime("oxide-%Y-%m-%d.oxbackup"),
+                                         filetypes=[("OXIDE backup", "*.oxbackup"), ("All files", "*.*")])
+        if path:
+            self._project_job("Backing up your projects...", lambda: "Saved {} project(s) to {}.".format(
+                core.backup_projects(path, progress=self._share, cancel=self.cancel), path))
+
+    def _restore(self):
+        path = self.fd.askopenfilename(title="Restore from a backup", filetypes=[("OXIDE backup", "*.oxbackup"), ("All files", "*.*")])
+        if not path:
+            return
+        try:
+            projects = core.load_backup(path)
+        except (core.InstallError, OSError) as e:
+            self._say(f"Not restored: {e}.", BAD)
+            return
+        lines = "\n".join(f"  slot {p['slot'] + 1}: {p['name']}" for p in projects)
+        if not self.mb.askokcancel(APP, f"Restoring writes these projects to your OXI ONE and REPLACES whatever "
+                                        f"is saved in those slots:\n\n{lines}\n\nContinue?", icon="warning"):
+            return
+        self._project_job("Restoring your projects. Do not unplug the OXI ONE.", lambda: "Restored {} project(s). Switch Config > BACKUP off, then load a project.".format(
+            core.restore_projects(projects, progress=self._share, cancel=self.cancel,
+                                  waiting=lambda: self._post("waiting"))))
+
+    def _on_waiting(self):
+        self._say("Waiting a moment: the OXI ONE limits how often it erases...", WARN)
 
     # ---- install
     def _install(self):

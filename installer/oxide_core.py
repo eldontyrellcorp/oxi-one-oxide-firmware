@@ -8,9 +8,11 @@ The update protocol (SysEx page format, ACK/NACK handshake) is the one of the
 official OXI ONE MK1 SDK, https://github.com/OXI-Instruments/OXI-ONE-MK1-SDK
 (MIT licence, Copyright (c) 2026 OXI Instruments), tools/oxi_one_upload.py.
 This file re-implements it so the installer can ship as a single program.
-It never touches anything but the bootloader's firmware-update channel.
+Installing only ever talks to the bootloader's firmware-update channel. Backing up
+and restoring projects talks to a running OXIDE that has Config > BACKUP switched on.
 """
 
+import base64
 import hashlib
 import json
 import os
@@ -260,8 +262,8 @@ def _import_rtmidi():
         return None
 
 
-def _amidi_device():
-    """Linux: the raw MIDI device of the bootloader, or None."""
+def _amidi_device(name=BOOTLOADER_PORT):
+    """Linux: the raw MIDI device of the bootloader (or of the port with `name`), or None."""
     if not sys.platform.startswith("linux") or not shutil.which("amidi"):
         return None
     try:
@@ -270,7 +272,7 @@ def _amidi_device():
         return None
     for line in out.splitlines():
         m = re.search(r"hw:(\d+),(\d+),(\d+)\s+(.*)", line)
-        if m and BOOTLOADER_PORT.lower() in m.group(4).lower():
+        if m and name.lower() in m.group(4).lower():
             dev = f"/dev/snd/midiC{m.group(1)}D{m.group(2)}"
             return dev if os.path.exists(dev) else None
     return None
@@ -341,15 +343,15 @@ class _RawLink:
 
 
 class _RtLink:
-    def __init__(self, rt):
+    def __init__(self, rt, name=BOOTLOADER_PORT, missing="the OXI ONE is not in bootloader mode"):
         self.out, self.inp = rt.MidiOut(), rt.MidiIn()
         self.inp.ignore_types(sysex=False)
         self.q = queue.Queue()
         for midi in (self.out, self.inp):
             ports = midi.get_ports()
-            idx = [i for i, p in enumerate(ports) if BOOTLOADER_PORT.lower() in p.lower()]
+            idx = [i for i, p in enumerate(ports) if name.lower() in p.lower()]
             if not idx:
-                raise InstallError("the OXI ONE is not in bootloader mode")
+                raise InstallError(missing)
             midi.open_port(idx[0])
         self.inp.set_callback(lambda ev, _d: self.q.put(bytes(ev[0])))
 
@@ -423,6 +425,202 @@ def upload(msgs, progress=None, cancel=None, link=None):
             link.close()
         except Exception:
             pass
+
+
+# --- project backup and restore (the protocol of src/backup.c) ---------------
+APP_PORT = "OXIDE"
+BK_HEADER = bytes([0xF0, 0x7D, ord("O"), ord("X")])
+BK_HELLO, BK_INFO, BK_READ, BK_BEGIN, BK_PREPARE, BK_WRITE, BK_END = range(1, 8)
+BK_OK, BK_EMPTY, BK_LOCKED, BK_BUSY, BK_FAIL, BK_OFF, BK_RUNNING, BK_BAD = range(8)
+BK_CHUNK, BK_SECTOR = 128, 4096
+BK_BUSY_WAIT_S = 16.0       # the unit limits how often it erases: one more sector every 15 s
+BK_BUSY_TRIES = 8
+_BK_ERRORS = {
+    BK_LOCKED: "that slot holds data that is not OXIDE's; it was left alone",
+    BK_FAIL: "the OXI ONE could not write or check the data",
+    BK_OFF: "switch on Config > BACKUP on the OXI ONE",
+    BK_RUNNING: "stop the sequencer on the OXI ONE first",
+    BK_BAD: "the OXI ONE did not accept the request (was a project saved on it meanwhile?)",
+}
+
+
+def pack7(data):
+    out = bytearray()
+    for i in range(0, len(data), 7):
+        group = data[i:i + 7]
+        out.append(sum((b >> 7) << k for k, b in enumerate(group)))
+        out += bytes(b & 0x7F for b in group)
+    return bytes(out)
+
+
+def unpack7(data):
+    out = bytearray()
+    for i in range(0, len(data), 8):
+        high = data[i]
+        out += bytes(b | (((high >> k) & 1) << 7) for k, b in enumerate(data[i + 1:i + 8]))
+    return bytes(out)
+
+
+def open_app_link():
+    """The MIDI port of a running OXIDE."""
+    missing = "no OXI ONE running OXIDE was found: switch it on and connect it over USB"
+    dev = _amidi_device(APP_PORT)
+    if dev:
+        try:
+            return _RawLink(dev)
+        except OSError:
+            pass
+    rt = _import_rtmidi()
+    if rt is None:
+        raise InstallError(midi_support_problem() or missing)
+    return _RtLink(rt, APP_PORT, missing)
+
+
+def _ask(link, cmd, *args, data=b"", timeout=3.0, tries=3):
+    """One request; returns (status, payload). Every request may safely be sent again."""
+    msg = BK_HEADER + bytes([cmd, *args]) + data + bytes([END])
+    for _ in range(tries):
+        link.send(msg)
+        end = time.monotonic() + timeout
+        while True:
+            reply = link.read(max(0.0, end - time.monotonic()))
+            if reply is None:
+                break
+            reply = bytes(b for b in reply if b < 0xF8)     # clock and the like may arrive in between
+            if reply.startswith(BK_HEADER + bytes([cmd | 0x40])) and len(reply) >= 7:
+                return reply[5], reply[6:-1]
+            if time.monotonic() >= end:
+                break
+    raise InstallError("the OXI ONE did not answer (is this the latest OXIDE, with Config > BACKUP on?)")
+
+
+def _check(status):
+    if status != BK_OK:
+        raise InstallError(_BK_ERRORS.get(status, f"the OXI ONE answered with error {status}"))
+
+
+def _patiently(link, cmd, *args, cancel=None, waiting=None):
+    """A request that erases: wait out the unit's erase limit."""
+    for _ in range(BK_BUSY_TRIES):
+        status, payload = _ask(link, cmd, *args)
+        if status != BK_BUSY:
+            _check(status)
+            return payload
+        if waiting:
+            waiting()
+        stop = time.monotonic() + BK_BUSY_WAIT_S
+        while time.monotonic() < stop:
+            if cancel is not None and cancel.is_set():
+                raise InstallError("cancelled")
+            time.sleep(min(0.2, BK_BUSY_WAIT_S))
+    raise InstallError("the OXI ONE keeps refusing to erase; try again in a few minutes")
+
+
+def list_projects(link):
+    """[{slot, name, units}] of the slots that hold a project, plus the number of slots."""
+    status, hello = _ask(link, BK_HELLO)
+    _check(status)
+    if len(hello) < 3 or hello[0] != 1:
+        raise InstallError("this OXIDE speaks a newer backup protocol: update the installer")
+    out = []
+    for slot in range(hello[1]):
+        status, info = _ask(link, BK_INFO, slot)
+        if status in (BK_EMPTY, BK_LOCKED):
+            continue
+        _check(status)
+        mask = info[0] | info[1] << 7
+        out.append({"slot": slot, "name": info[2:].decode("ascii", "replace"),
+                    "units": [u for u in range(hello[2]) if mask >> u & 1]})
+    return out
+
+
+def backup_projects(path, link=None, progress=None, cancel=None):
+    """Save every project on the unit to a file. Returns how many."""
+    link = link or open_app_link()
+    try:
+        projects = list_projects(link)
+        if not projects:
+            raise InstallError("there is no saved project on the OXI ONE")
+        total = sum(len(p["units"]) for p in projects)
+        done = 0
+        saved = []
+        for p in projects:
+            _ask(link, BK_INFO, p["slot"])                   # selects the copy that READ reads
+            sectors = {}
+            for u in p["units"]:
+                data = bytearray()
+                for chunk in range(BK_SECTOR // BK_CHUNK):
+                    if cancel is not None and cancel.is_set():
+                        raise InstallError("cancelled")
+                    status, payload = _ask(link, BK_READ, p["slot"], u, chunk)
+                    _check(status)
+                    part = unpack7(payload)
+                    if len(part) != BK_CHUNK:
+                        raise InstallError("a reply was damaged; try again")
+                    data += part
+                sectors[str(u)] = base64.b64encode(bytes(data).rstrip(b"\xff")).decode("ascii")
+                done += 1
+                if progress:
+                    progress(done, total)
+            saved.append({"slot": p["slot"], "name": p["name"], "sectors": sectors})
+        tmp = path + ".part"
+        with open(tmp, "w", encoding="ascii") as f:
+            json.dump({"format": "oxide-backup", "version": 1, "projects": saved}, f)
+        os.replace(tmp, path)
+        return len(saved)
+    finally:
+        link.close()
+
+
+def load_backup(path):
+    """The projects of a backup file: [{slot, name, sectors: {unit: bytes}}]."""
+    try:
+        if os.path.getsize(path) > 8 * 1024 * 1024:
+            raise ValueError
+        with open(path, encoding="ascii") as f:
+            doc = json.load(f)
+        if doc["format"] != "oxide-backup" or doc["version"] != 1:
+            raise ValueError
+        out = []
+        for p in doc["projects"]:
+            sectors = {int(u): base64.b64decode(v, validate=True) for u, v in p["sectors"].items()}
+            if not 0 <= p["slot"] < 128 or 0 not in sectors or any(not 0 <= u < 14 or not 0 < len(d) <= BK_SECTOR for u, d in sectors.items()):
+                raise ValueError
+            out.append({"slot": int(p["slot"]), "name": str(p["name"])[:12], "sectors": sectors})
+        if not out or len({p["slot"] for p in out}) != len(out):
+            raise ValueError
+        return out
+    except (ValueError, KeyError, TypeError, AttributeError, UnicodeDecodeError) as e:
+        raise InstallError("this is not an OXIDE backup file, or it is damaged") from e
+
+
+def restore_projects(projects, link=None, progress=None, cancel=None, waiting=None):
+    """Write the projects of load_backup() into their slots, replacing what is there. Returns how many."""
+    link = link or open_app_link()
+    try:
+        status, _ = _ask(link, BK_HELLO)
+        _check(status)
+        total = sum(len(p["sectors"]) for p in projects)
+        done = 0
+        for p in projects:
+            _patiently(link, BK_BEGIN, p["slot"], cancel=cancel, waiting=waiting)
+            # The pattern pool and spill first, the project's own sector last: until END the slot's old project counts.
+            for u in sorted(p["sectors"], reverse=True):
+                _patiently(link, BK_PREPARE, u, cancel=cancel, waiting=waiting)
+                data = p["sectors"][u]
+                data = data.ljust((len(data) + BK_CHUNK - 1) // BK_CHUNK * BK_CHUNK, b"\xff")
+                for chunk in range(len(data) // BK_CHUNK):
+                    if cancel is not None and cancel.is_set():
+                        raise InstallError("cancelled")
+                    status, _ = _ask(link, BK_WRITE, u, chunk, data=pack7(data[chunk * BK_CHUNK:(chunk + 1) * BK_CHUNK]))
+                    _check(status)
+                done += 1
+                if progress:
+                    progress(done, total)
+            _patiently(link, BK_END, cancel=cancel, waiting=waiting)
+        return len(projects)
+    finally:
+        link.close()
 
 
 def run_in_thread(fn, *args):

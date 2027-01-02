@@ -1070,19 +1070,20 @@ static bool slot_locked(const slot_scan_t *sc)
            || sc->spill[0] == SP_FOREIGN || sc->spill[1] == SP_FOREIGN;
 }
 
+static blob_t scan_blob;        /* a scratch project for looking at sectors (also backup and restore: RAM is short) */
+
 static void scan_slot(int slot, slot_scan_t *out, blob_t *newest_blob, bool full)
 {
-    static blob_t tmp;
     out->newest = -1;
     for (int k = 0; k < 2; k++) {
         out->spill[k] = spill_kind(spill_addr(slot, k), full, SPILL_MAGIC);
-        out->kind[k] = classify(sector_addr(slot, k), spill_addr(slot, k), ext_addr(slot, k), &tmp, full);
-        out->counter[k] = tmp.h.counter;
+        out->kind[k] = classify(sector_addr(slot, k), spill_addr(slot, k), ext_addr(slot, k), &scan_blob, full);
+        out->counter[k] = scan_blob.h.counter;
         if (out->kind[k] == SEC_VALID &&
             (out->newest < 0 || out->counter[k] - out->counter[out->newest] < 0x80000000u)) {
             out->newest = k;
             if (newest_blob) {
-                *newest_blob = tmp;
+                *newest_blob = scan_blob;
             }
         }
     }
@@ -1124,6 +1125,175 @@ static void clean_name(char out[PROJECT_NAME_LEN + 1], const char *name)
 }
 
 /* The highest counter in the whole project area: the next save gets one more. */
+/* ---- backup and restore: the sectors of one copy of a project, as they are */
+
+static int bk_slot = -1, bk_which;              /* the copy persist_backup_info() chose */
+static int rs_slot = -1, rs_which;              /* the copy being restored */
+static uint16_t rs_started;                     /* units whose first bytes (our magic) have been written */
+
+static uint32_t unit_addr(int slot, int which, unsigned unit)
+{
+    return unit == 0 ? sector_addr(slot, which) : unit == 1 ? spill_addr(slot, which) : ext_addr(slot, which) + (unit - 2) * SECTOR;
+}
+
+static uint32_t unit_magic(unsigned unit)
+{
+    return unit == 0 ? MAGIC : unit == 1 ? SPILL_MAGIC : EXT_MAGIC;
+}
+
+static bool sector_blank(uint32_t addr)
+{
+    uint8_t chunk[256];
+    for (uint32_t off = 0; off < SECTOR; off += sizeof(chunk)) {
+        storage_read(addr + off, chunk, sizeof(chunk));
+        if (!all_ff(chunk, sizeof(chunk))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+persist_result_t persist_backup_info(int slot, uint16_t *units, char name[PROJECT_NAME_LEN + 1])
+{
+    bk_slot = -1;
+    *units = 0;
+    name[0] = 0;
+    if (slot < 0 || slot >= PROJECT_COUNT) {
+        return PERSIST_BAD_SLOT;
+    }
+    if (!flash_ok()) {
+        return PERSIST_NO_FLASH;
+    }
+    slot_scan_t sc;
+    scan_slot(slot, &sc, NULL, true);
+    if (sc.newest < 0) {
+        return slot_locked(&sc) ? PERSIST_LOCKED : PERSIST_NOTHING_SAVED;
+    }
+    *units = 1;
+    for (unsigned u = 1; u < PERSIST_UNITS; u++) {          /* the other sectors that carry this save's counter */
+        uint32_t head[2];
+        storage_read(unit_addr(slot, sc.newest, u), head, sizeof(head));
+        if (head[0] == unit_magic(u) && head[1] == sc.counter[sc.newest]) {
+            *units |= (uint16_t)(1u << u);
+        }
+    }
+    classify(sector_addr(slot, sc.newest), spill_addr(slot, sc.newest), ext_addr(slot, sc.newest), &scan_blob, true);
+    memcpy(name, scan_blob.p.name, PROJECT_NAME_LEN);
+    name[PROJECT_NAME_LEN] = 0;
+    bk_slot = slot;
+    bk_which = sc.newest;
+    return PERSIST_OK;
+}
+
+bool persist_backup_read(int slot, unsigned unit, unsigned off, uint8_t *dst, unsigned n)
+{
+    if (slot != bk_slot || slot < 0 || unit >= PERSIST_UNITS || off + n > SECTOR) {
+        return false;
+    }
+    storage_read(unit_addr(slot, bk_which, unit) + off, dst, n);
+    return true;
+}
+
+persist_result_t persist_restore_begin(int slot)
+{
+    rs_slot = -1;
+    bk_slot = -1;
+    if (slot < 0 || slot >= PROJECT_COUNT) {
+        return PERSIST_BAD_SLOT;
+    }
+    if (!flash_ok()) {
+        return PERSIST_NO_FLASH;
+    }
+    slot_scan_t sc;
+    scan_slot(slot, &sc, NULL, true);
+    if (slot_locked(&sc)) {
+        return PERSIST_LOCKED;
+    }
+    int target = sc.newest < 0 ? 0 : 1 - sc.newest;
+    for (unsigned u = 2; u < PERSIST_UNITS; u++) {          /* the pool sectors too must be ours or blank */
+        if (spill_kind(unit_addr(slot, target, u), true, EXT_MAGIC) == SP_FOREIGN) {
+            return PERSIST_LOCKED;
+        }
+    }
+    uint32_t main_sector = sector_addr(slot, target);
+    if (!sector_blank(main_sector) && !storage_erase(main_sector, SECTOR)) {
+        return PERSIST_ERASE_REFUSED;
+    }
+    rs_slot = slot;
+    rs_which = target;
+    rs_started = 0;
+    return PERSIST_OK;
+}
+
+persist_result_t persist_restore_prepare(unsigned unit)
+{
+    if (rs_slot < 0 || unit >= PERSIST_UNITS) {
+        return PERSIST_BAD_SLOT;
+    }
+    uint32_t addr = unit_addr(rs_slot, rs_which, unit);
+    if (!sector_blank(addr) && !storage_erase(addr, SECTOR)) {
+        return PERSIST_ERASE_REFUSED;
+    }
+    rs_started &= (uint16_t)~(1u << unit);
+    return PERSIST_OK;
+}
+
+persist_result_t persist_restore_write(unsigned unit, unsigned off, const uint8_t *src, unsigned n)
+{
+    if (rs_slot < 0 || unit >= PERSIST_UNITS || n > SECTOR || off > SECTOR - n) {
+        return PERSIST_BAD_SLOT;
+    }
+    if (off == 0) {                 /* a sector must start with its magic, or it would read as somebody else's data */
+        uint32_t magic = 0;
+        if (n >= sizeof(magic)) {
+            memcpy(&magic, src, sizeof(magic));
+        }
+        if (magic != unit_magic(unit)) {
+            return PERSIST_VERIFY_FAILED;
+        }
+    } else if (!(rs_started >> unit & 1)) {
+        return PERSIST_BAD_SLOT;
+    }
+    uint32_t addr = unit_addr(rs_slot, rs_which, unit) + off;
+    if (!storage_write(addr, src, n)) {
+        return PERSIST_WRITE_FAILED;
+    }
+    uint8_t check[64];
+    for (unsigned i = 0; i < n; i += sizeof(check)) {
+        unsigned m = n - i < sizeof(check) ? n - i : sizeof(check);
+        storage_read(addr + i, check, m);
+        if (memcmp(check, src + i, m) != 0) {
+            return PERSIST_VERIFY_FAILED;
+        }
+    }
+    rs_started |= (uint16_t)(1u << unit);
+    return PERSIST_OK;
+}
+
+persist_result_t persist_restore_end(void)
+{
+    if (rs_slot < 0) {
+        return PERSIST_BAD_SLOT;
+    }
+    uint32_t addr = sector_addr(rs_slot, rs_which);
+    if (classify(addr, spill_addr(rs_slot, rs_which), ext_addr(rs_slot, rs_which), &scan_blob, true) != SEC_VALID) {
+        if (!sector_blank(addr) && !storage_erase(addr, SECTOR)) {
+            return PERSIST_ERASE_REFUSED;
+        }
+        rs_slot = -1;
+        return PERSIST_VERIFY_FAILED;           /* the slot's old project is as it was */
+    }
+    uint32_t restored = scan_blob.h.counter;
+    int other = 1 - rs_which;
+    if (classify(sector_addr(rs_slot, other), spill_addr(rs_slot, other), ext_addr(rs_slot, other), &scan_blob, true) == SEC_VALID
+        && scan_blob.h.counter - restored < 0x80000000u     /* it would still count as the newer one */
+        && !storage_erase(sector_addr(rs_slot, other), SECTOR)) {
+        return PERSIST_ERASE_REFUSED;               /* call again later */
+    }
+    rs_slot = -1;
+    return PERSIST_OK;
+}
+
 static uint32_t highest_counter(void)
 {
     uint32_t best = 0;
@@ -1141,6 +1311,7 @@ static uint32_t highest_counter(void)
 
 persist_result_t persist_save(int slot, const char *name, const seq_t *s, const persist_settings_t *set)
 {
+    rs_slot = -1;                   /* a restore in progress would work from a stale picture */
     if (slot < 0 || slot >= PROJECT_COUNT) {
         return PERSIST_BAD_SLOT;
     }

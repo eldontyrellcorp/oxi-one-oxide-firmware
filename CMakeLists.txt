@@ -8,7 +8,7 @@ project(oxide C CXX ASM)
 
 add_subdirectory(${OXI_ONE_SDK_DIR} oxi_one_sdk)
 
-oxi_one_add_firmware(oxide src/main.c src/seq.c src/persist.c src/undo.c src/euclid.c src/gfx.c src/ui.c src/ble.c src/mext.c src/monome_usb.c ${OXI_ONE_TINYUSB_DIR}/class/cdc/cdc_device.c USB_NAME "OXIDE")
+oxi_one_add_firmware(oxide src/main.c src/seq.c src/persist.c src/backup.c src/undo.c src/euclid.c src/gfx.c src/ui.c src/ble.c src/mext.c src/monome_usb.c ${OXI_ONE_TINYUSB_DIR}/class/cdc/cdc_device.c USB_NAME "OXIDE")
 target_include_directories(oxide PRIVATE src)
 # The monome grid mode changes the USB names while it is on: the SDK's string callback is wrapped (monome_usb.c).
 target_link_options(oxide PRIVATE -Wl,--wrap=tud_descriptor_string_cb)
