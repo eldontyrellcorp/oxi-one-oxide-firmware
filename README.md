@@ -15,7 +15,7 @@ an LFO, live recording, per-track clock division, a song arranger, 20 named proj
 |---|---|
 | Hardware | OXI ONE **MK1** only (the MKII has different hardware) |
 | Version | OXIDE 2.6 (shown in the Config menu as `OXIDE2.6`) |
-| Size | about 129 KB of the unit's flash |
+| Size | about 130 KB of the unit's flash |
 | Language | C (GNU C11), no RTOS, no dynamic memory |
 | Tests | host-side unit tests for the engine, the saved-project format, undo and Euclid (see [Development](#development)) |
 
@@ -375,14 +375,28 @@ releases. Notes are generated as it plays, so nothing needs to be written.
 |---|---|
 | Switch a lane on or off | Tap its row |
 | Set a lane | Hold its row: **ROLE**, **CHAN**, **OCT**, **LEVEL** |
+| A lane's own pages | Hold its row and press **Right** (see below) |
 | Shape the piece | Encoders: **DENS**, **LEN** (note length), **EVOLV** (how fast it evolves), **BRITE** (register) |
 | Freeze what is playing into a loop | **Hold** (again to carry on) |
 | A new idea | **Random** |
 
 Roles: **DRONE** (very long low notes), **PAD** (slow chord tones), **MELO** (melody: a short motif that slowly changes), **SPARK**
-(sparkle: rare high notes). Lanes have cycles of different lengths, so the whole takes a very long time to repeat. A new note never sits
+(sparkle: rare high notes).
+
+Each lane can go its own way. Every setting here starts at **AUTO**, which is what the role does:
+
+| Page | Setting | |
+|---|---|---|
+| 2 | **RATE** | Beats from one turn to the next: 1 to 61 |
+| | **CHNCE** | The chance it plays on a turn: 0-100 % |
+| | **LEN** | Note length, 10-200 % of a turn. A lane plays one note at a time, so its next note cuts the last |
+| | **NOTES** | ROOT, 5TH (root and fifth), CHORD, COLOR (the notes around the chord) or SCALE |
+| 3 | **RANGE** | 1-3 octaves |
+| | **PHRS** | Notes before the motif comes round: 1-16 |
+| | **VEL** | Velocity variation, 0-50 |
+ Lanes have cycles of different lengths, so the whole takes a very long time to repeat. A new note never sits
 a semitone from one still sounding on the track. The same settings sound the same every time. The settings belong to the
-pattern and are kept in its first ten steps: use an empty track, since notes there are overwritten by the first change.
+pattern and are kept in its first 18 steps: use an empty track, since notes there are overwritten by the first change.
 
 ### Domino
 

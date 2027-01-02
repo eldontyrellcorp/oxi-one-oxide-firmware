@@ -3119,6 +3119,12 @@ static void perf_repeat(seq_t *s, int t, uint32_t e)
 #define DRIFT_BEAT      (4 * SEQ_STEP_TICKS)
 #define DRIFT_BAR       (4 * DRIFT_BEAT)
 
+int seq_drift_beats(int rate)
+{
+    static const uint8_t beats[SEQ_DRIFT_RATES] = {0, 1, 2, 3, 5, 7, 9, 11, 13, 17, 19, 23, 29, 31, 37, 41, 53, 61};
+    return rate > 0 && rate < SEQ_DRIFT_RATES ? beats[rate] : 0;
+}
+
 void seq_drift_get(const seq_pattern_t *p, seq_drift_t *g)
 {
     const uint8_t *n = p->steps[8].note, *f = p->steps[9].note;
@@ -3155,12 +3161,25 @@ void seq_drift_lane_get(const seq_pattern_t *p, int lane, seq_dlane_t *l)
     l->octave = n[2] <= 4 ? n[2] : 2;
     l->level = n[3] <= 127 ? n[3] : 100;
     l->on = n[4] == 1;
+    if (p->steps[9].note[2] != DRIFT_MAGIC) {           /* the lanes' own choices have not been written */
+        return;
+    }
+    const uint8_t *x = p->steps[10 + lane].note;
+    l->rate = x[0] < SEQ_DRIFT_RATES ? x[0] : 0;
+    l->chance = x[1] <= 21 ? x[1] : 0;
+    l->len = x[2] <= 20 ? x[2] : 0;
+    l->notes = x[3] < SEQ_DRIFT_NOTESETS ? x[3] : 0;
+    l->range = x[4] <= 3 ? x[4] : 0;
+    l->phrase = x[5] <= 16 ? x[5] : 0;
+    l->vary = x[6] <= 11 ? x[6] : 0;
 }
 
 static void drift_write_lane(seq_pattern_t *p, int lane, const seq_dlane_t *l)
 {
     uint8_t *n = p->steps[lane].note;
     n[0] = l->role; n[1] = l->chan; n[2] = l->octave; n[3] = l->level; n[4] = l->on;
+    uint8_t *x = p->steps[10 + lane].note;
+    x[0] = l->rate; x[1] = l->chance; x[2] = l->len; x[3] = l->notes; x[4] = l->range; x[5] = l->phrase; x[6] = l->vary;
 }
 
 static void drift_write(seq_pattern_t *p, const seq_drift_t *g)
@@ -3184,6 +3203,7 @@ static void drift_init(seq_pattern_t *p)
         drift_lane_default(l, &d);
         drift_write_lane(p, l, &d);
     }
+    p->steps[9].note[2] = DRIFT_MAGIC;
     drift_write(p, &g);
 }
 
@@ -3196,6 +3216,14 @@ void seq_drift_set(seq_pattern_t *p, const seq_drift_t *g)
 void seq_drift_lane_set(seq_pattern_t *p, int lane, const seq_dlane_t *l)
 {
     drift_init(p);
+    if (p->steps[9].note[2] != DRIFT_MAGIC) {           /* settings from before there were any: every lane AUTO */
+        for (int i = 0; i < SEQ_LANES; i++) {
+            seq_dlane_t d;
+            seq_drift_lane_get(p, i, &d);
+            drift_write_lane(p, i, &d);
+        }
+        p->steps[9].note[2] = DRIFT_MAGIC;
+    }
     drift_write_lane(p, lane, l);
 }
 
@@ -3268,13 +3296,15 @@ static void drift_service(seq_t *s, int t)
         if (!l.on) {
             continue;
         }
-        uint32_t period = cycle[l.role][lane % 4] * (uint32_t)DRIFT_BEAT;
+        uint32_t beats = l.rate ? (uint32_t)seq_drift_beats(l.rate) : cycle[l.role][lane % 4];
+        uint32_t period = beats * DRIFT_BEAT;
         /* drones and the first pads open the piece; the others come in one by one */
-        uint32_t phase = l.role <= SEQ_DRIFT_PAD && lane < 6 ? 0 : drift_hash(g.seed, lane, 7, 7) % cycle[l.role][lane % 4] * DRIFT_BEAT;
+        uint32_t phase = l.role <= SEQ_DRIFT_PAD && lane < 6 ? 0 : drift_hash(g.seed, lane, 7, 7) % beats * DRIFT_BEAT;
         if (e < phase || (e - phase) % period) {
             continue;
         }
-        uint32_t k = (e - phase) / period, len = length[l.role] + (l.role == SEQ_DRIFT_MELODY ? lane % 3 : 0);
+        uint32_t k = (e - phase) / period;
+        uint32_t len = l.phrase ? l.phrase : length[l.role] + (l.role == SEQ_DRIFT_MELODY ? lane % 3 : 0u);
         uint32_t slot = k % len;
         uint32_t pass = g.frozen ? g.frozen_bar * (uint32_t)DRIFT_BAR / (period * len) : k / len;
         uint32_t gen = (pass * g.change + drift_hash(g.seed, lane, slot, 1) % 100) / 100;     /* a slot changes now and then */
@@ -3282,6 +3312,9 @@ static void drift_service(seq_t *s, int t)
         uint32_t chance = l.role == SEQ_DRIFT_DRONE ? (g.density ? 50u + g.density / 2u : 0)
                           : l.role == SEQ_DRIFT_PAD ? (g.density ? 30u + g.density * 7u / 10u : 0)
                           : l.role == SEQ_DRIFT_MELODY ? g.density : g.density * 2u / 5u;
+        if (l.chance) {
+            chance = (l.chance - 1u) * 5u;
+        }
         if ((x >> 8) % 100 >= chance) {
             continue;                                       /* a rest: what sounds goes on to its end */
         }
@@ -3294,9 +3327,15 @@ static void drift_service(seq_t *s, int t)
         }
         int oct = octave[l.role] + l.octave - 2 + (g.bright > 2 && l.role >= SEQ_DRIFT_MELODY) + (g.bright > 3)
                   - (g.bright < 2 && l.role >= SEQ_DRIFT_PAD) - (g.bright < 1);
+        static const uint8_t sets[SEQ_DRIFT_NOTESETS][7] = {{0}, {0}, {0, 4}, {0, 2, 4}, {6, 8, 1, 5}, {0, 1, 2, 3, 4, 5, 6}};
+        static const uint8_t set_len[SEQ_DRIFT_NOTESETS] = {6, 1, 2, 3, 4, 7};
+        if (l.range > 1) {
+            oct += (int)((x >> 24) % l.range);
+        }
         int chord = drift_chord(&g, e / DRIFT_BAR), note = -1;
-        for (unsigned i = 0; i < 6 && note < 0; i++) {      /* the chosen tone, or the next one that fits */
-            int deg = chord + tones[l.role][(x + i) % 6];
+        for (unsigned i = 0; i < set_len[l.notes] && note < 0; i++) {   /* the chosen tone, or the next one that fits */
+            unsigned at = (x + i) % set_len[l.notes];
+            int deg = chord + (l.notes ? sets[l.notes][at] : tones[l.role][at]);
             int n = scale_move(s, 12 * (oct + 1) + s->scale_root, deg) + song_transpose(s) + perf_transpose(s);
             if (n >= 0 && n <= 127 && drift_fits(tr, lane, n)) {
                 note = n;
@@ -3306,8 +3345,16 @@ static void drift_service(seq_t *s, int t)
             continue;
         }
         uint32_t share = l.role == SEQ_DRIFT_DRONE ? 50u + g.length / 2u : g.length;
+        if (l.len) {
+            share = l.len * 10u;
+        }
         uint32_t dur = period * share / 100 * (uint32_t)s->perf.m_gate / 100;
-        int vel = (int)((loud[l.role] + (x >> 16) % 16) * l.level / 100);
+        int raw = loud[l.role] + (int)((x >> 16) % 16);
+        if (l.vary) {
+            int v_range = (l.vary - 1) * 5;
+            raw = loud[l.role] + 8 + (int)((x >> 16) % (uint32_t)(2 * v_range + 1)) - v_range;
+        }
+        int vel = raw * l.level / 100;
         v->note = (uint8_t)note;
         v->vel = (uint8_t)(vel < 1 ? 1 : vel > 127 ? 127 : vel);
         v->ch = (uint8_t)(l.chan + 1);

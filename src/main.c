@@ -3771,7 +3771,7 @@ static void drift_pad(const control_event_t *e)
     }
     pad_down[e->y][e->x] = false;
     bool was_held = held.valid && held.x == lane && held.y == e->y;
-    bool used = was_held && held.changed;
+    bool used = was_held && (held.changed || held.paged);
     if (was_held) {
         held.valid = false;
     }
@@ -4514,6 +4514,11 @@ static void on_button(button_t b)
     }
     case BTN_LEFT: case BTN_UP: case BTN_DOWN: case BTN_RIGHT: {
         int i = b == BTN_LEFT ? 0 : b == BTN_UP ? 1 : b == BTN_DOWN ? 2 : 3;
+        if (b == BTN_RIGHT && held.valid && !shift && drift_track() && !kbd_view) {     /* the held lane's next page */
+            held.page = (uint8_t)(held.page == HELD_MAIN ? HELD_STAGE : held.page == HELD_STAGE ? HELD_REPEAT : HELD_MAIN);
+            held.paged = true;
+            break;
+        }
         if (b == BTN_LEFT && shift && held.valid && saga_track() && !kbd_view) {     /* delete the held stage */
             if (seq_saga_on(&cur_pat()->steps[held.x])) {
                 char msg[24];
@@ -4666,7 +4671,25 @@ static void drift_encoders(void)
                 snapshot();
                 held.changed = true;
             }
-            if (i == 0) {
+            if (held.page == HELD_STAGE) {              /* how often, how likely, how long, which notes */
+                if (i == 0) {
+                    l.rate = (uint8_t)clampi(l.rate + d, 0, SEQ_DRIFT_RATES - 1);
+                } else if (i == 1) {
+                    l.chance = (uint8_t)clampi(l.chance + d, 0, 21);
+                } else if (i == 2) {
+                    l.len = (uint8_t)clampi(l.len + d, 0, 20);
+                } else {
+                    l.notes = (uint8_t)clampi(l.notes + d, 0, SEQ_DRIFT_NOTESETS - 1);
+                }
+            } else if (held.page == HELD_REPEAT) {      /* range, phrase, velocity variation */
+                if (i == 0) {
+                    l.range = (uint8_t)clampi(l.range + d, 0, 3);
+                } else if (i == 1) {
+                    l.phrase = (uint8_t)clampi(l.phrase + d, 0, 16);
+                } else if (i == 2) {
+                    l.vary = (uint8_t)clampi(l.vary + d, 0, 11);
+                }
+            } else if (i == 0) {
                 l.role = (uint8_t)clampi(l.role + d, 0, SEQ_DRIFT_ROLES - 1);
             } else if (i == 1) {
                 seq_release_track(&seq, cur);           /* its note ends on the channel it started on */
@@ -5136,11 +5159,45 @@ static void fill_cells(ui_model_t *m, bool shift)
         static const char *const lane_l[4] = {"ROLE", "CHAN", "OCT", "LEVEL"};
         seq_dlane_t l;
         seq_drift_lane_get(cur_pat(), held.x, &l);
-        memcpy(m->label, lane_l, sizeof(lane_l));
-        snprintf(m->value[0], 9, "%s", drift_roles[l.role]);
-        snprintf(m->value[1], 9, "%d", l.chan + 1);
-        snprintf(m->value[2], 9, "%+d", l.octave - 2);
-        snprintf(m->value[3], 9, "%d%%", l.level);
+        static const char *const page2_l[4] = {"RATE", "CHNCE", "LEN", "NOTES"};
+        static const char *const page3_l[4] = {"RANGE", "PHRS", "VEL", NULL};
+        static const char *const sets[SEQ_DRIFT_NOTESETS] = {"AUTO", "ROOT", "5TH", "CHORD", "COLOR", "SCALE"};
+        if (held.page == HELD_STAGE) {
+            memcpy(m->label, page2_l, sizeof(page2_l));
+            for (int i = 0; i < 3; i++) {
+                snprintf(m->value[i], 9, "AUTO");
+            }
+            if (l.rate) {
+                snprintf(m->value[0], 9, "%d", seq_drift_beats(l.rate));
+            }
+            if (l.chance) {
+                snprintf(m->value[1], 9, "%d%%", (l.chance - 1) * 5);
+            }
+            if (l.len) {
+                snprintf(m->value[2], 9, "%d%%", l.len * 10);
+            }
+            snprintf(m->value[3], 9, "%s", sets[l.notes]);
+        } else if (held.page == HELD_REPEAT) {
+            memcpy(m->label, page3_l, sizeof(page3_l));
+            for (int i = 0; i < 3; i++) {
+                snprintf(m->value[i], 9, "AUTO");
+            }
+            if (l.range) {
+                snprintf(m->value[0], 9, "%dOCT", l.range);
+            }
+            if (l.phrase) {
+                snprintf(m->value[1], 9, "%d", l.phrase);
+            }
+            if (l.vary) {
+                snprintf(m->value[2], 9, "%d", (l.vary - 1) * 5);
+            }
+        } else {
+            memcpy(m->label, lane_l, sizeof(lane_l));
+            snprintf(m->value[0], 9, "%s", drift_roles[l.role]);
+            snprintf(m->value[1], 9, "%d", l.chan + 1);
+            snprintf(m->value[2], 9, "%+d", l.octave - 2);
+            snprintf(m->value[3], 9, "%d%%", l.level);
+        }
     } else if (drift_track() && !shift && !kbd_view && !clk_down && !div_down && !arp_down) {
         static const char *const drift_l[4] = {"DENS", "LEN", "EVOLV", "BRITE"};
         seq_drift_t g;

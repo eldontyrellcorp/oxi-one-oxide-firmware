@@ -775,6 +775,39 @@ int main(void)
                 }
             }
         }
+        /* a lane's own choices: every second beat, always, the chord's root only, one velocity */
+        fresh(&a);
+        a.track[0].mode = SEQ_MODE_DRIFT;
+        for (int i = 0; i < SEQ_LANES; i++) {
+            seq_dlane_t one;
+            seq_drift_lane_get(&a.track[0].pat, i, &one);
+            one.on = i == 1;
+            one.rate = 2;
+            one.chance = 21;
+            one.len = 5;
+            one.notes = SEQ_DRIFT_ROOT;
+            one.vary = 1;
+            seq_drift_lane_set(&a.track[0].pat, i, &one);
+        }
+        seq_drift_t still;
+        seq_drift_get(&a.track[0].pat, &still);
+        still.change = 0;                               /* a chord lasts 8 bars: the first is the home chord */
+        seq_drift_set(&a.track[0].pat, &still);
+        run(&a, 8 * 4 * 4 * SEQ_STEP_TICKS);
+        int ons = 0, first_on = -1, last_on = -1, vel = a.track[0].voice[1].vel;
+        for (int i = 0; i < nev; i++) {
+            if (ev[i].on) {
+                assert(ev[i].note % 12 == 0);
+                assert(last_on < 0 || ev[i].tick - last_on == 2 * 4 * SEQ_STEP_TICKS);
+                first_on = first_on < 0 ? ev[i].tick : first_on;
+                last_on = ev[i].tick;
+                ons++;
+            } else {
+                assert(ev[i].tick - last_on == 4 * SEQ_STEP_TICKS);      /* half of two beats */
+            }
+        }
+        assert(ons >= 15 && first_on >= 0 && vel > 0);
+
         seq_dlane_t l;
         for (int i = 0; i < SEQ_LANES; i++) {
             seq_drift_lane_get(&a.track[0].pat, i, &l);

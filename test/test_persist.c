@@ -996,7 +996,7 @@ int main(void)
         seq_init(&ha, io);
         seq_init(&hb, io);
         ha.track[4].mode = SEQ_MODE_DRIFT;
-        seq_dlane_t l = {SEQ_DRIFT_MELODY, 12, 4, 70, 1}, back;
+        seq_dlane_t l = {SEQ_DRIFT_MELODY, 12, 4, 70, 1, 17, 21, 20, SEQ_DRIFT_SCALE, 3, 16, 11}, back;
         seq_drift_lane_set(&ha.track[4].pat, 7, &l);
         seq_drift_t g;
         seq_drift_get(&ha.track[4].pat, &g);
@@ -1011,6 +1011,7 @@ int main(void)
         seq_drift_lane_get(&hb.track[4].pat, 7, &back);
         seq_drift_get(&hb.track[4].pat, &g);
         assert(hb.track[4].mode == SEQ_MODE_DRIFT && back.chan == 12 && back.octave == 4 && back.level == 70 && back.on);
+        assert(back.rate == 17 && back.chance == 21 && back.len == 20 && back.notes == SEQ_DRIFT_SCALE && back.range == 3 && back.phrase == 16 && back.vary == 11);
         assert(g.seed == 99 && g.frozen && g.frozen_bar == 300);
         assert(persist_delete(15) == PERSIST_OK);
     }

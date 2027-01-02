@@ -402,7 +402,20 @@ bool seq_lane_audible(const seq_track_t *tr, int lane);
 
 enum { SEQ_DRIFT_DRONE, SEQ_DRIFT_PAD, SEQ_DRIFT_MELODY, SEQ_DRIFT_SPARKLE, SEQ_DRIFT_ROLES };
 typedef struct { uint8_t density, length, change, bright, seed, frozen; uint16_t frozen_bar; } seq_drift_t;   /* 0-100, 10-100, 0-100, 0-4 */
-typedef struct { uint8_t role, chan, octave, level, on; } seq_dlane_t;      /* chan 0-15, octave 0-4 (2 = as the role), level 0-127 % */
+enum { SEQ_DRIFT_AUTO, SEQ_DRIFT_ROOT, SEQ_DRIFT_FIFTH, SEQ_DRIFT_CHORD, SEQ_DRIFT_COLOR, SEQ_DRIFT_SCALE, SEQ_DRIFT_NOTESETS };
+#define SEQ_DRIFT_RATES     18          /* 0 = as the role, else seq_drift_beats() */
+typedef struct {
+    uint8_t role, chan, octave, level, on;      /* chan 0-15, octave 0-4 (2 = as the role), level 0-127 % */
+    /* the lane's own choices; 0 = AUTO, what the role does */
+    uint8_t rate;               /* 1..SEQ_DRIFT_RATES-1: beats from one turn to the next */
+    uint8_t chance;             /* 1-21: 0-100 % in fives */
+    uint8_t len;                /* 1-20: 10-200 % of a turn */
+    uint8_t notes;              /* which notes it picks from, SEQ_DRIFT_ROOT.. */
+    uint8_t range;              /* 1-3 octaves */
+    uint8_t phrase;             /* 1-16 notes before the motif comes round */
+    uint8_t vary;               /* 1-11: velocity variation 0-50 in fives */
+} seq_dlane_t;
+int seq_drift_beats(int rate);
 void seq_drift_get(const seq_pattern_t *p, seq_drift_t *g);                 /* the defaults until something is changed */
 void seq_drift_lane_get(const seq_pattern_t *p, int lane, seq_dlane_t *l);
 void seq_drift_set(seq_pattern_t *p, const seq_drift_t *g);
