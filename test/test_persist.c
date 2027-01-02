@@ -968,6 +968,53 @@ int main(void)
         assert(persist_delete(15) == PERSIST_OK);
     }
 
+    /* Saga tracks: stages with their durations, random range and mutes come back */
+    {
+        static seq_t ha, hb;
+        seq_io_t io = {0};
+        seq_init(&ha, io);
+        seq_init(&hb, io);
+        ha.track[3].mode = SEQ_MODE_SAGA;
+        seq_saga_add(&ha.track[3].pat, 63);
+        seq_saga_set_dur(&ha.track[3].pat.steps[63], 100);
+        seq_saga_set_rand(&ha.track[3].pat.steps[63], 7);
+        seq_saga_mute(&ha.track[3].pat, 63);
+        persist_settings_t set = {0}, got;
+        char name[PROJECT_NAME_LEN + 1];
+        assert(persist_save(15, "SAGA", &ha, &set) == PERSIST_OK);
+        assert(persist_load(15, &hb, &got, name) == PERSIST_OK);
+        const seq_step_t *st = &hb.track[3].pat.steps[63];
+        assert(hb.track[3].mode == SEQ_MODE_SAGA && seq_saga_on(st) && seq_saga_muted(st));
+        assert(seq_saga_dur(st) == 100 && seq_saga_rand(st) == 7 && st->gate == 50);
+        assert(persist_delete(15) == PERSIST_OK);
+    }
+
+    /* Drift settings come back */
+    {
+        static seq_t ha, hb;
+        seq_io_t io = {0};
+        seq_init(&ha, io);
+        seq_init(&hb, io);
+        ha.track[4].mode = SEQ_MODE_DRIFT;
+        seq_dlane_t l = {SEQ_DRIFT_MELODY, 12, 4, 70, 1}, back;
+        seq_drift_lane_set(&ha.track[4].pat, 7, &l);
+        seq_drift_t g;
+        seq_drift_get(&ha.track[4].pat, &g);
+        g.seed = 99;
+        g.frozen = 1;
+        g.frozen_bar = 300;
+        seq_drift_set(&ha.track[4].pat, &g);
+        persist_settings_t set = {0}, got;
+        char name[PROJECT_NAME_LEN + 1];
+        assert(persist_save(15, "DRIFT", &ha, &set) == PERSIST_OK);
+        assert(persist_load(15, &hb, &got, name) == PERSIST_OK);
+        seq_drift_lane_get(&hb.track[4].pat, 7, &back);
+        seq_drift_get(&hb.track[4].pat, &g);
+        assert(hb.track[4].mode == SEQ_MODE_DRIFT && back.chan == 12 && back.octave == 4 && back.level == 70 && back.on);
+        assert(g.seed == 99 && g.frozen && g.frozen_bar == 300);
+        assert(persist_delete(15) == PERSIST_OK);
+    }
+
     /* Everything stayed inside the project area: 160 KB at 0x4C0000 and the same again for spill sectors, nowhere else
      * (the official firmware's data is below 0x240000 and in a few sectors near the end of the 8 MB). */
     assert(stub_lowest_touched >= 0x4C0000u && stub_highest_touched <= 0x4C0000u + 80 * 4096 + PROJECT_EXT_SIZE);

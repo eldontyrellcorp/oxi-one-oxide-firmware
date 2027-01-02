@@ -36,7 +36,7 @@ void seq_accum_clean(seq_accum_t *a)
     a->trig = a->trig < SEQ_ACC_TRIGS ? a->trig : SEQ_ACC_ALL;
 }
 
-bool seq_rep_applies(int mode) { return mode == SEQ_MODE_MONO || mode == SEQ_MODE_CHORD || mode == SEQ_MODE_POLY || mode == SEQ_MODE_DOMINO; }
+bool seq_rep_applies(int mode) { return mode == SEQ_MODE_MONO || mode == SEQ_MODE_CHORD || mode == SEQ_MODE_POLY || mode == SEQ_MODE_DOMINO || mode == SEQ_MODE_SAGA; }
 
 int seq_dom_len(const seq_track_t *tr)
 {
@@ -169,7 +169,9 @@ static void release_voices(seq_t *s, int t)
     for (int v = 0; v < SEQ_POLY; v++) {
         if (tr->voice[v].remaining) {
             tr->voice[v].remaining = 0;
+            tr->out_ch = tr->voice[v].ch;
             s->io.note_off(s->io.ctx, t, tr->voice[v].note);
+            tr->out_ch = 0;
         }
         tr->voice[v].delay = 0;         /* a strummed note that never started just doesn't */
     }
@@ -234,10 +236,86 @@ bool seq_step_empty(const seq_step_t *st)
     return true;
 }
 
+bool seq_mark_ok(int slot, uint8_t v)
+{
+    return (slot == SEQ_DOM_SLOT && (v == SEQ_DOM_TRIG || v == SEQ_SAGA_MUTED))
+           || (slot == SEQ_SAGA_DUR_SLOT && v > 0x80 && v <= 0x80 + SEQ_SAGA_DUR_MAX)
+           || (slot == SEQ_SAGA_RAND_SLOT && v > 0x80 && v <= 0x80 + SEQ_SAGA_RAND_MAX);
+}
+
+bool seq_saga_on(const seq_step_t *st) { return st->note[SEQ_DOM_SLOT] == SEQ_DOM_TRIG || st->note[SEQ_DOM_SLOT] == SEQ_SAGA_MUTED; }
+bool seq_saga_muted(const seq_step_t *st) { return st->note[SEQ_DOM_SLOT] == SEQ_SAGA_MUTED; }
+
+int seq_saga_dur(const seq_step_t *st)
+{
+    uint8_t v = st->note[SEQ_SAGA_DUR_SLOT];
+    return seq_mark_ok(SEQ_SAGA_DUR_SLOT, v) ? v - 0x80 : 1;
+}
+
+int seq_saga_rand(const seq_step_t *st)
+{
+    uint8_t v = st->note[SEQ_SAGA_RAND_SLOT];
+    return seq_mark_ok(SEQ_SAGA_RAND_SLOT, v) ? v - 0x80 : 0;
+}
+
+void seq_saga_set_dur(seq_step_t *st, int steps)
+{
+    steps = steps < 1 ? 1 : steps > SEQ_SAGA_DUR_MAX ? SEQ_SAGA_DUR_MAX : steps;
+    st->note[SEQ_SAGA_DUR_SLOT] = (uint8_t)(0x80 + steps);
+}
+
+void seq_saga_set_rand(seq_step_t *st, int range)
+{
+    range = range < 0 ? 0 : range > SEQ_SAGA_RAND_MAX ? SEQ_SAGA_RAND_MAX : range;
+    st->note[SEQ_SAGA_RAND_SLOT] = range ? (uint8_t)(0x80 + range) : SEQ_NOTE_NONE;
+}
+
+void seq_saga_add(seq_pattern_t *p, int stage)
+{
+    seq_step_t *st = &p->steps[stage];
+    memset(st->note + SEQ_DOM_NOTES, SEQ_NOTE_NONE, SEQ_POLY - SEQ_DOM_NOTES);
+    st->note[SEQ_DOM_SLOT] = SEQ_DOM_TRIG;
+    seq_saga_set_dur(st, 4);
+    st->vel = p->def_vel;
+    st->gate = 50;                      /* percent of the stage */
+    st->prob = 100;
+    st->rat = st->rep = 0;
+    st->acc = 0;
+    st->lock = SEQ_LOCK_NONE;
+}
+
+void seq_saga_delete(seq_pattern_t *p, int stage)
+{
+    seq_step_t *st = &p->steps[stage];
+    memset(st, 0, sizeof(*st));
+    memset(st->note, SEQ_NOTE_NONE, SEQ_POLY);
+    st->vel = 100;
+    st->gate = 12;
+    st->prob = 100;
+    st->lock = SEQ_LOCK_NONE;
+}
+
+void seq_saga_mute(seq_pattern_t *p, int stage)
+{
+    seq_step_t *st = &p->steps[stage];
+    if (seq_saga_on(st)) {
+        st->note[SEQ_DOM_SLOT] = seq_saga_muted(st) ? SEQ_DOM_TRIG : SEQ_SAGA_MUTED;
+    }
+}
+
+int seq_saga_total(const seq_pattern_t *p)
+{
+    int n = 0;
+    for (int i = 0; i < SEQ_MAX_STEPS; i++) {
+        n += seq_saga_on(&p->steps[i]) ? seq_saga_dur(&p->steps[i]) : 0;
+    }
+    return n;
+}
+
 int seq_step_notes(const seq_step_t *st, int mode, uint8_t out[SEQ_POLY])
 {
     int n = 0;
-    for (int i = 0; i < (mode == SEQ_MODE_DOMINO ? SEQ_DOM_NOTES : SEQ_POLY); i++) {
+    for (int i = 0; i < (mode == SEQ_MODE_DOMINO || mode == SEQ_MODE_SAGA ? SEQ_DOM_NOTES : SEQ_POLY); i++) {
         if (st->note[i] <= 127) {               /* free slots and Domino's trigger mark are not notes */
             out[n++] = st->note[i];
             if (mode == SEQ_MODE_MONO || mode == SEQ_MODE_CHORD || mode == SEQ_MODE_STOCH) {
@@ -839,7 +917,8 @@ unsigned seq_pattern_pack(const seq_t *s, uint8_t *out)
     for (int t = 0; t < SEQ_TRACKS; t++) {
         const seq_track_t *tr = &s->track[t];
         const seq_pattern_t *p = &tr->pat;
-        bool poly = tr->mode == SEQ_MODE_POLY || tr->mode == SEQ_MODE_MULTI;
+        bool poly = tr->mode == SEQ_MODE_POLY || tr->mode == SEQ_MODE_MULTI
+                    || tr->mode == SEQ_MODE_DOMINO || tr->mode == SEQ_MODE_SAGA || tr->mode == SEQ_MODE_DRIFT;
         bool mx = tr->mode == SEQ_MODE_MATRIX;
         uint8_t lanes = 0;
         for (int l = 0; l < SEQ_MODL; l++) {
@@ -999,7 +1078,7 @@ bool seq_pattern_unpack(seq_t *s, const uint8_t *in, unsigned len)
             seq_step_t *st = &p->steps[i];
             for (int k = 0; k < (poly ? nn : 1); k++) {
                 uint8_t v = in[n++];
-                st->note[k] = v > 127 && !(k == SEQ_DOM_SLOT && v == SEQ_DOM_TRIG) ? SEQ_NOTE_NONE : v;
+                st->note[k] = v > 127 && !seq_mark_ok(k, v) ? SEQ_NOTE_NONE : v;
             }
             st->vel = in[n] < 1 ? 1 : in[n] > 127 ? 127 : in[n]; n++;
             st->gate = in[n] < 1 ? 1 : in[n] > SEQ_GATE_MAX ? SEQ_GATE_MAX : in[n]; n++;
@@ -1246,6 +1325,62 @@ static void song_service(seq_t *s, uint32_t elapsed)
         song_enter(s, next);
     }
     s->song_left--;
+}
+
+/* SAGA: how many stages there are, and the one after tr->pos in the track's direction (-1 if there is none). */
+static int saga_count(const seq_track_t *tr)
+{
+    int n = 0;
+    for (int i = 0; i < SEQ_MAX_STEPS; i++) {
+        n += seq_saga_on(&tr->pat.steps[i]);
+    }
+    return n;
+}
+
+static int saga_next(seq_t *s, seq_track_t *tr)
+{
+    uint8_t at[SEQ_MAX_STEPS];
+    int n = 0;
+    for (int i = 0; i < SEQ_MAX_STEPS; i++) {
+        if (seq_saga_on(&tr->pat.steps[i])) {
+            at[n++] = (uint8_t)i;
+        }
+    }
+    bool fresh = tr->restart || tr->pos < 0;
+    tr->restart = false;
+    if (!n) {
+        return -1;
+    }
+    int dir = tr->pat.dir;
+    if ((s->perf.fx & SEQ_PF_REVERSE) && dir <= SEQ_REV) {
+        dir = dir == SEQ_FWD ? SEQ_REV : SEQ_FWD;
+    }
+    if (dir == SEQ_RANDOM) {
+        return at[seq_random(s) % (uint32_t)n];
+    }
+    int up = 0, down = n - 1;                       /* the first stage after the current one, and the last before it */
+    while (up < n && at[up] <= tr->pos) {
+        up++;
+    }
+    while (down >= 0 && at[down] >= tr->pos) {
+        down--;
+    }
+    if (dir == SEQ_REV) {
+        return fresh || down < 0 ? at[n - 1] : at[down];
+    }
+    if (dir == SEQ_PINGPONG) {
+        if (fresh) {
+            tr->back = false;
+            return at[0];
+        }
+        if (!tr->back && up >= n) {
+            tr->back = true;
+        } else if (tr->back && down < 0) {
+            tr->back = false;
+        }
+        return tr->back ? at[down < 0 ? 0 : down] : at[up >= n ? n - 1 : up];
+    }
+    return fresh || up >= n ? at[0] : at[up];
 }
 
 static int next_pos(seq_t *s, seq_track_t *tr)
@@ -1737,7 +1872,7 @@ const char *seq_arp_rate_name(int r) { return arp_rate_names[r < 0 || r >= SEQ_A
 
 bool seq_arp_applies(const seq_track_t *tr)
 {
-    return tr->arp.on && tr->mode != SEQ_MODE_MULTI && tr->mode != SEQ_MODE_MATRIX;
+    return tr->arp.on && tr->mode != SEQ_MODE_MULTI && tr->mode != SEQ_MODE_MATRIX && tr->mode != SEQ_MODE_DRIFT;
 }
 
 static int arp_period(const seq_arp_t *a)
@@ -2083,14 +2218,15 @@ static void matrix_service(seq_t *s, int t)
         tr->rat_n = 1;
         tr->rat_vel = (uint8_t)base;
         tr->rat_ramp = mx_rat[code].ramp;
-        tr->rat_gate = (uint8_t)hit_gate;
-        tr->rat_sub = tr->rat_cnt = (uint8_t)sub;
+        tr->rat_gate = (uint16_t)hit_gate;
+        tr->rat_sub = tr->rat_cnt = (uint16_t)sub;
         tr->rat_k = 1;
         tr->rat_left = (uint8_t)(hits - 1);
         v->vel = (uint8_t)hum_vel(s, tr, rat_vel_at(base, mx_rat[code].ramp, 0, hits));
         v->gate = (uint8_t)hit_gate;
         v->remaining = v->gate;
     }
+    v->ch = 0;
     s->io.note_on(s->io.ctx, t, v->note, v->vel);
 }
 
@@ -2119,6 +2255,7 @@ static void play_notes(seq_t *s, int t, const uint8_t *notes, int count, int vel
     for (int i = 0; i < count; i++) {
         seq_voice_t *v = &tr->voice[i];
         v->note = notes[i];
+        v->ch = 0;
         v->vel = (uint8_t)vel;
         for (int l = 0; tr->mode == SEQ_MODE_MULTI && l < SEQ_LANES; l++) {
             if (tr->lane_note[l] == notes[i]) {             /* lanes sharing a note share the first one's level */
@@ -2595,11 +2732,15 @@ static void emit(seq_t *s, int t, const seq_step_t *st, int k)
     tr->rp_vel = (uint8_t)base_vel;
     tr->rp_fresh = true;
     int gate = seq_gate_ticks(st->gate, tperiod(s, tr));
+    if (tr->mode == SEQ_MODE_SAGA) {                /* a share of the stage, or of one of its repeats */
+        gate = tr->rep_sub * (st->gate > 100 ? 100 : st->gate) / 100;
+        gate = gate < 1 ? 1 : gate;
+    }
     if (s->perf.m_gate != 100) {
         gate = gate * s->perf.m_gate / 100;
         gate = gate < 1 ? 1 : gate;
     }
-    if (SEQ_REP_HITS(st) > 1 || SEQ_REP_LEN(st) > 1) {      /* a repeated step: the gate scales with the time between hits */
+    if (tr->mode != SEQ_MODE_SAGA && (SEQ_REP_HITS(st) > 1 || SEQ_REP_LEN(st) > 1)) {      /* a repeated step: the gate scales with the time between hits */
         if (seq_rep_applies(tr->mode)) {
             gate = gate * slot / tperiod(s, tr);
             gate = gate < 1 ? 1 : gate;
@@ -2621,7 +2762,7 @@ static void emit(seq_t *s, int t, const seq_step_t *st, int k)
         }
         return;
     }
-    gate = lfo_apply(s, t, SEQ_LFO_GATE, gate, 1, 16000);
+    gate = lfo_apply(s, t, SEQ_LFO_GATE, gate, 1, tr->mode == SEQ_MODE_SAGA ? 65000 : 16000);
     int strum = tr->mode == SEQ_MODE_CHORD && tr->chord.strum <= SEQ_STRUM_MAX ? tr->chord.strum : 0;
     if (tr->mode == SEQ_MODE_CHORD && tr->lfo.on && tr->lfo.dest == SEQ_LFO_STRUM) {
         strum += seq_lfo_value(s, t) * 12 / 1000;           /* +/-12 ticks around the setting */
@@ -2635,14 +2776,14 @@ static void emit(seq_t *s, int t, const seq_step_t *st, int k)
     }
     if (hits > 1) {
         int ramp = SEQ_RAT_RAMP(st);
-        int hit_gate = gate * sub / SEQ_STEP_TICKS;
+        int hit_gate = tr->mode == SEQ_MODE_SAGA ? sub * (st->gate > 100 ? 100 : st->gate) / 100 : gate * sub / SEQ_STEP_TICKS;
         hit_gate = hit_gate < 1 ? 1 : hit_gate > sub ? sub : hit_gate;
         memcpy(tr->rat_note, notes, (size_t)count);
         tr->rat_n = (uint8_t)count;
         tr->rat_vel = (uint8_t)vel;
         tr->rat_ramp = (uint8_t)ramp;
-        tr->rat_gate = (uint8_t)hit_gate;
-        tr->rat_sub = tr->rat_cnt = (uint8_t)sub;
+        tr->rat_gate = (uint16_t)hit_gate;
+        tr->rat_sub = tr->rat_cnt = (uint16_t)sub;
         tr->rat_k = 1;
         tr->rat_left = (uint8_t)(hits - 1);
         play_notes(s, t, notes, count, hum_vel(s, tr, rat_vel_at(vel, ramp, 0, hits)), hit_gate, strum, hum_delay(s, tr));
@@ -2683,6 +2824,9 @@ static void trigger(seq_t *s, int t)
         seq_stoch_roll_step(s, t, tr->pos);         /* evolve: this step is new */
     }
     const seq_step_t *st = &tr->pat.steps[tr->pos];
+    if (tr->mode == SEQ_MODE_SAGA && (!seq_saga_on(st) || seq_saga_muted(st))) {
+        return;
+    }
     if (st->lock <= 127) {                          /* a parameter lock: its control change goes out with the step */
         tr->lock_val = st->lock;
         if (s->io.cc) {
@@ -2705,6 +2849,13 @@ static void trigger(seq_t *s, int t)
     }
     if (count == 0) {
         return;
+    }
+    if (tr->mode == SEQ_MODE_SAGA && seq_saga_rand(st)) {          /* the chord strays together, along the scale */
+        int r = seq_saga_rand(st);
+        int d = (int)(seq_random(s) % (uint32_t)(2 * r + 1)) - r;
+        for (int i = 0; d && i < count; i++) {
+            notes[i] = (uint8_t)scale_move(s, notes[i], d);
+        }
     }
     if (tr->mode != SEQ_MODE_DOMINO) {
         perf_random(s, t, notes, &count);
@@ -2735,7 +2886,7 @@ static void trigger(seq_t *s, int t)
     int period = tperiod(s, tr), hits = 1, len = 1;
     if (seq_rep_applies(tr->mode)) {
         hits = SEQ_REP_HITS(st);
-        len = SEQ_REP_LEN(st);
+        len = tr->mode == SEQ_MODE_SAGA ? seq_saga_dur(st) : SEQ_REP_LEN(st);     /* a stage's repeats spread over it */
     }
     int slot = period * len / hits;
     if (slot < 2) {
@@ -2962,6 +3113,212 @@ static void perf_repeat(seq_t *s, int t, uint32_t e)
     }
 }
 
+/* ---------------------------------------------------------------- drift */
+
+#define DRIFT_MAGIC     93          /* in note[0] of step 9: the settings have been written */
+#define DRIFT_BEAT      (4 * SEQ_STEP_TICKS)
+#define DRIFT_BAR       (4 * DRIFT_BEAT)
+
+void seq_drift_get(const seq_pattern_t *p, seq_drift_t *g)
+{
+    const uint8_t *n = p->steps[8].note, *f = p->steps[9].note;
+    if (n[0] != DRIFT_MAGIC) {
+        *g = (seq_drift_t){60, 80, 30, 2, 17, 0, 0};
+        return;
+    }
+    g->density = n[1] <= 100 ? n[1] : 60;
+    g->length = n[2] >= 10 && n[2] <= 100 ? n[2] : 80;
+    g->change = n[3] <= 100 ? n[3] : 30;
+    g->bright = n[4] <= 4 ? n[4] : 2;
+    g->seed = n[5] & 127;
+    g->frozen = n[6] == 1;
+    g->frozen_bar = (uint16_t)((f[0] & 127) | (f[1] & 127) << 7);
+}
+
+static void drift_lane_default(int lane, seq_dlane_t *l)
+{
+    static const uint8_t role[SEQ_LANES] = {SEQ_DRIFT_SPARKLE, SEQ_DRIFT_MELODY, SEQ_DRIFT_MELODY, SEQ_DRIFT_PAD,
+                                            SEQ_DRIFT_PAD, SEQ_DRIFT_DRONE, SEQ_DRIFT_PAD, SEQ_DRIFT_DRONE};
+    static const uint8_t on[SEQ_LANES] = {1, 1, 0, 1, 1, 1, 0, 0};
+    *l = (seq_dlane_t){role[lane], (uint8_t)lane, 2, 100, on[lane]};
+}
+
+void seq_drift_lane_get(const seq_pattern_t *p, int lane, seq_dlane_t *l)
+{
+    const uint8_t *n = p->steps[lane].note;
+    drift_lane_default(lane, l);
+    if (p->steps[8].note[0] != DRIFT_MAGIC) {
+        return;
+    }
+    l->role = n[0] < SEQ_DRIFT_ROLES ? n[0] : l->role;
+    l->chan = n[1] < 16 ? n[1] : l->chan;
+    l->octave = n[2] <= 4 ? n[2] : 2;
+    l->level = n[3] <= 127 ? n[3] : 100;
+    l->on = n[4] == 1;
+}
+
+static void drift_write_lane(seq_pattern_t *p, int lane, const seq_dlane_t *l)
+{
+    uint8_t *n = p->steps[lane].note;
+    n[0] = l->role; n[1] = l->chan; n[2] = l->octave; n[3] = l->level; n[4] = l->on;
+}
+
+static void drift_write(seq_pattern_t *p, const seq_drift_t *g)
+{
+    uint8_t *n = p->steps[8].note, *f = p->steps[9].note;
+    n[0] = DRIFT_MAGIC; n[1] = g->density; n[2] = g->length; n[3] = g->change;
+    n[4] = g->bright; n[5] = g->seed & 127; n[6] = g->frozen ? 1 : 0;
+    f[0] = g->frozen_bar & 127; f[1] = (g->frozen_bar >> 7) & 127;
+}
+
+/* The first change writes all the settings, so that they are all there from then on. */
+static void drift_init(seq_pattern_t *p)
+{
+    if (p->steps[8].note[0] == DRIFT_MAGIC) {
+        return;
+    }
+    seq_drift_t g;
+    seq_drift_get(p, &g);
+    for (int l = 0; l < SEQ_LANES; l++) {
+        seq_dlane_t d;
+        drift_lane_default(l, &d);
+        drift_write_lane(p, l, &d);
+    }
+    drift_write(p, &g);
+}
+
+void seq_drift_set(seq_pattern_t *p, const seq_drift_t *g)
+{
+    drift_init(p);
+    drift_write(p, g);
+}
+
+void seq_drift_lane_set(seq_pattern_t *p, int lane, const seq_dlane_t *l)
+{
+    drift_init(p);
+    drift_write_lane(p, lane, l);
+}
+
+static uint32_t drift_hash(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
+{
+    uint32_t h = 2166136261u;
+    const uint32_t v[4] = {a, b, c, d};
+    for (int i = 0; i < 4; i++) {
+        h = (h ^ v[i]) * 16777619u;
+        h ^= h >> 15;
+    }
+    h *= 2246822519u;
+    return h ^ (h >> 13);
+}
+
+/* The scale degree the chord of bar `bar` sits on: groups of four that start at home and share notes along the way. */
+static int drift_chord(const seq_drift_t *g, uint32_t bar)
+{
+    static const uint8_t next[3][3] = {{5, 2, 3}, {3, 1, 5}, {4, 3, 1}};
+    uint32_t bars = 8 - g->change * 6u / 100;               /* a chord lasts 2 to 8 bars */
+    uint32_t n = bar / bars;
+    if (g->frozen) {
+        n = g->frozen_bar / bars / 4 * 4 + n % 4;           /* frozen: the same four chords round and round */
+    }
+    return n % 4 == 0 ? 0 : next[n % 4 - 1][drift_hash(g->seed, n / 4, n % 4, 99) % 3];
+}
+
+int seq_drift_root(const seq_t *s, const seq_pattern_t *p)
+{
+    seq_drift_t g;
+    seq_drift_get(p, &g);
+    int d = drift_chord(&g, elapsed_ticks(s) / DRIFT_BAR), pc = s->scale_root;
+    while (d-- > 0) {
+        pc = scale_move(s, 60 + pc, 1) % 12;
+    }
+    return pc;
+}
+
+/* A new note may not sit a semitone from, or double, one that is still sounding. */
+static bool drift_fits(const seq_track_t *tr, int lane, int note)
+{
+    for (int v = 0; v < SEQ_LANES; v++) {
+        if (v != lane && tr->voice[v].remaining) {
+            int d = note - tr->voice[v].note;
+            d = d < 0 ? -d : d;
+            if (d == 0 || d % 12 == 1 || d % 12 == 11) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/* One tick of a DRIFT track: each lane has its own cycle, and plays when it comes round. Note-offs are the voices'. */
+static void drift_service(seq_t *s, int t)
+{
+    static const uint8_t cycle[SEQ_DRIFT_ROLES][4] = {{29, 31, 37, 41}, {11, 13, 17, 19}, {2, 3, 5, 7}, {7, 11, 13, 17}};
+    static const uint8_t tones[SEQ_DRIFT_ROLES][6] = {{0, 4, 0, 4, 0, 4}, {0, 2, 4, 6, 2, 4}, {0, 1, 2, 4, 5, 7}, {6, 8, 4, 1, 6, 8}};
+    static const uint8_t length[SEQ_DRIFT_ROLES] = {2, 3, 5, 4}, octave[SEQ_DRIFT_ROLES] = {3, 4, 5, 6}, loud[SEQ_DRIFT_ROLES] = {58, 54, 68, 52};
+    seq_track_t *tr = &s->track[t];
+    uint32_t e = elapsed_ticks(s);
+    if (silent(s, tr, t) || e % SEQ_STEP_TICKS) {
+        return;
+    }
+    seq_drift_t g;
+    seq_drift_get(&tr->pat, &g);
+    for (int lane = 0; lane < SEQ_LANES; lane++) {
+        seq_dlane_t l;
+        seq_drift_lane_get(&tr->pat, lane, &l);
+        if (!l.on) {
+            continue;
+        }
+        uint32_t period = cycle[l.role][lane % 4] * (uint32_t)DRIFT_BEAT;
+        /* drones and the first pads open the piece; the others come in one by one */
+        uint32_t phase = l.role <= SEQ_DRIFT_PAD && lane < 6 ? 0 : drift_hash(g.seed, lane, 7, 7) % cycle[l.role][lane % 4] * DRIFT_BEAT;
+        if (e < phase || (e - phase) % period) {
+            continue;
+        }
+        uint32_t k = (e - phase) / period, len = length[l.role] + (l.role == SEQ_DRIFT_MELODY ? lane % 3 : 0);
+        uint32_t slot = k % len;
+        uint32_t pass = g.frozen ? g.frozen_bar * (uint32_t)DRIFT_BAR / (period * len) : k / len;
+        uint32_t gen = (pass * g.change + drift_hash(g.seed, lane, slot, 1) % 100) / 100;     /* a slot changes now and then */
+        uint32_t x = drift_hash(g.seed, lane * 16u + l.role, slot, gen);
+        uint32_t chance = l.role == SEQ_DRIFT_DRONE ? (g.density ? 50u + g.density / 2u : 0)
+                          : l.role == SEQ_DRIFT_PAD ? (g.density ? 30u + g.density * 7u / 10u : 0)
+                          : l.role == SEQ_DRIFT_MELODY ? g.density : g.density * 2u / 5u;
+        if ((x >> 8) % 100 >= chance) {
+            continue;                                       /* a rest: what sounds goes on to its end */
+        }
+        seq_voice_t *v = &tr->voice[lane];
+        if (v->remaining) {
+            v->remaining = 0;
+            tr->out_ch = v->ch;
+            s->io.note_off(s->io.ctx, t, v->note);
+            tr->out_ch = 0;
+        }
+        int oct = octave[l.role] + l.octave - 2 + (g.bright > 2 && l.role >= SEQ_DRIFT_MELODY) + (g.bright > 3)
+                  - (g.bright < 2 && l.role >= SEQ_DRIFT_PAD) - (g.bright < 1);
+        int chord = drift_chord(&g, e / DRIFT_BAR), note = -1;
+        for (unsigned i = 0; i < 6 && note < 0; i++) {      /* the chosen tone, or the next one that fits */
+            int deg = chord + tones[l.role][(x + i) % 6];
+            int n = scale_move(s, 12 * (oct + 1) + s->scale_root, deg) + song_transpose(s) + perf_transpose(s);
+            if (n >= 0 && n <= 127 && drift_fits(tr, lane, n)) {
+                note = n;
+            }
+        }
+        if (note < 0) {
+            continue;
+        }
+        uint32_t share = l.role == SEQ_DRIFT_DRONE ? 50u + g.length / 2u : g.length;
+        uint32_t dur = period * share / 100 * (uint32_t)s->perf.m_gate / 100;
+        int vel = (int)((loud[l.role] + (x >> 16) % 16) * l.level / 100);
+        v->note = (uint8_t)note;
+        v->vel = (uint8_t)(vel < 1 ? 1 : vel > 127 ? 127 : vel);
+        v->ch = (uint8_t)(l.chan + 1);
+        v->delay = 0;
+        v->gate = v->remaining = (uint16_t)(dur < 1 ? 1 : dur > 65000 ? 65000 : dur);
+        tr->out_ch = v->ch;
+        s->io.note_on(s->io.ctx, t, v->note, v->vel);
+        tr->out_ch = 0;
+    }
+}
+
 void seq_tick(seq_t *s)
 {
     uint32_t e = elapsed_ticks(s);
@@ -2989,13 +3346,21 @@ void seq_tick(seq_t *s)
                     s->io.note_on(s->io.ctx, t, vo->note, vo->vel);
                 }
             } else if (vo->remaining && --vo->remaining == 0) {
+                tr->out_ch = vo->ch;
                 s->io.note_off(s->io.ctx, t, vo->note);
+                tr->out_ch = 0;
             }
         }
         mod_service(s, t);
         lfo_service(s, t);
         ratchet_service(s, t);
         repeat_service(s, t);
+        if (tr->mode == SEQ_MODE_DRIFT) {
+            tr->rp_fresh = false;
+            tr->pending = false;
+            drift_service(s, t);
+            continue;
+        }
         if (tr->mode == SEQ_MODE_MATRIX) {
             tr->rp_fresh = false;
             matrix_service(s, t);
@@ -3040,7 +3405,7 @@ void seq_tick(seq_t *s)
             } else {
                 int lo, hi;
                 play_window(s, tr, &lo, &hi);
-                int n = hi - lo + 1;
+                int n = tr->mode == SEQ_MODE_SAGA ? saga_count(tr) : hi - lo + 1;
                 int steps = tr->pat.dir == SEQ_PINGPONG && n > 1 ? 2 * n - 2 : n;
                 tr->lane_clock++;
                 if (++tr->cstep >= steps) {
@@ -3049,15 +3414,24 @@ void seq_tick(seq_t *s)
                     tr->looped = true;
                 }
             }
-            tr->pos = (int8_t)next_pos(s, tr);
+            tr->pos = (int8_t)(tr->mode == SEQ_MODE_SAGA ? saga_next(s, tr) : next_pos(s, tr));
+            if (tr->pos < 0) {                          /* a Saga track without a stage */
+                tr->pending = false;
+                tr->hold = 0;
+                tr->ppos = -1;
+            } else {
             tr->pending = true;
             const seq_step_t *next = &tr->pat.steps[tr->pos];
             tr->hold = (uint8_t)(seq_rep_applies(tr->mode) && (tr->mode == SEQ_MODE_DOMINO ? seq_dom_trig(next) : !seq_step_empty(next))
                                  ? SEQ_REP_LEN(next) - 1 : 0);
+            if (tr->mode == SEQ_MODE_SAGA) {
+                tr->hold = (uint8_t)(seq_saga_dur(next) - 1);
+            }
             int nudge = seq_nudge_get(&tr->pat.steps[tr->pos]);
             nudge = nudge < -lead ? -lead : nudge;
             nudge = fresh && nudge < 0 ? 0 : nudge;     /* nothing came before the first step */
             tr->trig_e = e + (uint32_t)(fresh ? 0 : lead) + (uint32_t)(offset + nudge);
+            }
         }
         tr->rp_fresh = false;
         if (tr->pending && (int32_t)(e - tr->trig_e) >= 0) {

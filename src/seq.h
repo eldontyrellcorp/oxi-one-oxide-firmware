@@ -39,9 +39,14 @@ typedef enum { SEQ_FWD, SEQ_REV, SEQ_PINGPONG, SEQ_RANDOM, SEQ_DIR_COUNT } seq_d
  *   MULTI  stored values are lane numbers (see below)
  *   DOMINO two layers: steps with SEQ_DOM_TRIG set are the triggers (velocity, gate, probability... of the step);
  *          the first SEQ_DOM_NOTES notes of steps 1-32 are the note sequence, which moves on one step per trigger
+ *   SAGA   each of the 64 steps is a stage that may exist or not; the existing ones play in turn, each for its own
+ *          number of steps. The stage's gate is a percentage of that; its notes are the first SEQ_DOM_NOTES.
+ *   DRIFT  ambient and generative: eight lanes, each a voice on its own MIDI channel, play over a slow chord
+ *          progression in the scale. Nothing is written down: every note follows from a seed, so a setting
+ *          always sounds the same. The settings are kept in the note slots of the pattern's first ten steps.
  */
 typedef enum { SEQ_MODE_MONO, SEQ_MODE_POLY, SEQ_MODE_CHORD, SEQ_MODE_MULTI, SEQ_MODE_STOCH,
-               SEQ_MODE_MATRIX, SEQ_MODE_DOMINO, SEQ_MODE_COUNT } seq_mode_t;
+               SEQ_MODE_MATRIX, SEQ_MODE_DOMINO, SEQ_MODE_SAGA, SEQ_MODE_DRIFT, SEQ_MODE_COUNT } seq_mode_t;
 
 /*
  * STOCH (stochastic): evolving melodies. The track is a one-note-per-step pattern like Mono, but each
@@ -282,6 +287,7 @@ typedef struct {
     uint16_t gate;              /* ticks */
     uint16_t remaining;         /* ticks until note-off, 0 = not sounding */
     uint8_t delay;              /* ticks until note-on (a strummed chord note), 0 = none pending */
+    uint8_t ch;                 /* DRIFT: the MIDI channel + 1 it sounds on, 0 = the track's */
 } seq_voice_t;
 
 /*
@@ -339,8 +345,10 @@ typedef struct {
     uint8_t lock_cc;                /* the control change number the steps' locks send */
     uint8_t bank_msb, bank_lsb, program;    /* sent once when the transport starts: SEQ_PC_OFF = not sent */
     int16_t lock_val;               /* the last lock value played, -1 = none yet */
-    uint8_t rat_left, rat_cnt, rat_sub;     /* ratchet in progress: hits still to play, ticks to the next, ticks between hits */
-    uint8_t rat_n, rat_k, rat_ramp, rat_vel, rat_gate;
+    uint8_t rat_left;
+    uint16_t rat_cnt, rat_sub;              /* ratchet in progress: hits still to play, ticks to the next, ticks between hits */
+    uint8_t rat_n, rat_k, rat_ramp, rat_vel;
+    uint16_t rat_gate;
     uint8_t rat_note[SEQ_POLY];
     seq_accum_t accum;
     int8_t acc_total[SEQ_MAX_STEPS];        /* where each step's accumulator is (playback only) */
@@ -385,11 +393,20 @@ typedef struct {
     seq_voice_t voice[SEQ_POLY];
     uint8_t dom_next;           /* DOMINO: the note step the next trigger plays, counted from the start of the run */
     int8_t dom_shown;           /* ...and the one the last trigger played, -1 before the first */
+    uint8_t out_ch;             /* set while a voice with its own channel is switched on or off (see seq_voice_t.ch) */
 } seq_track_t;
 
 #define SEQ_TRIM_MIN        (-90)
 #define SEQ_TRIM_MAX        50
 bool seq_lane_audible(const seq_track_t *tr, int lane);
+
+enum { SEQ_DRIFT_DRONE, SEQ_DRIFT_PAD, SEQ_DRIFT_MELODY, SEQ_DRIFT_SPARKLE, SEQ_DRIFT_ROLES };
+typedef struct { uint8_t density, length, change, bright, seed, frozen; uint16_t frozen_bar; } seq_drift_t;   /* 0-100, 10-100, 0-100, 0-4 */
+typedef struct { uint8_t role, chan, octave, level, on; } seq_dlane_t;      /* chan 0-15, octave 0-4 (2 = as the role), level 0-127 % */
+void seq_drift_get(const seq_pattern_t *p, seq_drift_t *g);                 /* the defaults until something is changed */
+void seq_drift_lane_get(const seq_pattern_t *p, int lane, seq_dlane_t *l);
+void seq_drift_set(seq_pattern_t *p, const seq_drift_t *g);
+void seq_drift_lane_set(seq_pattern_t *p, int lane, const seq_dlane_t *l);
 #define SEQ_DOM_TRIG        0xFE        /* in note[SEQ_DOM_SLOT]: this step is a trigger (no MIDI note is above 127) */
 #define SEQ_DOM_SLOT        4
 #define SEQ_DOM_NOTES       4           /* notes a note step holds */
@@ -398,6 +415,27 @@ int seq_dom_len(const seq_track_t *tr);
 bool seq_dom_trig(const seq_step_t *st);
 void seq_dom_toggle_trig(seq_pattern_t *p, int step);
 int seq_dom_toggle_note(seq_pattern_t *p, int step, uint8_t note);  /* 1 added, -1 removed, 0 the step is full */
+
+/*
+ * SAGA keeps what a stage needs in the note slots above its notes, as values no MIDI note has: slot 4 says that the
+ * stage exists (and whether it is muted), slot 5 how many steps it lasts, slot 6 how far its notes may stray.
+ */
+#define SEQ_SAGA_MUTED      0xFD        /* slot 4; a playing stage has SEQ_DOM_TRIG there */
+#define SEQ_SAGA_DUR_SLOT   5
+#define SEQ_SAGA_RAND_SLOT  6
+#define SEQ_SAGA_DUR_MAX    100
+#define SEQ_SAGA_RAND_MAX   12          /* scale steps up or down */
+bool seq_mark_ok(int slot, uint8_t v);              /* a note slot's value that is not a note but must be kept */
+bool seq_saga_on(const seq_step_t *st);
+bool seq_saga_muted(const seq_step_t *st);
+int seq_saga_dur(const seq_step_t *st);             /* 1-100 */
+int seq_saga_rand(const seq_step_t *st);            /* 0-12 */
+void seq_saga_set_dur(seq_step_t *st, int steps);
+void seq_saga_set_rand(seq_step_t *st, int range);
+void seq_saga_add(seq_pattern_t *p, int stage);     /* keeps any notes the step already has */
+void seq_saga_delete(seq_pattern_t *p, int stage);
+void seq_saga_mute(seq_pattern_t *p, int stage);    /* toggles */
+int seq_saga_total(const seq_pattern_t *p);         /* the length of one pass, in steps */
 /* The step a lane with its own length is on, or -1 if it goes with the track (or nothing has played yet). */
 int seq_lane_pos(const seq_track_t *tr, int lane);
 
@@ -591,6 +629,7 @@ void seq_live_add(seq_t *s, int t, uint8_t note, uint8_t vel);
 void seq_live_remove(seq_t *s, int t, uint8_t note);
 void seq_live_clear(seq_t *s, int t);
 
+int seq_drift_root(const seq_t *s, const seq_pattern_t *p);    /* the pitch class of the chord now */
 void seq_init(seq_t *s, seq_io_t io);
 void seq_pattern_clear(seq_pattern_t *p);
 

@@ -14,8 +14,8 @@ an LFO, live recording, per-track clock division, a song arranger, 20 named proj
 | | |
 |---|---|
 | Hardware | OXI ONE **MK1** only (the MKII has different hardware) |
-| Version | OXIDE 2.5 (shown in the Config menu as `OXIDE2.5`) |
-| Size | about 123 KB of the unit's flash |
+| Version | OXIDE 2.6 (shown in the Config menu as `OXIDE2.6`) |
+| Size | about 129 KB of the unit's flash |
 | Language | C (GNU C11), no RTOS, no dynamic memory |
 | Tests | host-side unit tests for the engine, the saved-project format, undo and Euclid (see [Development](#development)) |
 
@@ -34,7 +34,7 @@ are not photos of the unit.)*
 4. [The screen](#the-screen)
 5. [Controls reference](#controls-reference)
 6. [Editing steps](#editing-steps)
-7. [Track modes](#track-modes) (Domino, Chord, Multitrack, Stochastic, Matriceal)
+7. [Track modes](#track-modes) (Drift, Saga, Domino, Chord, Multitrack, Stochastic, Matriceal)
    - [Ratchets, locks, bank and program, humanize, swing and CV modulation](#ratchets-locks-bank-and-program-humanize-track-swing-and-cv-modulation)
 8. [Keyboard, Preview and Hold](#keyboard-preview-and-hold)
 9. [Arpeggiator](#arpeggiator)
@@ -83,6 +83,8 @@ are not photos of the unit.)*
 - **Multi lanes:** mute, solo, own length (polyrhythms) and level per lane.
 - **Play from a MIDI keyboard**, and **back up and restore projects** from the OXIDE Installer.
 - **Domino tracks:** a trigger layer driving a separate note sequence.
+- **Saga tracks:** stages that each last as long as you like.
+- **Drift tracks:** generative ambient music on 8 MIDI channels.
 - **10 levels of undo and redo.**
 - Euclidean pattern generator (one rhythm per lane in Multi), range fill, single-step and page copy/paste, page duplicate, transpose (track or page).
 - **Random fill** with adjustable density, lanes per step (Multi) and velocity range (hold Random + encoders).
@@ -315,6 +317,8 @@ selected: select the track first, then open the menu. The header shows the mode.
 | **STOCH** | One note per step like Mono, but the pattern evolves while it plays |
 | **MATRIX** | Polyrhythmic and generative: five 4x4 matrices with their own lengths and speeds |
 | **DOMINO** | Two layers: triggers, and a note sequence they step through (see [Domino](#domino)) |
+| **SAGA** | Up to 64 stages, each with its own duration (see [Saga](#saga-stages)) |
+| **DRIFT** | Generative ambient: 8 lanes on 8 channels (see [Drift](#drift-ambient)) |
 
 Switching mode never rewrites your notes. A Poly step with several notes keeps them when the track is Mono or Chord;
 only the first plays and shows, and switching back to Poly brings the rest back. (They are not kept when you save, see
@@ -341,6 +345,45 @@ hits, and ratchets subdivide each hit. Both settings are saved with the project;
 project, and a project that uses them on very many steps as well as everything else is refused with **PROJECT TOO BIG**. The
 LST trig condition does not allow for the extra time of long repeats.
 
+### Saga (stages)
+
+Instead of a grid of equal steps, a Saga track is a row of **stages**, each lasting as long as you like, as in the Saga mode of
+the OXI ONE MKII (a simpler take on it). Rows 1-4 of the pads are 64 stages, played in order; empty pads are skipped. Rows 7-8
+are a keyboard in the current scale.
+
+| To do this | Press |
+|---|---|
+| Add a stage | Tap an empty pad (4 steps long to begin with) |
+| Mute or unmute it (red when muted; it stays in time as a rest) | Tap it |
+| Set its notes, up to 4 | Hold it and tap keys |
+| Delete it | Hold it, **Shift + Left** |
+
+Hold a stage and turn the encoders: **DUR** (1-100 steps), **VEL**, **GATE** (a share of the stage), **PROB** (a percentage or a
+trig condition). **Right** gives its next pages: **TIME** (micro-timing), **RAND** (the notes may stray up to 12 scale steps,
+together) and **RATCH**; then **repeat** (the hits are spread over the stage) and **accumulator**. The screen shows the length
+of one pass in steps. **Random** makes 16 new stages. The track's direction applies; its length and the song's page do not.
+Not in Saga: record, Euclid, step and page copy. A project with a Saga track needs this version or newer: older ones show its
+slot as empty and may overwrite it.
+
+### Drift (ambient)
+
+A generative mode for ambient music. Each of the 8 pad rows is a **lane**: a voice with its own MIDI channel (lane 1 on
+channel 1 and so on) playing a slowly evolving line over a chord progression in the project's scale. Use sounds with long
+releases. Notes are generated as it plays, so nothing needs to be written.
+
+| To do this | Press |
+|---|---|
+| Switch a lane on or off | Tap its row |
+| Set a lane | Hold its row: **ROLE**, **CHAN**, **OCT**, **LEVEL** |
+| Shape the piece | Encoders: **DENS**, **LEN** (note length), **EVOLV** (how fast it evolves), **BRITE** (register) |
+| Freeze what is playing into a loop | **Hold** (again to carry on) |
+| A new idea | **Random** |
+
+Roles: **DRONE** (very long low notes), **PAD** (slow chord tones), **MELO** (melody: a short motif that slowly changes), **SPARK**
+(sparkle: rare high notes). Lanes have cycles of different lengths, so the whole takes a very long time to repeat. A new note never sits
+a semitone from one still sounding on the track. The same settings sound the same every time. The settings belong to the
+pattern and are kept in its first ten steps: use an empty track, since notes there are overwritten by the first change.
+
 ### Domino
 
 Rhythm and pitch are two separate layers, as in the Domino mode of the OXI ONE MKII (a simpler take on it). Every trigger
@@ -358,7 +401,7 @@ plays the next step of the note sequence, so a 16-step rhythm against 7 notes ke
 - Each trigger, and each **repeat** of it, moves the note sequence on. **Ratchets** replay the same note. An empty note step
   is a rest. The sequence starts over when the transport starts.
 - **Shift + arrows** transpose. **Random** makes new triggers and notes. Not in Domino: record, Euclid, step and page copy.
-- A project with a Domino track needs this version or newer: earlier builds, including earlier downloads of 2.5, show its slot as empty and may overwrite it.
+- A project with a Domino track needs this version or newer: earlier builds, including OXIDE 2.5, show its slot as empty and may overwrite it.
 
 ### Chord
 
@@ -820,7 +863,7 @@ track** come first, then the global rows.
 
 | Section | Row | Values |
 |---|---|---|
-| TRACK n | **TRACK MODE** | MONO, POLY, CHORD, MULTI, STOCH, MATRIX, DOMINO |
+| TRACK n | **TRACK MODE** | MONO, POLY, CHORD, MULTI, STOCH, MATRIX, DOMINO, SAGA, DRIFT |
 | | CHORD TYPE / VOICING / SPREAD / STRUM | Chord tracks only |
 | | LANE n NOTE, LANE n CHAN | Multi tracks only (8 lanes each) |
 | | DENSITY, LOW NOTE, HIGH NOTE, WEIGHTS, MUTATE, VEL LOW/HIGH, GATE LOW/HIGH | Stoch tracks only |
@@ -850,7 +893,7 @@ track** come first, then the global rows.
 | | REC COUNT, COUNT CLICK, CLICK NOTE | Count-in before recording: OFF, 1, 2 or 4 bars; a MIDI metronome on channel 10 (OFF / MIDI 10); and its note (0-127, default 37, sounds when you change it). Saved with the project |
 | | PAD LEDS, BUTTON LED, SCREEN | Brightness (pads 10-100 %, buttons 0-7, screen 1-16), saved with the project |
 | | BACKUP | ON lets the OXIDE Installer back up and restore projects (OFF at every power-on) |
-| | FIRMWARE | `OXIDE2.5` |
+| | FIRMWARE | `OXIDE2.6` |
 
 ---
 
@@ -868,7 +911,7 @@ track** come first, then the global rows.
 
 The OXI ONE MK1 has a separate Bluetooth chip (a Nordic nRF52832). The firmware it ships with does not talk to OXIDE, so OXIDE works with the open Bluetooth MIDI firmware of the OXI ONE SDK (`examples/ble_midi`, which makes the unit a standard **BLE-MIDI** device called **OXI ONE Custom** that macOS, iOS, Android and Windows apps can use). Installing it replaces the chip's own firmware: go back by installing OXI's official firmware again.
 
-1. Put the unit in bootloader mode and, in the OXIDE Installer (1.1 or newer), press **Bluetooth chip...** and confirm: it downloads `OXIDE-BT-chip-2.5.zip` from the release and installs the updater inside (by hand: unzip it and use **Use a file...** on the `.syx`, or the `.bin` with `oxi_flash_raw.py`). It writes the Bluetooth chip and shows DONE; press **Shift** on the unit to return to bootloader mode.
+1. Put the unit in bootloader mode and, in the OXIDE Installer (1.1 or newer), press **Bluetooth chip...** and confirm: it downloads `OXIDE-BT-chip-2.6.zip` from the release and installs the updater inside (by hand: unzip it and use **Use a file...** on the `.syx`, or the `.bin` with `oxi_flash_raw.py`). It writes the Bluetooth chip and shows DONE; press **Shift** on the unit to return to bootloader mode.
 2. Install OXIDE as usual.
 3. In **Config**, turn **BLUETOOTH** to ON, and connect from your computer or phone (macOS: Audio MIDI Setup > Bluetooth Configuration; iOS and Android: a BLE-MIDI app).
 

@@ -213,7 +213,7 @@ _Static_assert(MAX_IMAGE12 - A_PAIRS - L_SIZE <= PRIM_CAP + SECTOR - sizeof(spil
 _Static_assert(sizeof(spill_header_t) == 16, "spill header size");
 _Static_assert(TRACK10_MAX >= 4 + SEQ_MAX_STEPS * 4 + MX_PACKED, "a matrix track record must fit too");
 
-static bool full_notes(int mode) { return mode == SEQ_MODE_POLY || mode == SEQ_MODE_MULTI || mode == SEQ_MODE_DOMINO; }
+static bool full_notes(int mode) { return mode == SEQ_MODE_POLY || mode == SEQ_MODE_MULTI || mode == SEQ_MODE_DOMINO || mode == SEQ_MODE_SAGA || mode == SEQ_MODE_DRIFT; }
 
 static unsigned track10_len(int mode)
 {
@@ -1563,7 +1563,7 @@ static void sanitize(seq_pattern_t *p)
     for (int i = 0; i < SEQ_MAX_STEPS; i++) {
         seq_step_t *st = &p->steps[i];
         for (int n = 0; n < SEQ_POLY; n++) {
-            if (st->note[n] > 127 && !(n == SEQ_DOM_SLOT && st->note[n] == SEQ_DOM_TRIG)) {
+            if (st->note[n] > 127 && !seq_mark_ok(n, st->note[n])) {
                 st->note[n] = SEQ_NOTE_NONE;
             }
         }
@@ -1724,7 +1724,7 @@ persist_result_t persist_load(int slot, seq_t *s, persist_settings_t *set, char 
             for (int i = 0; i < SEQ_MAX_STEPS; i++) {
                 for (int k = 0; k < SEQ_POLY - SEQ_POLY_V3; k++) {
                     uint8_t v = hi[i * (SEQ_POLY - SEQ_POLY_V3) + k];
-                    s->track[t].pat.steps[i].note[SEQ_POLY_V3 + k] = v > 127 && !(SEQ_POLY_V3 + k == SEQ_DOM_SLOT && v == SEQ_DOM_TRIG)
+                    s->track[t].pat.steps[i].note[SEQ_POLY_V3 + k] = v > 127 && !seq_mark_ok(SEQ_POLY_V3 + k, v)
                                                                  ? SEQ_NOTE_NONE : v;
                 }
             }

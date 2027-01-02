@@ -15,7 +15,7 @@ static void feed(mext_t *m, const uint8_t *d, size_t n) { nout = 0; nmsg = 0; me
 int main(void)
 {
     mext_t m;
-    mext_init(&m, "OXIDE2.5");
+    mext_init(&m, "OXIDE2.6");
 
     /* what libmonome's open does: query, id and size, until each is answered */
     feed(&m, (const uint8_t[]){0x00}, 1);
@@ -25,7 +25,7 @@ int main(void)
     feed(&m, (const uint8_t[]){0x05}, 1);
     assert(nmsg == 1 && out[0] == 0x03 && out[1] == 16 && out[2] == 8);
     feed(&m, (const uint8_t[]){0x0F}, 1);
-    assert(nout == 9 && out[0] == 0x0F && !memcmp(out + 1, "OXIDE2.5", 8));
+    assert(nout == 9 && out[0] == 0x0F && !memcmp(out + 1, "OXIDE2.6", 8));
     feed(&m, (const uint8_t[]){0x03}, 1);
     assert(nout == 4 && out[0] == 0x02);
     /* all three in one write, as a host may send them */

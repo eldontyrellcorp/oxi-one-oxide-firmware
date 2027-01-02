@@ -682,6 +682,111 @@ int main(void)
         assert(seq_pattern_transpose(&tk->pat, -12) && seq_dom_trig(&tk->pat.steps[0]) && tk->pat.steps[0].note[0] == 48);
     }
 
+    /* Saga: the stages play in turn, each for its own time; muted ones are silent but take theirs */
+    {
+        static seq_t g;
+        fresh(&g);
+        seq_track_t *tk = &g.track[0];
+        tk->mode = SEQ_MODE_SAGA;
+        static const int at[3] = {0, 5, 40}, dur[3] = {2, 3, 1};
+        for (int i = 0; i < 3; i++) {
+            seq_saga_add(&tk->pat, at[i]);
+            seq_saga_set_dur(&tk->pat.steps[at[i]], dur[i]);
+            assert(seq_dom_toggle_note(&tk->pat, at[i], (uint8_t)(60 + i)) == 1);
+        }
+        assert(seq_saga_total(&tk->pat) == 6);
+        seq_saga_mute(&tk->pat, 5);
+        run(&g, 12 * SEQ_STEP_TICKS);                  /* two passes */
+        static const int note[4] = {60, 62, 60, 62}, step[4] = {0, 5, 6, 11};
+        int n = 0, off = -1;
+        for (int i = 0; i < nev; i++) {
+            if (ev[i].on) {
+                assert(n < 4 && ev[i].note == note[n] && ev[i].tick == step[n] * SEQ_STEP_TICKS);
+                n++;
+            } else if (off < 0) {
+                off = ev[i].tick;
+            }
+        }
+        assert(n == 4 && off == SEQ_STEP_TICKS);        /* half of a two-step stage */
+        tk->pat.steps[0].rep = SEQ_REP_MAKE(2, 1, 0);   /* two hits spread over the stage */
+        seq_reset(&g);
+        nev = now = 0;
+        run(&g, 2 * SEQ_STEP_TICKS);
+        n = 0;
+        for (int i = 0; i < nev; i++) {
+            if (ev[i].on) {
+                assert(ev[i].note == 60 && ev[i].tick == n * SEQ_STEP_TICKS);
+                n++;
+            }
+        }
+        assert(n == 2);
+        for (int i = 0; i < 3; i++) {
+            seq_saga_delete(&tk->pat, at[i]);
+        }
+        seq_reset(&g);
+        nev = now = 0;
+        run(&g, 4 * SEQ_STEP_TICKS);                    /* no stage: nothing, and no trouble */
+        assert(nev == 0);
+    }
+
+    /* Domino and Saga keep their marks and chords through a pattern switch */
+    {
+        static seq_t a;
+        static seq_bank_t bank;
+        fresh(&a);
+        a.bank = &bank;
+        a.track[0].mode = SEQ_MODE_DOMINO;
+        a.track[1].mode = SEQ_MODE_SAGA;
+        seq_dom_toggle_trig(&a.track[0].pat, 5);
+        seq_dom_toggle_note(&a.track[0].pat, 0, 60);
+        seq_dom_toggle_note(&a.track[0].pat, 0, 64);
+        seq_saga_add(&a.track[1].pat, 9);
+        seq_saga_set_dur(&a.track[1].pat.steps[9], 30);
+        assert(seq_pattern_select(&a, 1) && seq_pattern_select(&a, 0));
+        assert(seq_dom_trig(&a.track[0].pat.steps[5]) && a.track[0].pat.steps[0].note[1] == 64);
+        assert(seq_saga_on(&a.track[1].pat.steps[9]) && seq_saga_dur(&a.track[1].pat.steps[9]) == 30);
+    }
+
+    /* Drift: lanes play in the scale on their own channels, never a semitone apart; a seed always sounds the same */
+    {
+        static seq_t a;
+        static ev_t first[64];
+        int count = 0;
+        for (int round = 0; round < 2; round++) {
+            fresh(&a);
+            a.track[0].mode = SEQ_MODE_DRIFT;
+            run(&a, 64 * 4 * SEQ_STEP_TICKS);
+            assert(nev > 8);
+            for (int i = 0; i < nev; i++) {
+                assert(!ev[i].on || (0xAB5 >> (ev[i].note % 12) & 1));
+            }
+            for (int v = 0; v < SEQ_LANES; v++) {
+                for (int w = 0; w < v; w++) {
+                    const seq_voice_t *x = &a.track[0].voice[v], *y = &a.track[0].voice[w];
+                    assert(!x->remaining || !y->remaining || (x->ch != y->ch && abs(x->note - y->note) % 12 != 1));
+                }
+            }
+            if (round == 0) {
+                count = nev < 64 ? nev : 64;
+                memcpy(first, ev, sizeof(first));
+            } else {
+                for (int i = 0; i < count; i++) {
+                    assert(ev[i].note == first[i].note && ev[i].tick == first[i].tick && ev[i].on == first[i].on);
+                }
+            }
+        }
+        seq_dlane_t l;
+        for (int i = 0; i < SEQ_LANES; i++) {
+            seq_drift_lane_get(&a.track[0].pat, i, &l);
+            l.on = 0;
+            seq_drift_lane_set(&a.track[0].pat, i, &l);
+        }
+        seq_reset(&a);
+        nev = now = 0;
+        run(&a, 32 * 4 * SEQ_STEP_TICKS);
+        assert(nev == 0);
+    }
+
     /* randomize stays inside the levels */
     seq_mx_randomize(&s, 0, MX_NOTE);
     for (int i = 0; i < 16; i++) assert(seq_mx_clean(MX_NOTE, xt->mx.cell[MX_NOTE][i]) == xt->mx.cell[MX_NOTE][i]);

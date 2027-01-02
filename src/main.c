@@ -94,7 +94,7 @@ static bool eu_undo_taken;                           /* one undo level per lane 
 /* Right, while a step with notes is held, turns the encoders to its repeat page, then its accumulator page (`page`);
  * `paged` keeps the release from toggling the note and `changed` marks the gesture's undo level as taken. */
 static struct { bool valid, edited; int x, y; uint8_t page; bool paged, changed; } held;
-enum { HELD_MAIN, HELD_REPEAT, HELD_ACCUM, HELD_PAGES };
+enum { HELD_MAIN, HELD_REPEAT, HELD_ACCUM, HELD_PAGES, HELD_STAGE };     /* HELD_STAGE: Saga's second page */
 static int8_t audition[PADS_COLUMNS * PADS_ROWS];   /* note playing from a pad press, or -1 */
 
 /*
@@ -370,6 +370,9 @@ static void gates_idle_all(void)
 static uint8_t note_chan(int t, uint8_t note)
 {
     const seq_track_t *tk = &seq.track[t];
+    if (tk->out_ch) {                           /* a Drift lane's own channel */
+        return (uint8_t)(tk->out_ch - 1);
+    }
     if (tk->mode == SEQ_MODE_MULTI) {
         for (int l = 0; l < SEQ_LANES; l++) {
             if (tk->lane_note[l] == note && tk->lane_chan[l]) {
@@ -983,10 +986,17 @@ static bool multi_track(void) { return seq.track[cur].mode == SEQ_MODE_MULTI; }
 static bool matrix_track(void) { return seq.track[cur].mode == SEQ_MODE_MATRIX; }
 static bool domino_track(void) { return seq.track[cur].mode == SEQ_MODE_DOMINO; }
 /* The step being held: in the step view a column of the page, in Domino (two layers, no pages) the step itself. */
-static int held_step(void) { return domino_track() ? held.x : page * 16 + held.x; }
+static bool saga_track(void) { return seq.track[cur].mode == SEQ_MODE_SAGA; }
+static bool drift_track(void) { return seq.track[cur].mode == SEQ_MODE_DRIFT; }
+static bool layered_track(void) { return domino_track() || saga_track() || drift_track(); }   /* their pads are not one page of steps */
+static const char *const drift_roles[SEQ_DRIFT_ROLES] = {"DRONE", "PAD", "MELO", "SPARK"};   /* a cell fits 5 letters */
+static int held_step(void) { return layered_track() ? held.x : page * 16 + held.x; }
 static bool held_note_step(void) { return domino_track() && held.y < 2; }
 /* How far a held step may lie: a Domino note step does not depend on the trigger length. */
-static int held_limit(const seq_pattern_t *p) { return held_note_step() ? SEQ_DOM_STEPS : p->length; }
+static int held_limit(const seq_pattern_t *p)
+{
+    return held_note_step() ? SEQ_DOM_STEPS : saga_track() ? SEQ_MAX_STEPS : p->length;
+}
 static int mx_sel;                              /* the matrix shown on the pads */
 static const char *const mx_names[SEQ_MX] = {"NOTE", "INTRVL", "VELOC", "GATE", "PROB"};
 
@@ -1005,6 +1015,25 @@ static const seq_pattern_t *view_pat(bool pitches)
     }
     seq_pattern_t *v = &view[pitches ? 1 : 0];
     *v = *p;
+    if (tk->mode == SEQ_MODE_DRIFT) {                   /* nothing written down to show */
+        for (int i = 0; i < SEQ_MAX_STEPS; i++) {
+            memset(v->steps[i].note, SEQ_NOTE_NONE, SEQ_POLY);
+        }
+        return v;
+    }
+    if (tk->mode == SEQ_MODE_SAGA) {                    /* a column per stage, with its first note */
+        v->length = SEQ_MAX_STEPS;
+        for (int i = 0; i < SEQ_MAX_STEPS; i++) {
+            uint8_t have[SEQ_POLY];
+            bool shown = seq_saga_on(&p->steps[i]) && !seq_saga_muted(&p->steps[i])
+                         && seq_step_notes(&p->steps[i], SEQ_MODE_SAGA, have);
+            memset(v->steps[i].note, SEQ_NOTE_NONE, SEQ_POLY);
+            if (shown) {
+                v->steps[i].note[0] = have[0];
+            }
+        }
+        return v;
+    }
     if (tk->mode == SEQ_MODE_DOMINO) {
         for (int i = 0, n = 0; i < SEQ_MAX_STEPS; i++) {
             uint8_t have[SEQ_POLY];
@@ -1034,7 +1063,7 @@ static const seq_pattern_t *view_pat(bool pitches)
     return v;
 }
 
-static const char *const mode_names[SEQ_MODE_COUNT] = {"MONO", "POLY", "CHORD", "MULTI", "STOCH", "MATRIX", "DOMINO"};
+static const char *const mode_names[SEQ_MODE_COUNT] = {"MONO", "POLY", "CHORD", "MULTI", "STOCH", "MATRIX", "DOMINO", "SAGA", "DRIFT"};
 
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 
@@ -1660,7 +1689,7 @@ static void menu_text(int i, char *name, char *value, char *section)
         break;
     default:
         snprintf(name, 12, "FIRMWARE");
-        snprintf(value, 9, "OXIDE2.5");
+        snprintf(value, 9, "OXIDE2.6");
         break;
     }
     snprintf(section, 12, "%s", sec);
@@ -1848,7 +1877,7 @@ static void menu_change(int i, int d)
         grid_open = true;
         grid_serial = true;
         grid_rx = grid_tx = 0;
-        mext_init(&grid_mext, "OXIDE2.5");
+        mext_init(&grid_mext, "OXIDE2.6");
         kbd_release_all();
         held.valid = false;
         monome_usb_enable(true);
@@ -2111,7 +2140,7 @@ static int rec_target_step(void)
 
 static void rec_begin(rec_hold_t *h, int value)
 {
-    if (!rec_live() || matrix_track() || domino_track() || value < 0 || value > 127) {
+    if (!rec_live() || matrix_track() || layered_track() || value < 0 || value > 127) {
         return;
     }
     int mode = seq.track[cur].mode;
@@ -3514,7 +3543,7 @@ static void grid_button(button_t b, bool shift)
 static void step_copy(int s, int y)
 {
     char msg[24];
-    if (!seq_rep_applies(seq.track[cur].mode) || domino_track()) {
+    if (!seq_rep_applies(seq.track[cur].mode) || layered_track()) {
         set_status("NO STEP COPY HERE");
     } else if (s < cur_pat()->length) {
         step_clip = cur_pat()->steps[s];
@@ -3563,7 +3592,7 @@ static bool step_move(seq_step_t *st, int from, int to)
 static void step_paste(int s, int y)
 {
     char msg[24];
-    if (!seq_rep_applies(seq.track[cur].mode) || domino_track()) {
+    if (!seq_rep_applies(seq.track[cur].mode) || layered_track()) {
         set_status("NO STEP PASTE HERE");
     } else if (!step_clip_valid) {
         set_status("NO STEP COPIED");
@@ -3602,29 +3631,197 @@ static void dom_key_off(int x, int y)
     }
 }
 
+/* A keyboard pad of Domino or Saga: sounds the note, and adds it to (or takes it from) step `into` if that is >= 0. */
+static void layer_key(const control_event_t *e, int into)
+{
+    if (!e->pressed) {
+        return;                                 /* on_pad has ended the note */
+    }
+    int note = dom_key_note(e->x, e->y);
+    if (note > 127) {
+        return;
+    }
+    dom_last = (uint8_t)note;
+    if (into >= 0) {
+        snapshot();
+        held.edited = true;
+        if (seq_dom_toggle_note(cur_pat(), into, (uint8_t)note) == 0) {
+            set_status("STEP IS FULL");
+        }
+    }
+    dom_key[e->y - (PADS_ROWS - 2)][e->x].on = true;
+    dom_key[e->y - (PADS_ROWS - 2)][e->x].note = (uint8_t)note;
+    dom_key[e->y - (PADS_ROWS - 2)][e->x].track = (uint8_t)cur;
+    out_note_on(NULL, cur, (uint8_t)note, cur_pat()->def_vel);
+}
+
+/* Saga pads: rows 1-4 are the 64 stages, rows 7-8 the keyboard. */
+static void saga_pad(const control_event_t *e)
+{
+    seq_pattern_t *p = cur_pat();
+    if (e->y >= PADS_ROWS - 2) {
+        layer_key(e, held.valid && held.y < 4 && seq_saga_on(&p->steps[held.x]) ? held.x : -1);
+        return;
+    }
+    if (e->y >= 4) {
+        return;
+    }
+    int stage = e->y * 16 + e->x;
+    if (e->pressed) {
+        if (!seq_saga_on(&p->steps[stage])) {           /* an empty pad: a new stage */
+            snapshot();
+            seq_saga_add(p, stage);
+            return;                                     /* its release does nothing */
+        }
+        pad_down[e->y][e->x] = true;
+        held.valid = true;
+        held.edited = false;
+        held.page = HELD_MAIN;
+        held.paged = held.changed = false;
+        held.x = stage;
+        held.y = e->y;
+        return;
+    }
+    if (!pad_down[e->y][e->x]) {
+        return;
+    }
+    pad_down[e->y][e->x] = false;
+    bool was_held = held.valid && held.x == stage && held.y == e->y;
+    bool used = was_held && (held.edited || held.paged || held.changed);
+    if (was_held) {
+        held.valid = false;
+    }
+    if (!used && seq_saga_on(&p->steps[stage])) {       /* a tap: mute or unmute */
+        snapshot();
+        seq_release_track(&seq, cur);
+        seq_saga_mute(p, stage);
+    }
+}
+
+/* The keyboard rows' lights: the notes of step `shown` (or -1) and the keys being played white, the roots marked. */
+static void key_leds(int x, int y, int shown, int *r, int *g, int *b)
+{
+    int note = dom_key_note(x, y);
+    bool in_step = false;
+    if (shown >= 0) {
+        uint8_t n[SEQ_POLY];
+        int count = seq_step_notes(&cur_pat()->steps[shown], SEQ_MODE_DOMINO, n);
+        for (int i = 0; i < count; i++) {
+            in_step |= n[i] == note;
+        }
+    }
+    *r = *g = *b = 0;
+    if (in_step || dom_key[y - (PADS_ROWS - 2)][x].on) {
+        *r = *g = *b = 60;
+    } else if (note <= 127) {
+        bool is_root = (base_deg + x + (y == PADS_ROWS - 2 ? scales[scale_i].count : 0)) % scales[scale_i].count == 0;
+        *r = is_root ? 20 : 5; *g = is_root ? 14 : 5; *b = is_root ? 0 : 7;
+    }
+}
+
+static void saga_leds(int x, int y, int *r, int *g, int *b)
+{
+    const seq_track_t *tr = &seq.track[cur];
+    const seq_pattern_t *p = cur_pat();
+    const uint8_t *col = track_color[cur];
+    *r = *g = *b = 0;
+    if (y >= PADS_ROWS - 2) {
+        key_leds(x, y, held.valid && held.y < 4 && seq_saga_on(&p->steps[held.x]) ? held.x : -1, r, g, b);
+        return;
+    }
+    if (y >= 4) {
+        return;
+    }
+    int stage = y * 16 + x;
+    const seq_step_t *st = &p->steps[stage];
+    if (!seq_saga_on(st)) {
+        *r = *g = *b = x % 4 == 0 ? 2 : 1;
+        return;
+    }
+    uint8_t n[SEQ_POLY];
+    int pct = seq_step_notes(st, SEQ_MODE_SAGA, n) ? 80 : 30;       /* a stage without notes is a dim rest */
+    if (seq_saga_muted(st)) {
+        *r = 40; *g = *b = 0;
+    } else {
+        pct = tr->muted ? pct / 4 : pct;
+        *r = col[0] * pct / 100; *g = col[1] * pct / 100; *b = col[2] * pct / 100;
+    }
+    if ((running && stage == tr->ppos) || (held.valid && held.y < 4 && held.x == stage)) {
+        *r = *g = *b = 76;
+    }
+}
+
+/* Drift pads: a row per lane. Tap it to switch the lane on or off; hold it to set its role, channel, octave and level. */
+static void drift_pad(const control_event_t *e)
+{
+    seq_pattern_t *p = cur_pat();
+    int lane = e->y;
+    if (e->pressed) {
+        pad_down[e->y][e->x] = true;
+        held.valid = true;
+        held.edited = false;
+        held.page = HELD_MAIN;
+        held.paged = held.changed = false;
+        held.x = lane;
+        held.y = e->y;
+        return;
+    }
+    if (!pad_down[e->y][e->x]) {
+        return;
+    }
+    pad_down[e->y][e->x] = false;
+    bool was_held = held.valid && held.x == lane && held.y == e->y;
+    bool used = was_held && held.changed;
+    if (was_held) {
+        held.valid = false;
+    }
+    if (!used) {
+        seq_dlane_t l;
+        snapshot();
+        seq_release_track(&seq, cur);
+        seq_drift_lane_get(p, lane, &l);
+        l.on = !l.on;
+        seq_drift_lane_set(p, lane, &l);
+    }
+}
+
+/* A lane's row: how it is set (dim, brighter when on) and, while it sounds, its pitch from low (left) to high. */
+static void drift_leds(int x, int y, int *r, int *g, int *b)
+{
+    static const uint8_t tint[SEQ_DRIFT_ROLES][3] = {{40, 0, 50}, {0, 30, 60}, {0, 55, 30}, {60, 45, 0}};
+    const seq_track_t *tr = &seq.track[cur];
+    const seq_voice_t *v = &tr->voice[y];
+    seq_dlane_t l;
+    seq_drift_lane_get(cur_pat(), y, &l);
+    int pct = l.on ? 10 : 0;
+    if (x == 0) {
+        pct = l.on ? 60 : 12;
+    }
+    *r = tint[l.role][0] * pct / 100; *g = tint[l.role][1] * pct / 100; *b = tint[l.role][2] * pct / 100;
+    if (running && v->remaining && x == clampi((v->note - 36) / 4, 0, 15)) {
+        *r = tint[l.role][0] + 16; *g = tint[l.role][1] + 16; *b = tint[l.role][2] + 16;
+    }
+    if (held.valid && held.y == y && x == 0) {
+        *r = *g = *b = 76;
+    }
+}
+
+static void drift_freeze(void)
+{
+    seq_drift_t g;
+    snapshot();
+    seq_drift_get(cur_pat(), &g);
+    g.frozen = !g.frozen;
+    g.frozen_bar = (uint16_t)((running ? now_ticks() / (16 * SEQ_STEP_TICKS) : 0) & 0x3FFF);
+    seq_drift_set(cur_pat(), &g);
+    set_status(g.frozen ? "FROZEN" : "DRIFTING");
+}
+
 static void dom_pad(const control_event_t *e)
 {
     seq_pattern_t *p = cur_pat();
-    if (e->y >= PADS_ROWS - 2) {                                /* the keyboard */
-        if (!e->pressed) {
-            return;                                             /* on_pad has ended the note */
-        }
-        int note = dom_key_note(e->x, e->y);
-        if (note > 127) {
-            return;
-        }
-        dom_last = (uint8_t)note;
-        if (held.valid && held.y < 2) {
-            snapshot();
-            held.edited = true;
-            if (seq_dom_toggle_note(p, held.x, (uint8_t)note) == 0) {
-                set_status("STEP IS FULL");
-            }
-        }
-        dom_key[e->y - (PADS_ROWS - 2)][e->x].on = true;
-        dom_key[e->y - (PADS_ROWS - 2)][e->x].note = (uint8_t)note;
-        dom_key[e->y - (PADS_ROWS - 2)][e->x].track = (uint8_t)cur;
-        out_note_on(NULL, cur, (uint8_t)note, p->def_vel);
+    if (e->y >= PADS_ROWS - 2) {
+        layer_key(e, held.valid && held.y < 2 ? held.x : -1);
         return;
     }
     bool notes = e->y < 2;
@@ -3690,21 +3887,8 @@ static void dom_leds(int x, int y, int *r, int *g, int *b)
     uint8_t n[SEQ_POLY];
     int pct = 0;
     *r = *g = *b = 0;
-    if (y >= PADS_ROWS - 2) {                                   /* keys: the held note step's notes white, roots marked */
-        int note = dom_key_note(x, y);
-        bool in_step = false;
-        if (held.valid && held.y < 2) {
-            int count = seq_step_notes(&p->steps[held.x], SEQ_MODE_DOMINO, n);
-            for (int i = 0; i < count; i++) {
-                in_step |= n[i] == note;
-            }
-        }
-        if (in_step || dom_key[y - (PADS_ROWS - 2)][x].on) {
-            *r = *g = *b = 60;
-        } else if (note <= 127) {
-            bool is_root = (base_deg + x + (y == PADS_ROWS - 2 ? scales[scale_i].count : 0)) % scales[scale_i].count == 0;
-            *r = is_root ? 20 : 5; *g = is_root ? 14 : 5; *b = is_root ? 0 : 7;
-        }
+    if (y >= PADS_ROWS - 2) {
+        key_leds(x, y, held.valid && held.y < 2 ? held.x : -1, r, g, b);
         return;
     }
     bool notes = y < 2;
@@ -3823,6 +4007,14 @@ static void on_pad(const control_event_t *e)
         dom_pad(e);
         return;
     }
+    if (saga_track()) {
+        saga_pad(e);
+        return;
+    }
+    if (drift_track()) {
+        drift_pad(e);
+        return;
+    }
     if (matrix_track()) {       /* the pads are the bars of the selected matrix: a column per cell */
         if (!e->pressed && mx_held == e->x) {
             mx_held = -1;
@@ -3929,6 +4121,30 @@ static void randomize_track(void)
         seq_mx_randomize(&seq, cur, mx_sel);
         return;
     }
+    if (drift_track()) {                            /* a new idea with the same settings */
+        seq_drift_t g;
+        seq_drift_get(cur_pat(), &g);
+        g.seed = (uint8_t)(seq_random(&seq) & 127);
+        g.frozen = 0;
+        seq_release_track(&seq, cur);
+        seq_drift_set(cur_pat(), &g);
+        return;
+    }
+    if (saga_track()) {                             /* a new set of 16 stages */
+        seq_pattern_t *p = cur_pat();
+        for (int i = 0; i < SEQ_MAX_STEPS; i++) {
+            seq_saga_delete(p, i);
+        }
+        for (int i = 0; i < 16; i++) {
+            int note = deg_note(base_deg + (int)(seq_random(&seq) % PADS_ROWS));
+            seq_saga_add(p, i);
+            seq_saga_set_dur(&p->steps[i], 1 + (int)(seq_random(&seq) % 4));
+            if (note <= 127) {
+                seq_dom_toggle_note(p, i, (uint8_t)note);
+            }
+        }
+        return;
+    }
     if (domino_track()) {                           /* new triggers and a new note sequence */
         seq_pattern_t *p = cur_pat();
         int density = rnd_set.density >= 0 ? rnd_set.density : 50;
@@ -3998,8 +4214,8 @@ static void duplicate_page(void)
 
 static void start_duplicate(void)
 {
-    if (domino_track()) {
-        set_status("NOT IN DOMINO");
+    if (layered_track()) {
+        set_status("NOT IN THIS MODE");
     } else if (page + 1 >= SEQ_PAGES) {
         set_status("NO NEXT PAGE");
     } else if (page + 1 < (cur_pat()->length + 15) / 16 && seq_page_has_notes(cur_pat(), page + 1)) {
@@ -4013,6 +4229,10 @@ static void start_duplicate(void)
 static void transpose(int semitones)
 {
     char msg[24];
+    if (drift_track()) {                        /* its note slots hold settings */
+        set_status("NOT IN THIS MODE");
+        return;
+    }
     if (multi_track() || matrix_track()) {
         set_status(multi_track() ? "NOT IN MULTI" : "NOT IN MATRIX");     /* no pitches in the steps */
         return;
@@ -4037,8 +4257,8 @@ static void transpose(int semitones)
 static void transpose_page(int semitones)
 {
     char msg[24];
-    if (multi_track() || matrix_track() || domino_track()) {
-        set_status(multi_track() ? "NOT IN MULTI" : matrix_track() ? "NOT IN MATRIX" : "NOT IN DOMINO");
+    if (multi_track() || matrix_track() || layered_track()) {
+        set_status(multi_track() ? "NOT IN MULTI" : matrix_track() ? "NOT IN MATRIX" : "NOT IN THIS MODE");
         return;
     }
     seq_pattern_t probe = *cur_pat();
@@ -4193,6 +4413,10 @@ static void on_button(button_t b)
         break;
     case BTN_ARP:
         if (shift) {                            /* Shift + Arp = Hold */
+            if (drift_track() && !kbd_view) {       /* Hold freezes what Drift is playing */
+                drift_freeze();
+                break;
+            }
             hold_on = !hold_on;
             if (!hold_on) {
                 kbd_release_latched();
@@ -4228,8 +4452,8 @@ static void on_button(button_t b)
             set_status("REC OFF");
         } else if (matrix_track()) {
             set_status("NO REC IN MATRIX");
-        } else if (domino_track()) {
-            set_status("NO REC IN DOMINO");
+        } else if (layered_track()) {
+            set_status("NO REC IN THIS MODE");
         } else {
             rec_armed = true;
             if (!kbd_view) {                    /* the pads are the keyboard you record with */
@@ -4290,11 +4514,28 @@ static void on_button(button_t b)
     }
     case BTN_LEFT: case BTN_UP: case BTN_DOWN: case BTN_RIGHT: {
         int i = b == BTN_LEFT ? 0 : b == BTN_UP ? 1 : b == BTN_DOWN ? 2 : 3;
+        if (b == BTN_LEFT && shift && held.valid && saga_track() && !kbd_view) {     /* delete the held stage */
+            if (seq_saga_on(&cur_pat()->steps[held.x])) {
+                char msg[24];
+                snapshot();
+                seq_release_track(&seq, cur);
+                seq_saga_delete(cur_pat(), held.x);
+                held.valid = false;
+                snprintf(msg, sizeof(msg), "STAGE %d DELETED", held.x + 1);
+                set_status(msg);
+            }
+            break;
+        }
         if (b == BTN_RIGHT && held.valid && !shift && !kbd_view && !euclid_mode && !button_pressed(BTN_MOD)
             && !button_pressed(BTN_END) && seq_rep_applies(seq.track[cur].mode) && !(domino_track() && held.y < 2)) {  /* the held step's next page */
             int s = held_step();
-            if (s < cur_pat()->length && !seq_step_empty(&cur_pat()->steps[s])) {
-                held.page = (uint8_t)((held.page + 1) % HELD_PAGES);
+            if (s < (saga_track() ? SEQ_MAX_STEPS : cur_pat()->length) && !seq_step_empty(&cur_pat()->steps[s])) {
+                if (saga_track()) {                     /* stage, stage 2, repeat, accumulator */
+                    held.page = (uint8_t)(held.page == HELD_MAIN ? HELD_STAGE : held.page == HELD_STAGE ? HELD_REPEAT
+                                          : held.page == HELD_REPEAT ? HELD_ACCUM : HELD_MAIN);
+                } else {
+                    held.page = (uint8_t)((held.page + 1) % HELD_PAGES);
+                }
                 held.paged = true;
                 break;
             }
@@ -4326,8 +4567,8 @@ static void on_button(button_t b)
         if (shift) {
             if (euclid_mode) {
                 euclid_mode = false;
-            } else if (matrix_track() || domino_track()) {
-                set_status(matrix_track() ? "NOT IN MATRIX" : "NOT IN DOMINO");    /* it would wipe the track */
+            } else if (matrix_track() || layered_track()) {
+                set_status(matrix_track() ? "NOT IN MATRIX" : "NOT IN THIS MODE");    /* it would wipe the track */
             } else {
                 euclid_enter();
             }
@@ -4342,8 +4583,8 @@ static void on_button(button_t b)
         if (held.valid && !shift) {             /* a held step: copy just that one */
             held.paged = true;                  /* letting go of it must not toggle the note */
             step_copy(held_step(), held.y);
-        } else if (shift && domino_track()) {
-            set_status("NOT IN DOMINO");
+        } else if (shift && layered_track()) {
+            set_status("NOT IN THIS MODE");
         } else if (shift) {
             char msg[24];
             seq_page_copy(cur_pat(), page, &page_clip);
@@ -4358,8 +4599,8 @@ static void on_button(button_t b)
         if (held.valid && !shift) {             /* a held step: paste the copied one over it */
             held.paged = true;
             step_paste(held_step(), held.y);
-        } else if (shift && domino_track()) {
-            set_status("NOT IN DOMINO");
+        } else if (shift && layered_track()) {
+            set_status("NOT IN THIS MODE");
         } else if (shift && !page_clip_valid) {
             set_status("NO PAGE COPIED");
         } else if (shift) {
@@ -4406,6 +4647,52 @@ static void poke(int enc)
 {
     popup_enc = enc;
     popup_until = system_millis() + 900;
+}
+
+/* Drift's encoders: the piece as a whole, or a held lane. */
+static void drift_encoders(void)
+{
+    seq_pattern_t *p = cur_pat();
+    for (int i = 0; i < ENC_COUNT; i++) {
+        int d = enc_read(i);
+        if (!d) {
+            continue;
+        }
+        poke(i);
+        if (held.valid) {
+            seq_dlane_t l;
+            seq_drift_lane_get(p, held.x, &l);
+            if (!held.changed) {
+                snapshot();
+                held.changed = true;
+            }
+            if (i == 0) {
+                l.role = (uint8_t)clampi(l.role + d, 0, SEQ_DRIFT_ROLES - 1);
+            } else if (i == 1) {
+                seq_release_track(&seq, cur);           /* its note ends on the channel it started on */
+                l.chan = (uint8_t)clampi(l.chan + d, 0, 15);
+            } else if (i == 2) {
+                l.octave = (uint8_t)clampi(l.octave + d, 0, 4);
+            } else {
+                l.level = (uint8_t)clampi(l.level + d * 5, 5, 125);
+            }
+            seq_drift_lane_set(p, held.x, &l);
+        } else {
+            seq_drift_t g;
+            seq_drift_get(p, &g);
+            snapshot_burst((uint8_t)(1 + i));
+            if (i == 0) {
+                g.density = (uint8_t)clampi(g.density + d * 5, 0, 100);
+            } else if (i == 1) {
+                g.length = (uint8_t)clampi(g.length + d * 5, 10, 100);
+            } else if (i == 2) {
+                g.change = (uint8_t)clampi(g.change + d * 5, 0, 100);
+            } else {
+                g.bright = (uint8_t)clampi(g.bright + d, 0, 4);
+            }
+            seq_drift_set(p, &g);
+        }
+    }
 }
 
 /* Letting go of Arp or LFO without having turned an encoder switches it on or off. */
@@ -4656,14 +4943,47 @@ static void on_encoders(void)
     }
     seq_pattern_t *p = cur_pat();
     int step = held_step();
-    bool edit_step = held.valid && step < held_limit(p) && !shift
+    if (drift_track() && !shift && !kbd_view) {
+        drift_encoders();
+    }
+    bool edit_step = held.valid && step < held_limit(p) && !shift && !drift_track()
                      && !seq_step_empty(&p->steps[step]);
     seq_step_t *st = edit_step ? &p->steps[step] : NULL;
     /* Shift while a step is held: Enc 1 is that step's lock (a control change value), empty steps included. */
-    seq_step_t *lk = (held.valid && step < held_limit(p) && shift && !euclid_mode && !held_note_step()) ? &p->steps[step] : NULL;
+    seq_step_t *lk = (held.valid && step < held_limit(p) && shift && !euclid_mode && !held_note_step() && !saga_track() && !drift_track())
+                     ? &p->steps[step] : NULL;
 
     int d;
-    if (st && held.page != HELD_MAIN) {         /* a held step's repeat or accumulator page */
+    if (st && saga_track() && (held.page == HELD_MAIN || held.page == HELD_STAGE)) {
+        for (int i = 0; i < ENC_COUNT; i++) {
+            if ((d = enc_read(i)) == 0) {
+                continue;
+            }
+            poke(i);
+            if (!held.changed) {
+                snapshot();             /* one undo level for the whole gesture */
+                held.changed = true;
+            }
+            if (held.page == HELD_MAIN) {               /* duration, velocity, gate, probability */
+                if (i == 0) {
+                    seq_saga_set_dur(st, seq_saga_dur(st) + d);
+                } else if (i == 1) {
+                    st->vel = (uint8_t)clampi(st->vel + d, 1, 127);
+                } else if (i == 2) {
+                    st->gate = (uint8_t)clampi(st->gate + d * 5, 5, 100);
+                } else {
+                    st->prob = seq_cond_value(clampi(seq_cond_index(st->prob) + d, 0, seq_cond_count() - 1));
+                }
+            } else if (i == 0) {                        /* timing, random range, ratchet */
+                seq_nudge_set(st, seq_nudge_step(seq_nudge_get(st), d));
+            } else if (i == 1) {
+                seq_saga_set_rand(st, seq_saga_rand(st) + d);
+            } else if (i == 2) {
+                st->rat = (uint8_t)((st->rat & 0xF0) | SEQ_RAT_MAKE(clampi(SEQ_RAT_HITS(st) + d, 1, 4), SEQ_RAT_RAMP(st)));
+            }
+        }
+    }
+    if (st && held.page != HELD_MAIN && held.page != HELD_STAGE) {         /* a held step's repeat or accumulator page */
         for (int i = 0; i < ENC_COUNT; i++) {
             if ((d = enc_read(i)) == 0 || (held.page == HELD_REPEAT ? i > 2 : i > 0)) {
                 continue;
@@ -4805,13 +5125,47 @@ static void fill_cells(ui_model_t *m, bool shift)
     static const char *const euclid_l[4] = {"HITS", "LEN", "ROT", "DIR"};
     static const char *const step_l[4] = {"VEL", "RATCH", "GATE", "PROB"};
     static const char *const note_l[4] = {"VEL", "LOW", "GATE", "DIR"};
-    const seq_pattern_t *p = domino_track() ? cur_pat() : view_pat(false);
+    const seq_pattern_t *p = layered_track() ? cur_pat() : view_pat(false);
     int step = held_step();
     const seq_step_t *st = (held.valid && step < held_limit(p) && !seq_step_empty(&p->steps[step]))
                            ? &p->steps[step] : NULL;
-    const seq_step_t *lk = (held.valid && step < held_limit(p) && shift && !euclid_mode && !held_note_step()) ? &p->steps[step] : NULL;
+    const seq_step_t *lk = (held.valid && step < held_limit(p) && shift && !euclid_mode && !held_note_step() && !saga_track() && !drift_track())
+                           ? &p->steps[step] : NULL;
 
-    if (lk) {                                   /* Shift + a held step: its lock, then the usual Shift cells */
+    if (drift_track() && !shift && !kbd_view && !clk_down && !div_down && !arp_down && held.valid) {
+        static const char *const lane_l[4] = {"ROLE", "CHAN", "OCT", "LEVEL"};
+        seq_dlane_t l;
+        seq_drift_lane_get(cur_pat(), held.x, &l);
+        memcpy(m->label, lane_l, sizeof(lane_l));
+        snprintf(m->value[0], 9, "%s", drift_roles[l.role]);
+        snprintf(m->value[1], 9, "%d", l.chan + 1);
+        snprintf(m->value[2], 9, "%+d", l.octave - 2);
+        snprintf(m->value[3], 9, "%d%%", l.level);
+    } else if (drift_track() && !shift && !kbd_view && !clk_down && !div_down && !arp_down) {
+        static const char *const drift_l[4] = {"DENS", "LEN", "EVOLV", "BRITE"};
+        seq_drift_t g;
+        seq_drift_get(cur_pat(), &g);
+        memcpy(m->label, drift_l, sizeof(drift_l));
+        snprintf(m->value[0], 9, "%d%%", g.density);
+        snprintf(m->value[1], 9, "%d%%", g.length);
+        snprintf(m->value[2], 9, "%d%%", g.change);
+        snprintf(m->value[3], 9, "%+d", g.bright - 2);
+    } else if (saga_track() && st && !shift && (held.page == HELD_MAIN || held.page == HELD_STAGE)) {
+        static const char *const stage_l[4] = {"DUR", "VEL", "GATE", "PROB"};
+        static const char *const stage2_l[4] = {"TIME", "RAND", "RATCH", NULL};
+        if (held.page == HELD_MAIN) {
+            memcpy(m->label, stage_l, sizeof(stage_l));
+            snprintf(m->value[0], 9, "%d", seq_saga_dur(st));
+            snprintf(m->value[1], 9, "%d", st->vel);
+            snprintf(m->value[2], 9, "%d%%", st->gate);
+            seq_cond_name(st->prob, m->value[3]);
+        } else {
+            memcpy(m->label, stage2_l, sizeof(stage2_l));
+            seq_nudge_name(seq_nudge_get(st), m->value[0]);
+            snprintf(m->value[1], 9, "%d", seq_saga_rand(st));
+            seq_ratchet_name(st, m->value[2]);
+        }
+    } else if (lk) {                                   /* Shift + a held step: its lock, then the usual Shift cells */
         static const char *const lock_l[4] = {"LOCK", "TIME", "SCALE", "ROOT"};
         memcpy(m->label, lock_l, sizeof(lock_l));
         if (lk->lock > 127) {
@@ -4905,6 +5259,9 @@ static void fill_cells(ui_model_t *m, bool shift)
         memcpy(m->label, rep_l, sizeof(rep_l));
         snprintf(m->value[0], 9, "%d", SEQ_REP_HITS(st));
         snprintf(m->value[1], 9, "%d ST", SEQ_REP_LEN(st));
+        if (saga_track()) {                     /* a stage's duration is its length */
+            m->label[1] = NULL;
+        }
         snprintf(m->value[2], 9, "%s", ramp_n[SEQ_REP_RAMP(st) % 3]);
     } else if (st && held.page == HELD_ACCUM) {
         static const char *const acc_l[4] = {"ACCUM", NULL, NULL, NULL};
@@ -5033,6 +5390,18 @@ static void build_model(ui_model_t *m, uint32_t now)
     } else if (kbd_view) {
         snprintf(m->info, sizeof(m->info), "%s %s %s%s", rec_armed ? "REC" : "KEYS", note_names[root],
                  multi_track() ? scales[scale_i].abbr : kbd_layout_names[kbd_layout], hold_on ? " HOLD" : "");
+    } else if (drift_track()) {
+        seq_drift_t g;
+        seq_drift_get(cur_pat(), &g);
+        if (held.valid) {
+            seq_dlane_t l;
+            seq_drift_lane_get(cur_pat(), held.x, &l);
+            snprintf(m->info, sizeof(m->info), "LANE %d %s CH%d", held.x + 1, l.on ? "ON" : "OFF", l.chan + 1);
+        } else {
+            snprintf(m->info, sizeof(m->info), "CHORD %s%s", note_names[seq_drift_root(&seq, cur_pat())], g.frozen ? "  FROZEN" : "");
+        }
+    } else if (saga_track() && !step_held) {
+        snprintf(m->info, sizeof(m->info), "TOTAL %d STEPS", seq_saga_total(cur_pat()));
     } else if (domino_track() && !step_held) {
         snprintf(m->info, sizeof(m->info), "TRIG %d  NOTE %d", p->length, seq_dom_len(&seq.track[cur]));
     } else if (matrix_track()) {
@@ -5063,7 +5432,19 @@ static void build_model(ui_model_t *m, uint32_t now)
         if (seq.track[cur].mode == SEQ_MODE_CHORD && !seq_step_empty(&p->steps[step])) {
             n += snprintf(notes + n, sizeof(notes) - (size_t)n, "%s", seq_chord_name(seq.track[cur].chord.type));
         }
-        if (domino_track() && !held_note_step()) {
+        if (saga_track()) {
+            const seq_step_t *ss = &cur_pat()->steps[step];
+            int k = 0;
+            notes[0] = 0;
+            for (int i = 0; i < SEQ_DOM_NOTES && k < 12; i++) {
+                if (ss->note[i] <= 127) {
+                    k += note_str(notes + k, ss->note[i]);
+                    notes[k++] = ' ';
+                    notes[k] = 0;
+                }
+            }
+            snprintf(m->info, sizeof(m->info), "STAGE %d: %s", step + 1, k ? notes : "REST");
+        } else if (domino_track() && !held_note_step()) {
             snprintf(m->info, sizeof(m->info), "TRIG %d %s", step + 1, seq_dom_trig(&cur_pat()->steps[step]) ? "ON" : "OFF");
         } else if (domino_track()) {
             const seq_step_t *ns = &cur_pat()->steps[step];
@@ -5416,6 +5797,16 @@ static void draw_leds(void)
                 r = track_color[cur][0] / div;
                 g = track_color[cur][1] / div;
                 b = track_color[cur][2] / div;
+                pad_out(x, y, r, g, b);
+                continue;
+            }
+            if (saga_track()) {
+                saga_leds(x, y, &r, &g, &b);
+                pad_out(x, y, r, g, b);
+                continue;
+            }
+            if (drift_track()) {
+                drift_leds(x, y, &r, &g, &b);
                 pad_out(x, y, r, g, b);
                 continue;
             }
