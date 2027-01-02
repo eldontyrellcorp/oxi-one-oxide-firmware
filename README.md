@@ -314,6 +314,7 @@ selected: select the track first, then open the menu. The header shows the mode.
 | **MULTI** | A drum machine: each pad row is a lane with its own note |
 | **STOCH** | One note per step like Mono, but the pattern evolves while it plays |
 | **MATRIX** | Polyrhythmic and generative: five 4x4 matrices with their own lengths and speeds |
+| **DOMINO** | Two layers: triggers, and a note sequence they step through (see [Domino](#domino)) |
 
 Switching mode never rewrites your notes. A Poly step with several notes keeps them when the track is Mono or Chord;
 only the first plays and shows, and switching back to Poly brings the rest back. (They are not kept when you save, see
