@@ -2070,6 +2070,13 @@ static void play_notes(seq_t *s, int t, const uint8_t *notes, int count, int vel
         seq_voice_t *v = &tr->voice[i];
         v->note = notes[i];
         v->vel = (uint8_t)vel;
+        for (int l = 0; tr->mode == SEQ_MODE_MULTI && l < SEQ_LANES; l++) {
+            if (tr->lane_note[l] == notes[i]) {             /* lanes sharing a note share the first one's level */
+                int x = vel * (100 + tr->lane_trim[l]) / 100;
+                v->vel = (uint8_t)(x < 1 ? 1 : x > 127 ? 127 : x);
+                break;
+            }
+        }
         v->gate = (uint16_t)gate;
         int d = i * strum + delay;
         if (d > 0) {                            /* a strummed or humanized note starts later */
@@ -2262,6 +2269,52 @@ void seq_mx_prob_name(uint8_t cell, char out[9])
     }
 }
 
+bool seq_lane_audible(const seq_track_t *tr, int lane)
+{
+    return ((tr->lane_solo ? tr->lane_solo : (uint8_t)~tr->lane_mute) >> lane) & 1;
+}
+
+/* Where a lane of its own length is after `clock` steps: forwards, or backwards on a reversed track. -1 = with the track. */
+static int lane_step(const seq_track_t *tr, int lane, uint32_t clock)
+{
+    int len = tr->lane_len[lane];
+    if (!len) {
+        return -1;
+    }
+    len = len > tr->pat.length ? tr->pat.length : len;
+    int k = (int)(clock % (uint32_t)len);
+    return tr->pat.dir == SEQ_REV ? len - 1 - k : k;
+}
+
+int seq_lane_pos(const seq_track_t *tr, int lane)
+{
+    return tr->ppos < 0 ? -1 : lane_step(tr, lane, tr->lane_shown);
+}
+
+/*
+ * MULTI with lanes of their own length: the lanes that hit now, each from its own step. *par is the step that gives velocity,
+ * probability and ratchet: the track's current one if it holds anything, else the first lane's.
+ */
+static int lane_hits(const seq_track_t *tr, uint8_t notes[SEQ_POLY], const seq_step_t **par)
+{
+    const seq_step_t *now = &tr->pat.steps[tr->pos];
+    const seq_step_t *first = NULL;
+    int count = 0;
+    for (int l = 0; l < SEQ_LANES && count < SEQ_POLY; l++) {
+        int own = lane_step(tr, l, tr->lane_clock);
+        const seq_step_t *st = own < 0 ? now : &tr->pat.steps[own];
+        for (int i = 0; i < SEQ_POLY; i++) {
+            if (st->note[i] == l) {
+                notes[count++] = (uint8_t)l;
+                first = first ? first : st;
+                break;
+            }
+        }
+    }
+    *par = seq_step_empty(now) && first ? first : now;
+    return count;
+}
+
 /* `note` moved `d` steps along the scale (chromatically if the scale is empty); stops at the ends of the MIDI range. */
 static int scale_move(const seq_t *s, int note, int d)
 {
@@ -2395,7 +2448,7 @@ static void emit(seq_t *s, int t, const seq_step_t *st, int k)
     } else if (tr->mode == SEQ_MODE_MULTI) {
         int n = 0;
         for (int i = 0; i < count; i++) {
-            if (notes[i] < SEQ_LANES) {         /* a lane number becomes that lane's note */
+            if (notes[i] < SEQ_LANES && seq_lane_audible(tr, notes[i])) {   /* a lane number becomes that lane's note */
                 notes[n++] = tr->lane_note[notes[i]];
             }
         }
@@ -2538,7 +2591,16 @@ static void trigger(seq_t *s, int t)
         }
     }
     uint8_t notes[SEQ_POLY];
-    int count = seq_step_notes(st, tr->mode, notes);
+    int count;
+    bool own_len = false;
+    for (int l = 0; tr->mode == SEQ_MODE_MULTI && l < SEQ_LANES; l++) {
+        own_len |= tr->lane_len[l] != 0;
+    }
+    if (own_len) {
+        count = lane_hits(tr, notes, &st);
+    } else {
+        count = seq_step_notes(st, tr->mode, notes);
+    }
     if (count == 0) {
         return;
     }
@@ -2876,6 +2938,7 @@ void seq_tick(seq_t *s)
         } else if (ph == 0 && tr->pending) {
             tr->pending = false;                        /* a step nudged late is started before the next is decided */
             tr->ppos = tr->pos;
+            tr->lane_shown = tr->lane_clock;
             trigger(s, t);
         }
         int sw = tr->swing >= 50 && tr->swing <= 75 ? tr->swing : s->swing;     /* the track's own swing, or the global one */
@@ -2888,6 +2951,7 @@ void seq_tick(seq_t *s)
         } else if (decide) {
             if (tr->restart || tr->pos < 0) {           /* a pass starts over with the transport and with a new pattern */
                 tr->cycle = 0;
+                tr->lane_clock = 0;
                 tr->cstep = 0;
                 tr->looped = false;
             } else {
@@ -2895,6 +2959,7 @@ void seq_tick(seq_t *s)
                 play_window(s, tr, &lo, &hi);
                 int n = hi - lo + 1;
                 int steps = tr->pat.dir == SEQ_PINGPONG && n > 1 ? 2 * n - 2 : n;
+                tr->lane_clock++;
                 if (++tr->cstep >= steps) {
                     tr->cstep = 0;
                     tr->cycle = (uint16_t)((tr->cycle + 1) % 840);
@@ -2914,6 +2979,7 @@ void seq_tick(seq_t *s)
         if (tr->pending && (int32_t)(e - tr->trig_e) >= 0) {
             tr->pending = false;
             tr->ppos = tr->pos;
+            tr->lane_shown = tr->lane_clock;
             trigger(s, t);
         }
         perf_repeat(s, t, e);

@@ -597,6 +597,50 @@ int main(void)
         }
     }
 
+    /* A muted Multi lane is silent; the others play */
+    {
+        static seq_t a;
+        fresh(&a);
+        a.track[0].mode = SEQ_MODE_MULTI;
+        seq_step_toggle(&a.track[0].pat, 0, 0);
+        seq_step_toggle(&a.track[0].pat, 0, 2);
+        a.track[0].lane_mute = 1;
+        run(&a, 1);
+        assert(nev == 1 && ev[0].note == a.track[0].lane_note[2]);
+    }
+
+    /* Lanes of their own length, solo, and level */
+    {
+        static seq_t a;
+        fresh(&a);
+        a.track[0].mode = SEQ_MODE_MULTI;
+        a.track[0].pat.length = 4;
+        seq_step_toggle(&a.track[0].pat, 0, 0);     /* lane 0 on step 0, loops every 4 */
+        seq_step_toggle(&a.track[0].pat, 0, 1);     /* lane 1 on step 0, loops every 3 */
+        a.track[0].lane_len[1] = 3;
+        a.track[0].lane_trim[1] = -50;
+        run(&a, 12 * SEQ_STEP_TICKS);
+        int n0 = a.track[0].lane_note[0], n1 = a.track[0].lane_note[1], c0 = 0, c1 = 0;
+        for (int i = 0; i < nev; i++) {
+            if (!ev[i].on) {
+                continue;
+            }
+            int step = ev[i].tick / SEQ_STEP_TICKS;
+            if (ev[i].note == n0) { assert(step % 4 == 0); c0++; }
+            if (ev[i].note == n1) { assert(step % 3 == 0); c1++; }
+        }
+        assert(c0 == 3 && c1 == 4);
+        a.track[0].lane_solo = 2;
+        seq_reset(&a);
+        nev = now = 0;
+        run(&a, 1);
+        assert(nev >= 1);
+        for (int i = 0; i < nev; i++) {
+            assert(!ev[i].on || ev[i].note == n1);
+        }
+        assert(a.track[0].voice[0].vel == 50);
+    }
+
     /* randomize stays inside the levels */
     seq_mx_randomize(&s, 0, MX_NOTE);
     for (int i = 0; i < 16; i++) assert(seq_mx_clean(MX_NOTE, xt->mx.cell[MX_NOTE][i]) == xt->mx.cell[MX_NOTE][i]);

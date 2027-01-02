@@ -1222,7 +1222,8 @@ enum { MENU_CHAN0 = 0, MENU_GATEV = SEQ_TRACKS, MENU_CLOCK, MENU_CLKOUT, MENU_MC
        MENU_ACCHI, MENU_ACCLO, MENU_ACCMODE, MENU_ACCTRIG,
        MENU_LANE0,                                      /* ...a note per lane */
        MENU_LCHAN0 = MENU_LANE0 + SEQ_LANES,            /* ...and a MIDI channel per lane */
-       MENU_STOCH0 = MENU_LCHAN0 + SEQ_LANES };         /* ...and the stochastic ones */
+       MENU_LLVL0 = MENU_LCHAN0 + SEQ_LANES,            /* ...and a level per lane */
+       MENU_STOCH0 = MENU_LLVL0 + SEQ_LANES };          /* ...and the stochastic ones */
 #define MENU_MAXROWS (MENU_STOCH0 + 9 + MENU_COUNT)
 #define STOCH_ROWS 9
 
@@ -1256,6 +1257,7 @@ static int menu_ids(int ids[MENU_MAXROWS])
         for (int l = 0; l < SEQ_LANES; l++) {
             ids[n++] = MENU_LANE0 + l;
             ids[n++] = MENU_LCHAN0 + l;
+            ids[n++] = MENU_LLVL0 + l;
         }
     }
     if (seq.track[cur].mode == SEQ_MODE_STOCH) {
@@ -1363,6 +1365,11 @@ static void menu_text(int i, char *name, char *value, char *section)
                 }
                 break;
             }
+            return;
+        }
+        if (i >= MENU_LLVL0) {
+            snprintf(name, 12, "LANE %d LVL", i - MENU_LLVL0 + 1);
+            snprintf(value, 9, "%d%%", 100 + tk->lane_trim[i - MENU_LLVL0]);
             return;
         }
         if (i >= MENU_LCHAN0) {
@@ -1567,7 +1574,7 @@ static void menu_text(int i, char *name, char *value, char *section)
         break;
     default:
         snprintf(name, 12, "FIRMWARE");
-        snprintf(value, 9, "OXIDE2.4");
+        snprintf(value, 9, "OXIDE2.5");
         break;
     }
     snprintf(section, 12, "%s", sec);
@@ -1604,6 +1611,11 @@ static void menu_change(int i, int d)
         case 7: tk->sgate_lo = (uint8_t)clampi(tk->sgate_lo + d, 0, SEQ_GATE_TICKS_MAX); break;
         default: tk->sgate_hi = (uint8_t)clampi(tk->sgate_hi + d, 0, SEQ_GATE_TICKS_MAX); break;
         }
+        return;
+    }
+    if (i >= MENU_LLVL0) {
+        int8_t *tm = &tk->lane_trim[i - MENU_LLVL0];
+        *tm = (int8_t)clampi(*tm + d * 5, SEQ_TRIM_MIN, SEQ_TRIM_MAX);
         return;
     }
     if (i >= MENU_LCHAN0) {
@@ -1750,7 +1762,7 @@ static void menu_change(int i, int d)
         grid_open = true;
         grid_serial = true;
         grid_rx = grid_tx = 0;
-        mext_init(&grid_mext, "OXIDE2.4");
+        mext_init(&grid_mext, "OXIDE2.5");
         kbd_release_all();
         held.valid = false;
         monome_usb_enable(true);
@@ -3527,6 +3539,39 @@ static void on_pad(const control_event_t *e)
         }
         return;
     }
+    /* Multi: Mute + tap a pad mutes that row's lane (Shift too: solos it); End + tap makes that step the lane's last. */
+    static uint16_t lane_tap[PADS_ROWS];        /* pads used for that: their release does nothing */
+    if (!e->pressed && (lane_tap[e->y] >> e->x & 1)) {
+        lane_tap[e->y] &= (uint16_t)~(1u << e->x);
+        return;
+    }
+    if (e->pressed && multi_track() && (button_pressed(BTN_MUTE) || button_pressed(BTN_END))) {
+        seq_track_t *tk = &seq.track[cur];
+        int lane = PADS_ROWS - 1 - e->y;
+        uint8_t bit = (uint8_t)(1u << lane);
+        char msg[24];
+        lane_tap[e->y] |= (uint16_t)(1u << e->x);
+        if (button_pressed(BTN_MUTE) && button_pressed(BTN_SHIFT)) {
+            tk->lane_solo ^= bit;
+            snprintf(msg, sizeof(msg), "LANE %d SOLO %s", lane + 1, (tk->lane_solo & bit) ? "ON" : "OFF");
+        } else if (button_pressed(BTN_MUTE)) {
+            tk->lane_mute ^= bit;
+            snprintf(msg, sizeof(msg), "LANE %d %s", lane + 1, (tk->lane_mute & bit) ? "MUTED" : "ON");
+        } else {
+            int len = page * 16 + e->x + 1;
+            if (len > cur_pat()->length) {
+                return;
+            }
+            tk->lane_len[lane] = (uint8_t)(len == cur_pat()->length ? 0 : len);     /* the last step: back with the track */
+            if (tk->lane_len[lane]) {
+                snprintf(msg, sizeof(msg), "LANE %d LENGTH %d", lane + 1, len);
+            } else {
+                snprintf(msg, sizeof(msg), "LANE %d FULL LENGTH", lane + 1);
+            }
+        }
+        set_status(msg);
+        return;
+    }
     if (kbd_view) {
         kbd_pad(e);
         return;
@@ -5129,13 +5174,23 @@ static void draw_leds(void)
                     r = g = b = 2;                  /* the root of the scale */
                 }
                 int slot = note >= 0 ? seq_step_find(&p->steps[step], (uint8_t)note) : -1;
+                bool lane_off = false, beyond = false;
+                if (multi_track() && note >= 0) {
+                    lane_off = !seq_lane_audible(tr, note);
+                    if (tr->lane_len[note]) {
+                        beyond = step >= tr->lane_len[note];
+                        is_play = running && step == seq_lane_pos(tr, note);
+                    } else {
+                        is_play = running && step == playpos;
+                    }
+                }
                 if (slot >= 0) {
                     int lvl = 40 + p->steps[step].vel * 60 / 127;     /* 40-100 % */
                     r = track_color[cur][0] * lvl / 100;
                     g = track_color[cur][1] * lvl / 100;
                     b = track_color[cur][2] * lvl / 100;
-                    if (tr->muted) {
-                        r /= 4; g /= 4; b /= 4;
+                    if (tr->muted || lane_off || beyond) {
+                        r /= beyond ? 10 : 4; g /= beyond ? 10 : 4; b /= beyond ? 10 : 4;
                     }
                     if (is_play) {
                         r = g = b = 76;
@@ -5151,7 +5206,9 @@ static void draw_leds(void)
                     }
                 } else if (is_play) {
                     r = g = b = 6;
-                } else if (x % 4 == 0 && r == 0) {
+                } else if (lane_off) {
+                    r = 4; g = b = 0;               /* a muted lane: a faint red row */
+                } else if (x % 4 == 0 && r == 0 && !beyond) {
                     r = g = b = 1;                  /* beat marker */
                 }
             }
@@ -5169,6 +5226,7 @@ static void draw_leds(void)
     for (int t = 0; t < SEQ_TRACKS; t++) {
         any_muted |= seq.track[t].muted;
     }
+    any_muted |= multi_track() && (seq.track[cur].lane_mute || seq.track[cur].lane_solo);
     bool shift_bank = button_pressed(BTN_SHIFT);
     for (int i = 0; i < 4; i++) {
         leds_button(sel[i], i == cur % 4 && (cur < 4 || blink_on));

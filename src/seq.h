@@ -313,6 +313,11 @@ typedef struct {
 typedef struct {
     seq_pattern_t pat;
     bool muted;
+    uint8_t lane_mute;          /* MULTI: bit n = lane n is silenced (not saved) */
+    uint8_t lane_solo;          /* MULTI: any bit set = only those lanes sound (not saved) */
+    uint8_t lane_len[SEQ_LANES];    /* MULTI: the lane loops over its own first n steps, 0 = with the track */
+    int8_t lane_trim[SEQ_LANES];    /* MULTI: the lane's level, percent from 100 (SEQ_TRIM_MIN..SEQ_TRIM_MAX) */
+    uint32_t lane_clock, lane_shown;    /* steps decided / sounded since the pass started: where the lanes are */
     uint8_t mode;               /* seq_mode_t */
     seq_chord_t chord;
     uint8_t lane_note[SEQ_LANES];   /* MULTI: the MIDI note of each lane */
@@ -377,6 +382,12 @@ typedef struct {
     bool cond_ok;                   /* the last evaluated condition passed (PRE, NEI) */
     seq_voice_t voice[SEQ_POLY];
 } seq_track_t;
+
+#define SEQ_TRIM_MIN        (-90)
+#define SEQ_TRIM_MAX        50
+bool seq_lane_audible(const seq_track_t *tr, int lane);
+/* The step a lane with its own length is on, or -1 if it goes with the track (or nothing has played yet). */
+int seq_lane_pos(const seq_track_t *tr, int lane);
 
 typedef struct {
     void (*note_on)(void *ctx, int track, uint8_t note, uint8_t vel);

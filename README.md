@@ -14,8 +14,8 @@ an LFO, live recording, per-track clock division, a song arranger, 20 named proj
 | | |
 |---|---|
 | Hardware | OXI ONE **MK1** only (the MKII has different hardware) |
-| Version | OXIDE 2.4 (shown in the Config menu as `OXIDE2.4`) |
-| Size | about 115 KB of the unit's flash |
+| Version | OXIDE 2.5 (shown in the Config menu as `OXIDE2.5`) |
+| Size | about 118 KB of the unit's flash |
 | Language | C (GNU C11), no RTOS, no dynamic memory |
 | Tests | host-side unit tests for the engine, the saved-project format, undo and Euclid (see [Development](#development)) |
 
@@ -80,6 +80,7 @@ are not photos of the unit.)*
 - **Harmonizer:** a track's notes snap to the chord another track played last (set per track in the Config menu).
 - **20 named projects** with an on-screen pad keyboard for naming, and **delete** (a project may use two flash sectors).
 - **Repeat and accumulator** per step (Mono, Chord, Poly): a step can fire up to 8 times over up to 8 steps, and can climb or fall along the scale each time it plays.
+- **Multi lanes:** mute, solo, own length (polyrhythms) and level per lane.
 - **10 levels of undo and redo.**
 - Euclidean pattern generator (one rhythm per lane in Multi), range fill, single-step and page copy/paste, page duplicate, transpose (track or page).
 - **Random fill** with adjustable density, lanes per step (Multi) and velocity range (hold Random + encoders).
@@ -352,6 +353,17 @@ closed hat 42, open hat 46, clap 39, low tom 41, mid tom 45, crash 49. Change th
 can have its **own MIDI channel** (**LANE n CHAN**, 1-16, or TRACK to use the track's channel; lanes that share a note number share
 the first of their channels). The track keeps one gate/CV output (CV follows the lowest note hit). Pad presses audition the
 lane's note.
+
+- **Mute a lane:** hold **Mute** and tap any pad on its row; tap again the same way to bring it back. A muted row shows faint
+  red and its hits dim. Lane mutes are not saved: they clear when a project is loaded.
+- **Solo a lane:** **Shift + Mute** + tap its row. Several lanes can be soloed; tap again to release one. Not saved either.
+- **Lane length:** hold **End** and tap the step that should be the lane's last: the lane then loops on its own, against the
+  others (kick on 16, hat on 12, percussion on 7). The steps beyond it go dark and the row shows its own playhead. Tap the
+  track's last step to put the lane back with the track. A lane cannot be longer than the track. When lanes differ, velocity,
+  probability and ratchet come from the track's current step, or from the lane's own step if the current one is empty.
+- **Lane level:** Config > **LANE n LVL**, 10-150 % of the step's velocity.
+
+Lane lengths and levels are saved with the project (older OXIDE versions cannot read a project that uses them).
 
 - **All 8 lanes can hit on the same step** (a step stores 8 slots; Poly steps hold 8 notes too). A project that uses more than 4 on a step is saved in file version 20, which an older OXIDE cannot read; other projects keep their older format.
 - Steps store lane numbers, so changing a lane's note re-pitches everything on it, and **Transpose is refused**
@@ -791,7 +803,7 @@ track** come first, then the global rows.
 | | BT IN/OUT | Bytes received from and sent to the Bluetooth chip (last three digits), to check the link |
 | | REC COUNT, COUNT CLICK, CLICK NOTE | Count-in before recording: OFF, 1, 2 or 4 bars; a MIDI metronome on channel 10 (OFF / MIDI 10); and its note (0-127, default 37, sounds when you change it). Saved with the project |
 | | PAD LEDS, BUTTON LED, SCREEN | Brightness (pads 10-100 %, buttons 0-7, screen 1-16), saved with the project |
-| | FIRMWARE | `OXIDE2.4` |
+| | FIRMWARE | `OXIDE2.5` |
 
 ---
 
@@ -809,7 +821,7 @@ track** come first, then the global rows.
 
 The OXI ONE MK1 has a separate Bluetooth chip (a Nordic nRF52832). The firmware it ships with does not talk to OXIDE, so OXIDE works with the open Bluetooth MIDI firmware of the OXI ONE SDK (`examples/ble_midi`, which makes the unit a standard **BLE-MIDI** device called **OXI ONE Custom** that macOS, iOS, Android and Windows apps can use). Installing it replaces the chip's own firmware: go back by installing OXI's official firmware again.
 
-1. Put the unit in bootloader mode and, in the OXIDE Installer (1.1 or newer), press **Bluetooth chip...** and confirm: it downloads `OXIDE-BT-chip-2.4.zip` from the release and installs the updater inside (by hand: unzip it and use **Use a file...** on the `.syx`, or the `.bin` with `oxi_flash_raw.py`). It writes the Bluetooth chip and shows DONE; press **Shift** on the unit to return to bootloader mode.
+1. Put the unit in bootloader mode and, in the OXIDE Installer (1.1 or newer), press **Bluetooth chip...** and confirm: it downloads `OXIDE-BT-chip-2.5.zip` from the release and installs the updater inside (by hand: unzip it and use **Use a file...** on the `.syx`, or the `.bin` with `oxi_flash_raw.py`). It writes the Bluetooth chip and shows DONE; press **Shift** on the unit to return to bootloader mode.
 2. Install OXIDE as usual.
 3. In **Config**, turn **BLUETOOTH** to ON, and connect from your computer or phone (macOS: Audio MIDI Setup > Bluetooth Configuration; iOS and Android: a BLE-MIDI app).
 
@@ -919,6 +931,7 @@ The image is variable length so that a full 8-track project fits:
 | 19 | the PROB cells of Matrix tracks with their trig conditions (a byte a cell; written only when a cell holds a condition) |
 | 20 | notes 5-8 of every step of Poly and Multi tracks (written only when a step holds more than 4 notes; an older OXIDE cannot read such a project) |
 | 21 | repeat and accumulator: each track's limits, mode and trigger, then two bytes for each step that uses either (written only when something does; an older OXIDE cannot read such a project) |
+| 22 | Multi tracks: each lane's own length and level (written only when one is set; an older OXIDE cannot read such a project) |
 
 **All older versions still load** (missing settings take their defaults). Lane notes and matrices are only kept for tracks that are in
 that mode when you save; the extra notes of a non-Poly track are not kept. The format code is `src/persist.c`.

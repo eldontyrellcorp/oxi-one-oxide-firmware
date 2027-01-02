@@ -931,6 +931,24 @@ int main(void)
         assert(persist_delete(15) == PERSIST_OK);
     }
 
+    /* Lane lengths and levels of Multi tracks */
+    {
+        static seq_t ha, hb;
+        seq_io_t io = {0};
+        seq_init(&ha, io);
+        seq_init(&hb, io);
+        ha.track[6].mode = SEQ_MODE_MULTI;
+        ha.track[6].lane_len[2] = 7;
+        ha.track[6].lane_trim[7] = -35;
+        hb.track[1].lane_len[0] = 5;                /* must not survive a load */
+        persist_settings_t set = {0}, got;
+        char name[PROJECT_NAME_LEN + 1];
+        assert(persist_save(15, "LANES", &ha, &set) == PERSIST_OK);
+        assert(persist_load(15, &hb, &got, name) == PERSIST_OK);
+        assert(hb.track[6].lane_len[2] == 7 && hb.track[6].lane_trim[7] == -35 && hb.track[1].lane_len[0] == 0);
+        assert(persist_delete(15) == PERSIST_OK);
+    }
+
     /* Everything stayed inside the project area: 160 KB at 0x4C0000 and the same again for spill sectors, nowhere else
      * (the official firmware's data is below 0x240000 and in a few sectors near the end of the 8 MB). */
     assert(stub_lowest_touched >= 0x4C0000u && stub_highest_touched <= 0x4C0000u + 80 * 4096 + PROJECT_EXT_SIZE);

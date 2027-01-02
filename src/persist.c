@@ -26,7 +26,8 @@
 #define VERSION_R       18u             /* + the CV and gate assignment: source track, mode and parameters of the 8 + 8 outputs */
 #define VERSION_Q       19u             /* + a trig condition in the PROB cells of Matrix tracks */
 #define VERSION_N       20u             /* + notes 5-8 of the steps of Poly and Multi tracks */
-#define VERSION         21u             /* + repeat and accumulator: per track limits, then two bytes a step */
+#define VERSION_A       21u             /* + repeat and accumulator: per track limits, then two bytes a step */
+#define VERSION         22u             /* + Multi tracks: each lane's own length and level, at the very end */
 #define SECTOR          4096u
 #define SPILL_MAGIC     0x5053584Fu     /* "OXSP": the second sector of a version-12 project that outgrew the first */
 #define EXT_MAGIC       0x5050584Fu     /* "OXPP": a sector of a version-15 project's pattern pool */
@@ -80,6 +81,7 @@ typedef struct __attribute__((packed)) {
     uint16_t mtail_len;                             /*   and how many bytes of the live pattern's lanes end the pool stream */
     uint8_t song_pat[SEQ_SONG_MAX];                 /*   and each song section's pattern (0 = leave as is) */
     seq_accum_t accum[SEQ_TRACKS];                  /* version 21 on: each track's accumulator limits, mode and trigger */
+    uint8_t lanes[SEQ_TRACKS][2 * SEQ_LANES];       /* version 22 on: 8 lane lengths, then 8 lane levels */
 } modes_t;
 
 static void default_fx(modes_t *m)
@@ -193,9 +195,10 @@ typedef struct __attribute__((packed)) {
 #define A_MAPS        (SEQ_TRACKS * SEQ_MAX_STEPS / 8u)          /* which steps carry a repeat or an accumulator */
 #define A_PAIRS       (SEQ_TRACKS * SEQ_MAX_STEPS * 2u)          /* two bytes for each of those, at the very end */
 #define A_SIZE        (A_ACCUM + A_MAPS + A_PAIRS)
+#define L_SIZE        (1u + SEQ_TRACKS * 2u * SEQ_LANES)            /* a track map, then 16 bytes for each track in it */
 #define IMAGE_CAP     (PRIM_CAP + SECTOR - (unsigned)sizeof(spill_header_t))  /* what two sectors hold */
 static const seq_t *pack_src;           /* the sequencer being saved: notes 5-8 go from it into the image, not through the blob (RAM) */
-#define MAX_IMAGE12   (MAX_IMAGE11 + X_SIZE + Y_SIZE + Z_SIZE + W_SIZE + V_SIZE + H_SIZE + R_SIZE + Q_SIZE + N_SIZE + A_SIZE)
+#define MAX_IMAGE12   (MAX_IMAGE11 + X_SIZE + Y_SIZE + Z_SIZE + W_SIZE + V_SIZE + H_SIZE + R_SIZE + Q_SIZE + N_SIZE + A_SIZE + L_SIZE)
 #define MAX_IMAGE     (MAX_IMAGE12 > MAX_IMAGE9 ? MAX_IMAGE12 : MAX_IMAGE9)
 #define PRIM_CAP      (SECTOR - (unsigned)sizeof(header_t))       /* image bytes that fit after the header */
 
@@ -206,7 +209,7 @@ _Static_assert(sizeof(header_t) + MAX_IMAGE11 <= SECTOR, "a version 11 project m
 _Static_assert(sizeof(header_t) + MAX_IMAGE9 <= SECTOR, "a version 9 project must fit one sector");
 /* Only steps that repeat or accumulate take room: a project that uses them on very many steps as well as everything else is
  * refused at save time (PERSIST_TOO_BIG). */
-_Static_assert(MAX_IMAGE12 - A_PAIRS <= PRIM_CAP + SECTOR - sizeof(spill_header_t), "a project must fit two sectors");
+_Static_assert(MAX_IMAGE12 - A_PAIRS - L_SIZE <= PRIM_CAP + SECTOR - sizeof(spill_header_t), "a project must fit two sectors");
 _Static_assert(sizeof(spill_header_t) == 16, "spill header size");
 _Static_assert(TRACK10_MAX >= 4 + SEQ_MAX_STEPS * 4 + MX_PACKED, "a matrix track record must fit too");
 
@@ -479,7 +482,7 @@ static unsigned pack_image(const blob_t *b, uint8_t *out)
             }
         }
     }
-    if (b->h.version >= VERSION) {                                                  /* version 21: only with a repeat or an accumulator */
+    if (b->h.version >= VERSION_A) {                                                /* version 21: only with a repeat or an accumulator */
         memcpy(out + n, b->m.accum, A_ACCUM); n += A_ACCUM;
         uint8_t *map = out + n;
         memset(map, 0, A_MAPS);
@@ -490,6 +493,17 @@ static unsigned pack_image(const blob_t *b, uint8_t *out)
                 map[i >> 3] |= (uint8_t)(1u << (i & 7));
                 out[n++] = st->rep;
                 out[n++] = (uint8_t)st->acc;
+            }
+        }
+    }
+    if (b->h.version >= VERSION) {                                                  /* version 22: only with lane settings */
+        uint8_t *mask = out + n++;
+        *mask = 0;
+        for (int t = 0; t < SEQ_TRACKS; t++) {
+            static const uint8_t none[2 * SEQ_LANES];
+            if (memcmp(b->m.lanes[t], none, sizeof(none)) != 0) {
+                *mask |= (uint8_t)(1u << t);
+                memcpy(out + n, b->m.lanes[t], 2 * SEQ_LANES); n += 2 * SEQ_LANES;
             }
         }
     }
@@ -853,7 +867,7 @@ static sec_kind_t classify(uint32_t addr, uint32_t spill, uint32_t ext, blob_t *
     default_fx(&b->m);
     storage_read(addr, &b->h, sizeof(b->h));
     if (b->h.magic == MAGIC) {
-        if (b->h.version == VERSION || b->h.version == VERSION_N || b->h.version == VERSION_Q || b->h.version == VERSION_R || b->h.version == VERSION_H || b->h.version == VERSION_V || b->h.version == VERSION_W || b->h.version == VERSION_Z || b->h.version == VERSION_Y || b->h.version == VERSION_X || b->h.version == VERSION_DIV || b->h.version == VERSION_FX) {
+        if (b->h.version == VERSION || b->h.version == VERSION_A || b->h.version == VERSION_N || b->h.version == VERSION_Q || b->h.version == VERSION_R || b->h.version == VERSION_H || b->h.version == VERSION_V || b->h.version == VERSION_W || b->h.version == VERSION_Z || b->h.version == VERSION_Y || b->h.version == VERSION_X || b->h.version == VERSION_DIV || b->h.version == VERSION_FX) {
             uint8_t *raw10 = classify_buf;
             read_image(addr, spill, 0, raw10, FIXED10_SIZE);
             const uint8_t *modes = raw10 + HEAD10_SIZE;
@@ -865,13 +879,19 @@ static sec_kind_t classify(uint32_t addr, uint32_t spill, uint32_t ext, blob_t *
             unsigned total = image10_len(modes) + (b->h.version >= VERSION_DIV ? EXT_SIZE : 0)
                              + (b->h.version >= VERSION_X ? X_SIZE : 0) + (b->h.version >= VERSION_Y ? Y_SIZE : 0) + (b->h.version >= VERSION_Z ? z_len(modes) : 0)
                              + (b->h.version >= VERSION_W ? W_SIZE : 0) + (b->h.version >= VERSION_V ? V_SIZE : 0) + (b->h.version >= VERSION_H ? H_SIZE : 0) + (b->h.version >= VERSION_R ? R_SIZE : 0) + (b->h.version >= VERSION_Q ? q_len(modes) : 0) + (b->h.version >= VERSION_N ? n_len(modes) : 0)
-                             + (b->h.version >= VERSION ? A_ACCUM + A_MAPS : 0);
-            if (b->h.version >= VERSION && total <= IMAGE_CAP) {          /* the maps say how long the rest is */
+                             + (b->h.version >= VERSION_A ? A_ACCUM + A_MAPS : 0);
+            if (b->h.version >= VERSION_A && total <= IMAGE_CAP) {          /* the maps say how long the rest is */
                 uint8_t map[A_MAPS];
                 read_image(addr, spill, total - A_MAPS, map, A_MAPS);
                 for (unsigned i = 0; i < A_MAPS; i++) {
                     total += 2u * (unsigned)__builtin_popcount(map[i]);
                 }
+            }
+            unsigned lanes_at = total;
+            if (b->h.version >= VERSION && total < IMAGE_CAP) {
+                uint8_t mask;
+                read_image(addr, spill, total, &mask, 1);
+                total += 1u + 2u * SEQ_LANES * (unsigned)__builtin_popcount(mask);
             }
             if (total > IMAGE_CAP || total > MAX_IMAGE || (b->h.version < VERSION_X && total > PRIM_CAP)) {
                 return SEC_STALE;
@@ -914,8 +934,17 @@ static sec_kind_t classify(uint32_t addr, uint32_t spill, uint32_t ext, blob_t *
                     if (b->h.version >= VERSION_Q) {
                         unpack_q(raw10 + after_v + H_SIZE + R_SIZE, b);
                     }
-                    if (b->h.version >= VERSION) {
+                    if (b->h.version >= VERSION_A) {
                         memcpy(b->m.accum, raw10 + after_v + H_SIZE + R_SIZE + q_len(modes) + n_len(modes), A_ACCUM);
+                    }
+                    if (b->h.version >= VERSION) {
+                        unsigned at = lanes_at + 1;
+                        for (int t = 0; t < SEQ_TRACKS; t++) {
+                            if ((raw10[lanes_at] >> t) & 1) {
+                                memcpy(b->m.lanes[t], raw10 + at, 2 * SEQ_LANES);
+                                at += 2 * SEQ_LANES;
+                            }
+                        }
                     }
                     if (b->m.mtail_len > SEQ_MOD_TAIL_MAX || (b->m.mtail_len && b->m.ext_len < EXT_TABLE + b->m.mtail_len)) {
                         return SEC_STALE;
@@ -1231,6 +1260,14 @@ persist_result_t persist_save(int slot, const char *name, const seq_t *s, const 
             }
         }
     }
+    bool uses_lane = false;
+    for (int t = 0; t < SEQ_TRACKS; t++) {
+        for (int l = 0; l < SEQ_LANES; l++) {
+            b.m.lanes[t][l] = s->track[t].lane_len[l];
+            b.m.lanes[t][SEQ_LANES + l] = (uint8_t)s->track[t].lane_trim[l];
+            uses_lane |= s->track[t].lane_len[l] != 0 || s->track[t].lane_trim[l] != 0;
+        }
+    }
     bool uses_acc = s->bank && seq_bank_uses_rep(s->bank);
     for (int t = 0; t < SEQ_TRACKS; t++) {
         seq_accum_t d;
@@ -1241,11 +1278,11 @@ persist_result_t persist_save(int slot, const char *name, const seq_t *s, const 
             uses_acc |= s->track[t].pat.steps[i].rep != 0 || s->track[t].pat.steps[i].acc != 0;
         }
     }
-    b.h.version = uses_acc ? VERSION : uses_hi ? VERSION_N : uses_cond ? VERSION_Q : uses_outs ? VERSION_R : uses_harm ? VERSION_H : uses_lanes ? VERSION_V : uses_patterns ? VERSION_W : VERSION_Z;   /* a project that uses neither stays a version-14 one */
+    b.h.version = uses_lane ? VERSION : uses_acc ? VERSION_A : uses_hi ? VERSION_N : uses_cond ? VERSION_Q : uses_outs ? VERSION_R : uses_harm ? VERSION_H : uses_lanes ? VERSION_V : uses_patterns ? VERSION_W : VERSION_Z;   /* a project that uses neither stays a version-14 one */
     if (b.h.version < VERSION_V) {
         memset(b.m.route, 0, sizeof(b.m.route));
     }
-    if (b.h.version < VERSION) {
+    if (b.h.version < VERSION_A) {
         for (int t = 0; t < SEQ_TRACKS; t++) {          /* not in the image: what a reader assumes */
             seq_accum_default(&b.m.accum[t]);
         }
@@ -1385,6 +1422,12 @@ persist_result_t persist_load(int slot, seq_t *s, persist_settings_t *set, char 
         pat_from_blob(p, &best, t);
         sanitize(p);
         s->track[t].muted = best.p.base.muted[t] != 0;
+        s->track[t].lane_mute = s->track[t].lane_solo = 0;
+        for (int l = 0; l < SEQ_LANES; l++) {               /* (zero in projects older than version 22) */
+            int len = best.m.lanes[t][l], trim = (int8_t)best.m.lanes[t][SEQ_LANES + l];
+            s->track[t].lane_len[l] = (uint8_t)(len > SEQ_MAX_STEPS ? 0 : len);
+            s->track[t].lane_trim[l] = (int8_t)(trim < SEQ_TRIM_MIN ? SEQ_TRIM_MIN : trim > SEQ_TRIM_MAX ? SEQ_TRIM_MAX : trim);
+        }
         s->track[t].mode = best.m.mode[t] < SEQ_MODE_COUNT ? best.m.mode[t] : SEQ_MODE_MONO;
         seq_chord_t c = best.m.chord[t];
         s->track[t].chord.type = c.type < SEQ_CHORD_TYPES ? c.type : 0;
@@ -1522,7 +1565,7 @@ persist_result_t persist_load(int slot, seq_t *s, persist_settings_t *set, char 
         s->track[t].hold = 0;
         s->track[t].rep_left = 0;
     }
-    if (best.h.version >= VERSION) {                /* repeat and accumulator of each step, also straight from the sector */
+    if (best.h.version >= VERSION_A) {              /* repeat and accumulator of each step, also straight from the sector */
         uint8_t map[A_MAPS], two[2];
         unsigned off = image10_len(best.m.mode) + EXT_SIZE + X_SIZE + Y_SIZE + z_len(best.m.mode) + W_SIZE + V_SIZE + H_SIZE + R_SIZE + q_len(best.m.mode) + n_len(best.m.mode) + A_ACCUM;
         read_image(sector_addr(slot, sc.newest), spill_addr(slot, sc.newest), off, map, A_MAPS);
