@@ -36,7 +36,55 @@ void seq_accum_clean(seq_accum_t *a)
     a->trig = a->trig < SEQ_ACC_TRIGS ? a->trig : SEQ_ACC_ALL;
 }
 
-bool seq_rep_applies(int mode) { return mode == SEQ_MODE_MONO || mode == SEQ_MODE_CHORD || mode == SEQ_MODE_POLY; }
+bool seq_rep_applies(int mode) { return mode == SEQ_MODE_MONO || mode == SEQ_MODE_CHORD || mode == SEQ_MODE_POLY || mode == SEQ_MODE_DOMINO; }
+
+int seq_dom_len(const seq_track_t *tr)
+{
+    int n = tr->lane_len[0];
+    return n < 1 || n > SEQ_DOM_STEPS ? SEQ_DOM_STEPS : n;
+}
+
+bool seq_dom_trig(const seq_step_t *st) { return st->note[SEQ_DOM_SLOT] == SEQ_DOM_TRIG; }
+
+void seq_dom_toggle_trig(seq_pattern_t *p, int step)
+{
+    seq_step_t *st = &p->steps[step];
+    if (seq_dom_trig(st)) {
+        st->note[SEQ_DOM_SLOT] = SEQ_NOTE_NONE;
+        return;
+    }
+    if (seq_step_empty(st)) {
+        st->vel = p->def_vel;
+        st->gate = p->def_gate;
+        st->prob = 100;
+    }
+    st->note[SEQ_DOM_SLOT] = SEQ_DOM_TRIG;
+}
+
+int seq_dom_toggle_note(seq_pattern_t *p, int step, uint8_t note)
+{
+    seq_step_t *st = &p->steps[step];
+    int free = -1;
+    for (int i = 0; i < SEQ_DOM_NOTES; i++) {
+        if (st->note[i] == note) {
+            st->note[i] = SEQ_NOTE_NONE;
+            return -1;
+        }
+        if (st->note[i] > 127 && free < 0) {
+            free = i;
+        }
+    }
+    if (free < 0) {
+        return 0;
+    }
+    if (seq_step_empty(st)) {                   /* its trigger settings, for when one is switched on */
+        st->vel = p->def_vel;
+        st->gate = p->def_gate;
+        st->prob = 100;
+    }
+    st->note[free] = note;
+    return 1;
+}
 
 /* Accumulators back to zero, any repeat chain dropped. */
 static void accum_reset(seq_track_t *tr)
@@ -163,6 +211,8 @@ void seq_reset(seq_t *s)
         }
         s->track[t].pos = -1;
         s->track[t].ppos = -1;
+        s->track[t].dom_next = 0;
+        s->track[t].dom_shown = -1;
         s->track[t].back = false;
         s->track[t].pending = false;
         accum_reset(&s->track[t]);
@@ -187,8 +237,8 @@ bool seq_step_empty(const seq_step_t *st)
 int seq_step_notes(const seq_step_t *st, int mode, uint8_t out[SEQ_POLY])
 {
     int n = 0;
-    for (int i = 0; i < SEQ_POLY; i++) {
-        if (st->note[i] != SEQ_NOTE_NONE) {
+    for (int i = 0; i < (mode == SEQ_MODE_DOMINO ? SEQ_DOM_NOTES : SEQ_POLY); i++) {
+        if (st->note[i] <= 127) {               /* free slots and Domino's trigger mark are not notes */
             out[n++] = st->note[i];
             if (mode == SEQ_MODE_MONO || mode == SEQ_MODE_CHORD || mode == SEQ_MODE_STOCH) {
                 break;                  /* mono and chord: only the first stored note counts */
@@ -374,14 +424,14 @@ bool seq_pattern_transpose(seq_pattern_t *p, int semitones)
     for (int i = 0; i < SEQ_MAX_STEPS; i++) {
         for (int n = 0; n < SEQ_POLY; n++) {
             int note = p->steps[i].note[n];
-            if (note != SEQ_NOTE_NONE && (note + semitones < 0 || note + semitones > 127)) {
+            if (note <= 127 && (note + semitones < 0 || note + semitones > 127)) {
                 return false;
             }
         }
     }
     for (int i = 0; i < SEQ_MAX_STEPS; i++) {
         for (int n = 0; n < SEQ_POLY; n++) {
-            if (p->steps[i].note[n] != SEQ_NOTE_NONE) {
+            if (p->steps[i].note[n] <= 127) {
                 p->steps[i].note[n] = (uint8_t)(p->steps[i].note[n] + semitones);
             }
         }
@@ -398,14 +448,14 @@ bool seq_page_transpose(seq_pattern_t *p, int page, int semitones)
     for (int i = first; i < first + SEQ_PAGE_STEPS; i++) {
         for (int n = 0; n < SEQ_POLY; n++) {
             int note = p->steps[i].note[n];
-            if (note != SEQ_NOTE_NONE && (note + semitones < 0 || note + semitones > 127)) {
+            if (note <= 127 && (note + semitones < 0 || note + semitones > 127)) {
                 return false;
             }
         }
     }
     for (int i = first; i < first + SEQ_PAGE_STEPS; i++) {
         for (int n = 0; n < SEQ_POLY; n++) {
-            if (p->steps[i].note[n] != SEQ_NOTE_NONE) {
+            if (p->steps[i].note[n] <= 127) {
                 p->steps[i].note[n] = (uint8_t)(p->steps[i].note[n] + semitones);
             }
         }
@@ -949,7 +999,7 @@ bool seq_pattern_unpack(seq_t *s, const uint8_t *in, unsigned len)
             seq_step_t *st = &p->steps[i];
             for (int k = 0; k < (poly ? nn : 1); k++) {
                 uint8_t v = in[n++];
-                st->note[k] = v > 127 ? SEQ_NOTE_NONE : v;
+                st->note[k] = v > 127 && !(k == SEQ_DOM_SLOT && v == SEQ_DOM_TRIG) ? SEQ_NOTE_NONE : v;
             }
             st->vel = in[n] < 1 ? 1 : in[n] > 127 ? 127 : in[n]; n++;
             st->gate = in[n] < 1 ? 1 : in[n] > SEQ_GATE_MAX ? SEQ_GATE_MAX : in[n]; n++;
@@ -1351,7 +1401,7 @@ static void pattern_span(const seq_track_t *tr, int *lo, int *hi)
     for (int i = 0; i < tr->pat.length && i < SEQ_MAX_STEPS; i++) {
         for (int k = 0; k < SEQ_POLY; k++) {
             int n = tr->pat.steps[i].note[k];
-            if (n != SEQ_NOTE_NONE) {
+            if (n <= 127) {
                 *lo = n < *lo ? n : *lo;
                 *hi = n > *hi ? n : *hi;
             }
@@ -2366,7 +2416,7 @@ static int accum_hit(seq_track_t *tr, int step, int amt, int k)
         return 0;
     }
     const seq_accum_t *a = &tr->accum;
-    if (a->trig == SEQ_ACC_REPS) {                  /* each chain climbs from the written note */
+    if (a->trig == SEQ_ACC_REPS && tr->mode != SEQ_MODE_DOMINO) {     /* each chain climbs from the written note */
         if (k == 0) {
             tr->acc_total[step] = 0;
             tr->acc_down[step >> 3] &= (uint8_t)~(1u << (step & 7));
@@ -2416,6 +2466,37 @@ static bool cond_eval(seq_t *s, int t, int prob)
     return ok;
 }
 
+/* Perform random play: the rhythm stays, the notes are drawn fresh. */
+static void perf_random(seq_t *s, int t, uint8_t notes[SEQ_POLY], int *n_notes)
+{
+    seq_track_t *tr = &s->track[t];
+    int count = *n_notes;
+    if (s->perf.rnd[t]) {                           /* Perform random play: the rhythm stays, the notes are drawn fresh */
+        if (tr->mode == SEQ_MODE_MULTI) {
+            if (rnd_roll(s, t)) {
+                for (int i = 0; i < count; i++) {
+                    notes[i] = (uint8_t)(seq_random(s) % SEQ_LANES);
+                }
+            }
+        } else {
+            int lo, hi;
+            pattern_span(tr, &lo, &hi);
+            int nn = rnd_note(s, t, notes[0], lo, hi);
+            if (nn != notes[0]) {
+                int d = nn - notes[0], n = 0;
+                for (int i = 0; i < count; i++) {
+                    int v = notes[i] + d;
+                    if (v >= 0 && v <= 127) {
+                        notes[n++] = (uint8_t)v;
+                    }
+                }
+                count = n;
+            }
+        }
+    }
+    *n_notes = count;
+}
+
 /* One hit of a step: accumulator, chord, transpose, harmonizer, then the notes (arpeggio or ratchet included). */
 static void emit(seq_t *s, int t, const seq_step_t *st, int k)
 {
@@ -2425,12 +2506,30 @@ static void emit(seq_t *s, int t, const seq_step_t *st, int k)
     memcpy(notes, tr->rep_note, (size_t)count);
     int slot = tr->rep_sub;
     int base_vel = st->vel;
+    int acc_step = tr->rep_step, acc_amt = st->acc, acc_k = k;
+    if (tr->mode == SEQ_MODE_DOMINO) {              /* every trigger and every repeat of it moves the notes on one step */
+        int len = seq_dom_len(tr);
+        int at = tr->dom_next % len;
+        tr->dom_shown = (int8_t)at;
+        tr->dom_next = (uint8_t)((at + 1) % len);
+        count = seq_step_notes(&tr->pat.steps[at], SEQ_MODE_DOMINO, notes);
+        if (count == 0) {
+            return;                                 /* an empty note step is a rest */
+        }
+        perf_random(s, t, notes, &count);
+        if (count == 0) {
+            return;
+        }
+        acc_step = at;
+        acc_amt = tr->pat.steps[at].acc;
+        acc_k = 0;
+    }
     if (seq_rep_applies(tr->mode)) {
         int hits = tr->rep_k + tr->rep_left;        /* hits in this chain */
         if (hits > 1 && SEQ_REP_RAMP(st)) {
             base_vel = rat_vel_at(base_vel, SEQ_REP_RAMP(st), k, hits);
         }
-        int off = accum_hit(tr, tr->rep_step, st->acc, k);
+        int off = accum_hit(tr, acc_step, acc_amt, acc_k);
         if (k == 0) {
             tr->rep_off = (int8_t)off;
         }
@@ -2596,7 +2695,10 @@ static void trigger(seq_t *s, int t)
     for (int l = 0; tr->mode == SEQ_MODE_MULTI && l < SEQ_LANES; l++) {
         own_len |= tr->lane_len[l] != 0;
     }
-    if (own_len) {
+    if (tr->mode == SEQ_MODE_DOMINO) {
+        count = seq_dom_trig(st) ? 1 : 0;
+        notes[0] = 0;                               /* the notes come from the note sequence, hit by hit */
+    } else if (own_len) {
         count = lane_hits(tr, notes, &st);
     } else {
         count = seq_step_notes(st, tr->mode, notes);
@@ -2604,30 +2706,10 @@ static void trigger(seq_t *s, int t)
     if (count == 0) {
         return;
     }
-    if (s->perf.rnd[t]) {                           /* Perform random play: the rhythm stays, the notes are drawn fresh */
-        if (tr->mode == SEQ_MODE_MULTI) {
-            if (rnd_roll(s, t)) {
-                for (int i = 0; i < count; i++) {
-                    notes[i] = (uint8_t)(seq_random(s) % SEQ_LANES);
-                }
-            }
-        } else {
-            int lo, hi;
-            pattern_span(tr, &lo, &hi);
-            int nn = rnd_note(s, t, notes[0], lo, hi);
-            if (nn != notes[0]) {
-                int d = nn - notes[0], n = 0;
-                for (int i = 0; i < count; i++) {
-                    int v = notes[i] + d;
-                    if (v >= 0 && v <= 127) {
-                        notes[n++] = (uint8_t)v;
-                    }
-                }
-                count = n;
-                if (count == 0) {
-                    return;
-                }
-            }
+    if (tr->mode != SEQ_MODE_DOMINO) {
+        perf_random(s, t, notes, &count);
+        if (count == 0) {
+            return;
         }
     }
     int prob;
@@ -2952,6 +3034,7 @@ void seq_tick(seq_t *s)
             if (tr->restart || tr->pos < 0) {           /* a pass starts over with the transport and with a new pattern */
                 tr->cycle = 0;
                 tr->lane_clock = 0;
+                tr->dom_next = 0;
                 tr->cstep = 0;
                 tr->looped = false;
             } else {
@@ -2969,7 +3052,8 @@ void seq_tick(seq_t *s)
             tr->pos = (int8_t)next_pos(s, tr);
             tr->pending = true;
             const seq_step_t *next = &tr->pat.steps[tr->pos];
-            tr->hold = (uint8_t)(seq_rep_applies(tr->mode) && !seq_step_empty(next) ? SEQ_REP_LEN(next) - 1 : 0);
+            tr->hold = (uint8_t)(seq_rep_applies(tr->mode) && (tr->mode == SEQ_MODE_DOMINO ? seq_dom_trig(next) : !seq_step_empty(next))
+                                 ? SEQ_REP_LEN(next) - 1 : 0);
             int nudge = seq_nudge_get(&tr->pat.steps[tr->pos]);
             nudge = nudge < -lead ? -lead : nudge;
             nudge = fresh && nudge < 0 ? 0 : nudge;     /* nothing came before the first step */

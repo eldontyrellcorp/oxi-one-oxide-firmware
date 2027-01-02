@@ -37,9 +37,11 @@ typedef enum { SEQ_FWD, SEQ_REV, SEQ_PINGPONG, SEQ_RANDOM, SEQ_DIR_COUNT } seq_d
  *   CHORD  the first stored note is the chord's root; the notes that play come from the
  *          track's chord settings
  *   MULTI  stored values are lane numbers (see below)
+ *   DOMINO two layers: steps with SEQ_DOM_TRIG set are the triggers (velocity, gate, probability... of the step);
+ *          the first SEQ_DOM_NOTES notes of steps 1-32 are the note sequence, which moves on one step per trigger
  */
 typedef enum { SEQ_MODE_MONO, SEQ_MODE_POLY, SEQ_MODE_CHORD, SEQ_MODE_MULTI, SEQ_MODE_STOCH,
-               SEQ_MODE_MATRIX, SEQ_MODE_COUNT } seq_mode_t;
+               SEQ_MODE_MATRIX, SEQ_MODE_DOMINO, SEQ_MODE_COUNT } seq_mode_t;
 
 /*
  * STOCH (stochastic): evolving melodies. The track is a one-note-per-step pattern like Mono, but each
@@ -381,11 +383,21 @@ typedef struct {
     bool looped;                    /* a pass has been completed since the start (1ST) */
     bool cond_ok;                   /* the last evaluated condition passed (PRE, NEI) */
     seq_voice_t voice[SEQ_POLY];
+    uint8_t dom_next;           /* DOMINO: the note step the next trigger plays, counted from the start of the run */
+    int8_t dom_shown;           /* ...and the one the last trigger played, -1 before the first */
 } seq_track_t;
 
 #define SEQ_TRIM_MIN        (-90)
 #define SEQ_TRIM_MAX        50
 bool seq_lane_audible(const seq_track_t *tr, int lane);
+#define SEQ_DOM_TRIG        0xFE        /* in note[SEQ_DOM_SLOT]: this step is a trigger (no MIDI note is above 127) */
+#define SEQ_DOM_SLOT        4
+#define SEQ_DOM_NOTES       4           /* notes a note step holds */
+#define SEQ_DOM_STEPS       32          /* the note sequence's longest; its length is the track's lane_len[0], 0 = this */
+int seq_dom_len(const seq_track_t *tr);
+bool seq_dom_trig(const seq_step_t *st);
+void seq_dom_toggle_trig(seq_pattern_t *p, int step);
+int seq_dom_toggle_note(seq_pattern_t *p, int step, uint8_t note);  /* 1 added, -1 removed, 0 the step is full */
 /* The step a lane with its own length is on, or -1 if it goes with the track (or nothing has played yet). */
 int seq_lane_pos(const seq_track_t *tr, int lane);
 

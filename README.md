@@ -15,7 +15,7 @@ an LFO, live recording, per-track clock division, a song arranger, 20 named proj
 |---|---|
 | Hardware | OXI ONE **MK1** only (the MKII has different hardware) |
 | Version | OXIDE 2.5 (shown in the Config menu as `OXIDE2.5`) |
-| Size | about 121 KB of the unit's flash |
+| Size | about 123 KB of the unit's flash |
 | Language | C (GNU C11), no RTOS, no dynamic memory |
 | Tests | host-side unit tests for the engine, the saved-project format, undo and Euclid (see [Development](#development)) |
 
@@ -34,7 +34,7 @@ are not photos of the unit.)*
 4. [The screen](#the-screen)
 5. [Controls reference](#controls-reference)
 6. [Editing steps](#editing-steps)
-7. [Track modes](#track-modes) (Chord, Multitrack, Stochastic, Matriceal)
+7. [Track modes](#track-modes) (Domino, Chord, Multitrack, Stochastic, Matriceal)
    - [Ratchets, locks, bank and program, humanize, swing and CV modulation](#ratchets-locks-bank-and-program-humanize-track-swing-and-cv-modulation)
 8. [Keyboard, Preview and Hold](#keyboard-preview-and-hold)
 9. [Arpeggiator](#arpeggiator)
@@ -82,6 +82,7 @@ are not photos of the unit.)*
 - **Repeat and accumulator** per step (Mono, Chord, Poly): a step can fire up to 8 times over up to 8 steps, and can climb or fall along the scale each time it plays.
 - **Multi lanes:** mute, solo, own length (polyrhythms) and level per lane.
 - **Play from a MIDI keyboard**, and **back up and restore projects** from the OXIDE Installer.
+- **Domino tracks:** a trigger layer driving a separate note sequence.
 - **10 levels of undo and redo.**
 - Euclidean pattern generator (one rhythm per lane in Multi), range fill, single-step and page copy/paste, page duplicate, transpose (track or page).
 - **Random fill** with adjustable density, lanes per step (Multi) and velocity range (hold Random + encoders).
@@ -185,7 +186,7 @@ Your official projects are not touched by either firmware switch (see the flash 
 
 ![A step being held](docs/screens/3_step_held.png)
 
-- **Header:** the selected track (`T1`), play/stop, tempo, the track's **mode** (MONO, POLY, CHORD, MULTI, STOCH, MATRIX),
+- **Header:** the selected track (`T1`), play/stop, tempo, the track's **mode** (MONO, POLY, CHORD, MULTI, STOCH, MATRIX, DOMINO),
   and eight small boxes for the tracks (solid = selected, a dash = muted). The clock source is shown by the **Sync** LED
   (lit when the clock is external) and in Config or on the Shift + Division screen.
 - **Overview:** the whole selected track at a glance (notes by pitch, up to 8 per step), the playhead, and a bar under
@@ -338,6 +339,25 @@ as written. Play and a pattern change put every accumulator back to zero. With r
 hits, and ratchets subdivide each hit. Both settings are saved with the project; older OXIDE versions cannot read such a
 project, and a project that uses them on very many steps as well as everything else is refused with **PROJECT TOO BIG**. The
 LST trig condition does not allow for the extra time of long repeats.
+
+### Domino
+
+Rhythm and pitch are two separate layers, as in the Domino mode of the OXI ONE MKII (a simpler take on it). Every trigger
+plays the next step of the note sequence, so a 16-step rhythm against 7 notes keeps shifting before it repeats.
+
+| Pad rows (from the top) | |
+|---|---|
+| 1-2 | **Notes**, 32 steps. Hold one and tap keys to add or remove up to 4 notes. A tap clears a step, or puts the last key played on an empty one |
+| 3-6 | **Triggers**, 64 steps. Tap to switch on or off |
+| 7-8 | **Keyboard** in the current scale, bottom row lowest; Enc 2 press resets its octave |
+
+- **Lengths:** hold **End** and tap the last step, in either layer. The note length starts at 32.
+- Hold a trigger step for its velocity, ratchet, gate and probability (and **Right** for repeat). Hold a note step for its
+  accumulator.
+- Each trigger, and each **repeat** of it, moves the note sequence on. **Ratchets** replay the same note. An empty note step
+  is a rest. The sequence starts over when the transport starts.
+- **Shift + arrows** transpose. **Random** makes new triggers and notes. Not in Domino: record, Euclid, step and page copy.
+- A project with a Domino track needs this version or newer: earlier builds, including earlier downloads of 2.5, show its slot as empty and may overwrite it.
 
 ### Chord
 
@@ -799,7 +819,7 @@ track** come first, then the global rows.
 
 | Section | Row | Values |
 |---|---|---|
-| TRACK n | **TRACK MODE** | MONO, POLY, CHORD, MULTI, STOCH, MATRIX |
+| TRACK n | **TRACK MODE** | MONO, POLY, CHORD, MULTI, STOCH, MATRIX, DOMINO |
 | | CHORD TYPE / VOICING / SPREAD / STRUM | Chord tracks only |
 | | LANE n NOTE, LANE n CHAN | Multi tracks only (8 lanes each) |
 | | DENSITY, LOW NOTE, HIGH NOTE, WEIGHTS, MUTATE, VEL LOW/HIGH, GATE LOW/HIGH | Stoch tracks only |

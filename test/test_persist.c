@@ -949,6 +949,25 @@ int main(void)
         assert(persist_delete(15) == PERSIST_OK);
     }
 
+    /* Domino tracks: trigger marks, notes and the note length come back */
+    {
+        static seq_t ha, hb;
+        seq_io_t io = {0};
+        seq_init(&ha, io);
+        seq_init(&hb, io);
+        ha.track[2].mode = SEQ_MODE_DOMINO;
+        seq_dom_toggle_trig(&ha.track[2].pat, 45);
+        seq_dom_toggle_note(&ha.track[2].pat, 3, 67);
+        ha.track[2].lane_len[0] = 7;
+        persist_settings_t set = {0}, got;
+        char name[PROJECT_NAME_LEN + 1];
+        assert(persist_save(15, "DOMINO", &ha, &set) == PERSIST_OK);
+        assert(persist_load(15, &hb, &got, name) == PERSIST_OK);
+        assert(hb.track[2].mode == SEQ_MODE_DOMINO && seq_dom_trig(&hb.track[2].pat.steps[45]));
+        assert(hb.track[2].pat.steps[3].note[0] == 67 && !seq_dom_trig(&hb.track[2].pat.steps[3]) && hb.track[2].lane_len[0] == 7);
+        assert(persist_delete(15) == PERSIST_OK);
+    }
+
     /* Everything stayed inside the project area: 160 KB at 0x4C0000 and the same again for spill sectors, nowhere else
      * (the official firmware's data is below 0x240000 and in a few sectors near the end of the 8 MB). */
     assert(stub_lowest_touched >= 0x4C0000u && stub_highest_touched <= 0x4C0000u + 80 * 4096 + PROJECT_EXT_SIZE);

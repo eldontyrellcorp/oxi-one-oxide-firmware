@@ -641,6 +641,47 @@ int main(void)
         assert(a.track[0].voice[0].vel == 50);
     }
 
+    /* Domino: each trigger, and each repeat of one, moves the note sequence on; ratchets do not */
+    {
+        static seq_t d;
+        fresh(&d);
+        seq_track_t *tk = &d.track[0];
+        tk->mode = SEQ_MODE_DOMINO;
+        tk->pat.length = 4;
+        seq_dom_toggle_trig(&tk->pat, 0);
+        seq_dom_toggle_trig(&tk->pat, 2);
+        assert(seq_dom_toggle_note(&tk->pat, 0, 60) == 1);
+        assert(seq_dom_toggle_note(&tk->pat, 1, 62) == 1);
+        assert(seq_dom_toggle_note(&tk->pat, 2, 64) == 1);
+        tk->lane_len[0] = 3;
+        run(&d, 12 * SEQ_STEP_TICKS);                   /* three passes: six triggers */
+        static const int want[6] = {60, 62, 64, 60, 62, 64};
+        int n = 0;
+        for (int i = 0; i < nev; i++) {
+            if (ev[i].on) {
+                assert(n < 6 && ev[i].note == want[n] && ev[i].tick / SEQ_STEP_TICKS == 2 * n);
+                n++;
+            }
+        }
+        assert(n == 6 && seq_dom_trig(&tk->pat.steps[0]) && !seq_dom_trig(&tk->pat.steps[1]));
+        tk->pat.steps[0].rep = SEQ_REP_MAKE(2, 1, 0);   /* two hits: two notes */
+        tk->pat.steps[2].rat = SEQ_RAT_MAKE(2, 0);      /* two ratchet hits: the same note twice */
+        seq_reset(&d);
+        nev = now = 0;
+        run(&d, 4 * SEQ_STEP_TICKS);
+        static const int want2[4] = {60, 62, 64, 64};
+        n = 0;
+        for (int i = 0; i < nev; i++) {
+            if (ev[i].on) {
+                assert(n < 4 && ev[i].note == want2[n]);
+                n++;
+            }
+        }
+        assert(n == 4);
+        /* transposing leaves the trigger marks alone */
+        assert(seq_pattern_transpose(&tk->pat, -12) && seq_dom_trig(&tk->pat.steps[0]) && tk->pat.steps[0].note[0] == 48);
+    }
+
     /* randomize stays inside the levels */
     seq_mx_randomize(&s, 0, MX_NOTE);
     for (int i = 0; i < 16; i++) assert(seq_mx_clean(MX_NOTE, xt->mx.cell[MX_NOTE][i]) == xt->mx.cell[MX_NOTE][i]);
